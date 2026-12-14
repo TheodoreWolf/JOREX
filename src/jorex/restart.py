@@ -1,0 +1,179 @@
+"""Read the cubic elements and plasma state of JOREK HDF5 restarts."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+FIELDS = ("psi", "u", "zj", "w", "rho", "T")
+FULL_FIELDS = ("A3", "AR", "AZ", "uR", "uZ", "up", "rho", "T")
+MODEL_FIELDS = {199: FIELDS, 710: FULL_FIELDS}
+
+
+@dataclass(frozen=True)
+class Restart:
+    """Host arrays in Fortran logical axis order with zero-based vertex IDs."""
+
+    values: np.ndarray  # node, harmonic, degree, field
+    deltas: np.ndarray  # same layout, prior solution increments
+    x: np.ndarray  # node, degree, (R, Z)
+    vertex: np.ndarray  # element, vertex
+    size: np.ndarray  # element, vertex, degree
+    boundary: np.ndarray  # node
+    index: np.ndarray  # node, degree -> global block, shared at the axis
+    index_now: int
+    n_tor: int
+    n_period: int
+    n_plane: int
+    t_now: float
+    tstep: float
+    model: int = 199
+    fprof_eq: np.ndarray | None = None  # R B_phi in the initial equilibrium
+    initial_flux_width: float | None = None  # initial boundary minus axis flux
+    # A new JOREK process reconstructs the previous Gear step from the
+    # timestamps. Save this difference only if it differs from tstep.
+    restart_tstep: float | None = None
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        if self.model not in MODEL_FIELDS:
+            raise ValueError(f"Unsupported jorek_model={self.model}")
+        return MODEL_FIELDS[self.model]
+
+
+def _read(file, name, shape=(), *, integer=False):
+    # The Fortran HDF5 interface reverses the axes seen by h5py. JOREK
+    # also writes a scalar as a rank-one dataset of length one.
+    if name not in file:
+        raise ValueError(f"Missing restart dataset {name}")
+    dataset = file[name]
+    if dataset.shape != shape[::-1] and not (shape == () and dataset.shape == (1,)):
+        raise ValueError(f"{name}: expected HDF5 shape {shape[::-1]}, got {dataset.shape}")
+    if integer:
+        if dataset.dtype.kind not in "iu":
+            raise ValueError(f"{name}: expected integers, got {dataset.dtype}")
+    elif dataset.dtype.kind != "f" or dataset.dtype.itemsize != 8:
+        raise ValueError(f"{name}: expected float64, got {dataset.dtype}")
+    array = np.asarray(dataset[()]).T
+    if not integer and not np.isfinite(array).all():
+        raise ValueError(f"{name}: non-finite data")
+    if not shape:
+        return array.item()
+    return np.ascontiguousarray(array, dtype=array.dtype.newbyteorder("="))
+
+
+def _initial_width(file, index_now):
+    """Recover the original flux normalization, even after the axis has moved."""
+    if "initial_flux_width" in file:
+        width = _read(file, "initial_flux_width")
+    elif index_now == 0:
+        # At initialization the first history sample does not yet exist.
+        # The first advance derives it from the equilibrium itself.
+        return None
+    else:
+        if "psi_bnd_t" not in file or "psi_axis_t" not in file:
+            raise ValueError("Missing model 710 initial flux history")
+        boundary = _read(file, "psi_bnd_t", (index_now,))[0]
+        axis = _read(file, "psi_axis_t", (index_now,))[0]
+        width = float(boundary) - float(axis)
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError("Expected a finite positive initial flux width")
+    return width
+
+
+def _restart_tstep(file, index_now, t_now, tstep):
+    if "restart_tstep" in file:
+        if index_now < 2 or "xtime" in file:
+            raise ValueError("Inconsistent restart_tstep history")
+        previous = _read(file, "restart_tstep")
+    elif index_now >= 2 and "xtime" in file:
+        times = _read(file, "xtime", (index_now,))
+        if times[-1] != t_now:
+            raise ValueError("Last xtime does not match t_now")
+        previous = t_now - float(times[-2])
+    else:
+        # Old compact checkpoints and the first two states use tstep.
+        return None
+    if not np.isfinite(previous) or previous <= 0:
+        raise ValueError("Expected a finite positive restart_tstep")
+    return previous if previous != tstep else None
+
+
+def load_restart(path: str | Path) -> Restart:
+    """Load a cubic, axisymmetric-geometry restart without transferring it to JAX."""
+    with h5py.File(path, "r") as file:
+
+        def metadata(name):
+            return _read(file, name, integer=True)
+
+        version = metadata("rst_hdf5_version") if "rst_hdf5_version" in file else 0
+        if version not in (0, 1, 2):
+            raise ValueError(f"Unsupported rst_hdf5_version={version}")
+        model = metadata("jorek_model")
+        if model not in MODEL_FIELDS:
+            raise ValueError(f"Unsupported jorek_model={model}")
+        fields = MODEL_FIELDS[model]
+        required = {
+            "n_order": 3,
+            "n_dim": 2,
+            "n_var": len(fields),
+            "n_vertex_max": 4,
+            "n_degrees": 4,
+        }
+        if version == 2 or "n_coord_tor" in file:
+            required["n_coord_tor"] = 1
+        for name, expected in required.items():
+            value = metadata(name)
+            if value != expected:
+                raise ValueError(f"Expected {name}={expected}, got {value}")
+
+        index_now = metadata("index_now")
+        if index_now < 0:
+            raise ValueError("index_now must be nonnegative")
+        nodes, elements = metadata("n_nodes"), metadata("n_elements")
+        n_tor, n_period, n_plane = metadata("n_tor"), metadata("n_period"), metadata("n_plane")
+        if n_tor < 1 or n_tor % 2 == 0:
+            raise ValueError("n_tor must be positive and odd")
+        if min(nodes, elements, n_period, n_plane) < 1:
+            raise ValueError("Mesh counts, n_period and n_plane must be positive")
+
+        vertex = _read(file, "vertex", (elements, 4), integer=True)
+        if vertex.min() < 1 or vertex.max() > nodes:
+            raise ValueError(f"vertex IDs must be in [1, {nodes}]")
+        index = _read(file, "index", (nodes, 4), integer=True)
+        # Several vertices can share an axis DOF, but every block must exist.
+        if index.min() != 1 or index.max() != np.unique(index).size:
+            raise ValueError("index must number the global blocks consecutively from 1")
+        if version == 2:
+            x = _read(file, "x", (nodes, 1, 4, 2))[:, 0]
+        else:
+            x = _read(file, "x", (nodes, 4, 2))
+        shape = (nodes, n_tor, 4, len(fields))
+        t_now, tstep = _read(file, "t_now"), _read(file, "tstep")
+        fprof = width = restart_tstep = None
+        if model == 710:
+            fprof = _read(file, "Fprof_eq", (nodes, 4))
+            width = _initial_width(file, index_now)
+            restart_tstep = _restart_tstep(file, index_now, t_now, tstep)
+        elif "restart_tstep" in file:
+            raise ValueError("Only model 710 uses restart_tstep")
+        return Restart(
+            model=model,
+            fprof_eq=fprof,
+            initial_flux_width=width,
+            values=_read(file, "values", shape),
+            deltas=_read(file, "deltas", shape),
+            x=x,
+            vertex=vertex - 1,
+            size=_read(file, "size", (elements, 4, 4)),
+            boundary=_read(file, "boundary", (nodes,), integer=True),
+            index=index - 1,
+            index_now=index_now,
+            n_tor=n_tor,
+            n_period=n_period,
+            n_plane=n_plane,
+            t_now=t_now,
+            tstep=tstep,
+            restart_tstep=restart_tstep,
+        )

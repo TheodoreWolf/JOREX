@@ -1,0 +1,3 @@
+# JOREK namelist/model710/kink. Use the matching fixed-axis restart.
+linear_run = true
+fix_axis_nodes = true

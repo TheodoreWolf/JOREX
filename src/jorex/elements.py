@@ -1,0 +1,81 @@
+"""Cubic Bézier and real Fourier bases in JOREK's nodal convention."""
+
+from operator import index
+
+import jax
+import jax.numpy as jnp
+
+
+def gauss4() -> tuple[jax.Array, jax.Array]:
+    """Return JOREK's four Gauss nodes and weights on [0, 1]."""
+    # Keep the rounded binary64 inputs from elements/gauss.f90 for parity.
+    points = jnp.array(
+        [0.0694318442029735, 0.3300094782075720, 0.6699905217924280, 0.9305681557970265],
+        dtype=jnp.float64,
+    )
+    weights = jnp.array(
+        [0.173927422568727, 0.326072577431273, 0.326072577431273, 0.173927422568727],
+        dtype=jnp.float64,
+    )
+    return points, weights
+
+
+def _cubic_line(x: float | jax.Array) -> jax.Array:
+    """Tabulate [derivative order, endpoint, nodal value or control offset]."""
+    x = jnp.asarray(x, dtype=jnp.float64)
+    if x.ndim:
+        raise ValueError("s and t must be scalars. Use vmap for multiple points.")
+    y = 1 - x
+    return jnp.array(
+        [
+            [[y**2 * (1 + 2 * x), 3 * y**2 * x], [x**2 * (3 - 2 * x), 3 * x**2 * y]],
+            [[-6 * x * y, 3 * y * (1 - 3 * x)], [6 * x * y, 3 * x * (2 - 3 * x)]],
+            [[6 * (2 * x - 1), 6 * (3 * x - 2)], [6 * (1 - 2 * x), 6 * (1 - 3 * x)]],
+        ]
+    )
+
+
+def cubic_basis(s: float | jax.Array, t: float | jax.Array) -> jax.Array:
+    """Evaluate the cubic basis at one point on the reference square.
+
+    The (6, 4, 4) axes are (H, H_s, H_t, H_st, H_ss, H_tt), vertices
+    (0,0), (1,0), (1,1), (0,1), then nodal coefficients (p0, u, v, w).
+    Apply jax.vmap(cubic_basis) to evaluate paired vectors of s and t.
+    """
+    # Each derivative selects one order on each line at all four vertices.
+    ds = jnp.array([0, 1, 0, 1, 2, 0])[:, None]
+    dt = jnp.array([0, 0, 1, 1, 0, 2])[:, None]
+    a = _cubic_line(s)[ds, jnp.array([0, 1, 1, 0])]
+    b = _cubic_line(t)[dt, jnp.array([0, 0, 1, 1])]
+    # The s coefficient varies fastest within each vertex.
+    return (b[..., :, None] * a[..., None, :]).reshape(6, 4, 4)
+
+
+def fourier_basis(
+    phi: float | jax.Array,
+    n_tor: int,
+    n_period: int = 1,
+    *,
+    coordinates: bool = False,
+) -> jax.Array:
+    """Return values and first and second phi derivatives, shape (3, n_tor).
+
+    Columns are 1, cos(k phi), sin(k phi), ... for k = n_period, 2*n_period, ...
+    For mesh coordinates pass n_coord_tor, n_coord_period and coordinates=True
+    to negate the sine columns. Keep n_tor static under jit. For multiple
+    planes use e.g. jax.vmap(lambda phi: fourier_basis(phi, 3))(angles).
+    """
+    n_tor = index(n_tor)
+    if n_tor < 1 or n_tor % 2 == 0:
+        raise ValueError("n_tor must be a positive odd integer")
+    phi = jnp.asarray(phi, dtype=jnp.float64)
+    if phi.ndim:
+        raise ValueError("phi must be a scalar. Use vmap for multiple planes.")
+    k = jnp.arange(1, n_tor // 2 + 1, dtype=jnp.float64) * n_period
+    angle = k * phi
+    c, s = jnp.cos(angle), jnp.sin(angle)
+    cosine = jnp.stack((c, -k * s, -(k**2) * c))
+    sine = jnp.stack((s, k * c, -(k**2) * s)) * jnp.where(coordinates, -1.0, 1.0)
+    modes = jnp.stack((cosine, sine), axis=-1).reshape(3, n_tor - 1)
+    constant = jnp.array([[1.0], [0.0], [0.0]], dtype=jnp.float64)
+    return jnp.concatenate((constant, modes), axis=1)

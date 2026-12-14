@@ -1,0 +1,15 @@
+# Model 710, constant-step Gear integration
+theta = 1.0
+zeta = 0.5
+
+# Fourth-order diffusion
+eta_num = 1e-9
+visco_num = 1e-10
+d_perp_num = 2e-10
+k_perp_num = 1e-10
+
+# Heat and particle sources. Each Gaussian has amplitude, center and width.
+particles = 2e-7
+edge_particles = 1e-7
+heat = 3e-10
+heat_gaussians = [[1e-10, 0.4, 0.15]]

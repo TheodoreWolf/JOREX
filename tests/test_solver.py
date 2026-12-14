@@ -1,0 +1,306 @@
+"""Check the radial factorization, solver stopping rule and failure paths."""
+
+from fractions import Fraction
+
+import jax
+import numpy as np
+import pytest
+from scipy.sparse import bsr_matrix
+
+from jorex.radial import apply, build_preconditioner
+from jorex.solver import Solve, SolverSession, _matvec, _operator, measure_linear_residual, solve
+
+
+@pytest.fixture(scope="module")
+def system():
+    # Five blocks in three rings, with one axis block shared. Use asymmetric
+    # off-diagonals and cross-mode couplings so GMRES has to iterate.
+    rng = np.random.default_rng(199)
+    a = rng.normal(size=(90, 90))
+    ring = (np.arange(90) // 18 + 1) // 2
+    a[np.abs(ring[:, None] - ring[None, :]) > 1] = 0
+    a += 40 * np.eye(90)
+    return bsr_matrix(a, blocksize=(18, 18)), rng.normal(size=90)
+
+
+def test_bands_and_product(system):
+    matrix, b = system
+    dense = matrix.toarray()
+    op = _operator(matrix)
+    np.testing.assert_allclose(_matvec(op, b), dense @ b, atol=1e-13, rtol=1e-13)
+    factors = build_preconditioner(matrix, 2, op[0])
+    projected = dense.copy()
+    harmonic = np.arange(90) % 3 == 0
+    projected[harmonic[:, None] != harmonic[None, :]] = 0
+    np.testing.assert_allclose(
+        apply(factors, jax.device_put(b)), np.linalg.solve(projected, b), rtol=1e-13, atol=1e-15
+    )
+
+
+def test_restarted_solve(system):
+    matrix, b = system
+    result = solve(matrix, b, 2, restart=4, max_iter=32, rtol=1e-11)
+    assert 4 < result.iterations < 32
+    assert result.residual < 1e-11 * result.initial_residual
+    np.testing.assert_allclose(
+        result.increment, np.linalg.solve(matrix.toarray(), b), atol=1e-12, rtol=0
+    )
+    with pytest.raises(RuntimeError, match="did not converge"):
+        solve(matrix, b, 2, restart=4, max_iter=4, rtol=1e-13)
+    zero = solve(matrix, np.zeros_like(b), 2)
+    assert zero.iterations == 0
+    np.testing.assert_array_equal(zero.increment, np.zeros_like(b))
+
+
+@pytest.mark.parametrize(
+    "args,extra",
+    [
+        ({"restart": 1, "max_iter": 12}, {"correction_restart": 4}),
+        ({"restart": 4, "max_iter": 2}, {"correction_max_iter": 12}),
+    ],
+)
+def test_stronger_corrections_converge_without_changing_primary(args, extra):
+    # The large load is along an eigenvector of the first block. Its
+    # primary solve terminates in one iteration, leaving a small residual
+    # in a nearly skew-symmetric block where GMRES(1) stagnates.
+    a = np.eye(18)
+    a[0, 1] = a[1, 0] = 0.5
+    a[3, 4], a[4, 3] = -16, 16
+    matrix = bsr_matrix(a, blocksize=(18, 18))
+    b = np.zeros(18)
+    b[:2] = 1
+    b[3] = 2.0**-44
+    expected = np.zeros_like(b)
+    expected[:2] = 2 / 3
+    expected[3:5] = (b[3] / 257, -16 * b[3] / 257)
+    raw = solve(matrix, b, 1, **args)
+    assert raw.iterations == 1
+    assert not np.array_equal(raw.increment, expected)
+    session = SolverSession()
+    history = session.reuse_history()
+    for run in (solve, session.solve):
+        with pytest.raises(RuntimeError, match="correction 1 failed.*iteration limit"):
+            run(matrix, b, 1, **args, refinement_steps=6)
+        assert session.reuse_history() == history
+        corrected = run(matrix, b, 1, **args, refinement_steps=6, **extra)
+        assert (corrected.iterations, corrected.initial_residual, corrected.residual) == (
+            raw.iterations,
+            raw.initial_residual,
+            raw.residual,
+        )
+        assert corrected.refinement.unchanged
+        assert all(1 <= k < 12 for k in corrected.refinement.iterations)
+        if "correction_max_iter" in extra:
+            assert max(corrected.refinement.iterations) >= args["max_iter"]
+        np.testing.assert_array_equal(corrected.increment, expected)
+    assert session.reuse_history()["last"] == raw.iterations
+    assert session.factorizations == 1
+
+
+@pytest.mark.parametrize("width", [18, 24])
+def test_assembled_residual_recovers_small_term(width):
+    a = np.eye(width)
+    a[0, 1] = 2.0**-54
+    matrix = bsr_matrix(a, blocksize=(width, width))
+    b = np.ones(width)
+    solution = Solve(b, 1, 1.0, 0.0)
+    # Ordinary FP64 multiplication rounds away the second term in row 0.
+    np.testing.assert_array_equal(matrix @ b, b)
+    record = measure_linear_residual(matrix, b, solution)
+    assert record.residual_norm == 2.0**-54
+    assert record.relative == 2.0**-54 / np.sqrt(width)
+    assert record.relative_preconditioned is None
+    zero = np.zeros_like(b)
+    empty = measure_linear_residual(matrix, zero, Solve(zero, 0, 0.0, 0.0))
+    assert empty.relative is empty.relative_preconditioned is None
+    assert empty.residual_norm == empty.rhs_norm == 0
+
+
+def test_assembled_residual_reapplies_factors_after_corrections(system):
+    matrix, b = system
+    dense = matrix.toarray()
+    projected = dense.copy()
+    mean = np.arange(len(b)) % 3 == 0
+    projected[mean[:, None] != mean[None, :]] = 0
+    session = SolverSession(iter_precon=50)
+    for rhs in (b, b[::-1].copy()):
+        result = session.solve(matrix, rhs, 2, refinement_steps=5)
+        before = result.increment.copy()
+        check = measure_linear_residual(matrix, rhs, result, session)
+        assert check.relative == result.refinement.relative_after
+        # Form b-Ax with exact rational arithmetic, then solve the small
+        # preconditioner independently of the ring factorization.
+        exact = np.array(
+            [
+                float(
+                    Fraction(t)
+                    - sum(Fraction(a) * Fraction(x) for a, x in zip(row, before, strict=True))
+                )
+                for row, t in zip(dense, rhs, strict=True)
+            ]
+        )
+        reference = np.linalg.norm(np.linalg.solve(projected, exact)) / result.initial_residual
+        np.testing.assert_allclose(check.relative_preconditioned, reference, atol=0, rtol=1e-13)
+        np.testing.assert_array_equal(result.increment.view("u8"), before.view("u8"))
+        assert session.factorizations == 1
+    assert session.steps_since_update == 1
+    zero = np.zeros_like(b)
+    check = measure_linear_residual(matrix, zero, session.solve(matrix, zero, 2), session)
+    assert check.preconditioned_norm == check.initial_preconditioned_norm == 0
+    assert check.relative_preconditioned is check.relative is None
+
+
+def test_gmres_rejects_first_convergence_at_iteration_limit(system):
+    matrix, b = system
+    result = solve(matrix, b, 2, restart=4)
+    assert result.iterations > 4
+    session = SolverSession()
+    with pytest.raises(RuntimeError, match="JOREK iteration limit"):
+        session.solve(matrix, b, 2, restart=4, max_iter=result.iterations)
+    with pytest.raises(RuntimeError, match="^GMRES did not converge"):
+        session.solve(
+            matrix,
+            b,
+            2,
+            restart=4,
+            max_iter=result.iterations,
+            refinement_steps=2,
+            correction_max_iter=200,
+        )
+    assert session.factorizations == session.steps_since_update == 0
+    accepted = solve(matrix, b, 2, restart=4, max_iter=result.iterations + 1)
+    np.testing.assert_array_equal(accepted.increment, result.increment)
+    assert accepted.iterations == result.iterations
+
+
+def test_rejected_timestep_change_restores_old_factors(system):
+    a, b = system
+    different = a.copy()
+    different.data[:, 0] *= 2.0
+    fresh = SolverSession(iter_precon=50)
+    fresh.solve(a, b, 2)
+    expected = fresh.solve(a, 2 * b, 2)
+
+    solver = SolverSession(iter_precon=50)
+    solver.solve(a, b, 2)
+    original = solver.reuse_history()
+    with pytest.raises(ArithmeticError), solver._pending_step(new_block=True):
+        solver.solve(different, b, 2)
+        assert solver.factorizations == 2
+        raise ArithmeticError
+    assert solver.reuse_history() == original
+    recovered = solver.solve(a, 2 * b, 2)
+    assert solver.factorizations == 1
+    assert recovered.iterations == expected.iterations
+    np.testing.assert_array_equal(recovered.increment, expected.increment)
+
+
+def test_reuse_keeps_new_operator_and_rhs(system):
+    matrix, b = system
+    session = SolverSession(iter_precon=50, max_steps_no_update=1)
+    first = session.solve(matrix, b, 2)
+    np.testing.assert_array_equal(first.increment, solve(matrix, b, 2).increment)
+    for k, expected in [(1, 1), (2, 2)]:
+        current = matrix.copy()
+        current.data *= 1 + k / 100
+        load = np.roll(b, k)
+        step = session.solve(current, load, 2)
+        assert session.factorizations == expected
+        np.testing.assert_allclose(current @ step.increment, load, atol=1e-8, rtol=1e-8)
+    with pytest.raises(ValueError, match="fixed matrix"):
+        session.solve(matrix, b, 3)
+    with pytest.raises(ValueError, match="fixed matrix"):
+        session.solve(matrix, b, 2, restart=5)
+    with pytest.raises(ValueError, match="fixed matrix"):
+        session.solve(bsr_matrix(np.eye(90), blocksize=(18, 18)), b, 2)
+
+
+def test_refresh_depends_on_both_previous_iterations(system, monkeypatch):
+    matrix, b = system
+    session = SolverSession(iter_precon=10)
+    calls = []
+    iterations = iter((10, 11, 9, 12))
+
+    def step(matrix, rhs, ring_blocks, restart, max_iter, reuse, refinement_steps):
+        assert refinement_steps == 0
+        calls.append(reuse)
+        return Solve(np.zeros_like(rhs), next(iterations), 1.0, 0.0)
+
+    monkeypatch.setattr(session, "_step", step)
+    for _ in range(4):
+        session.solve(matrix, b, 2)
+    assert calls == [False, True, False, True]
+
+
+@pytest.mark.parametrize(
+    "previous,expected,age",
+    [
+        (8, [False, True, False, True], 1),  # Age limit alone triggers the refresh.
+        (11, [False, False, True, True], 2),  # Iteration limit alone triggers it.
+    ],
+)
+def test_resume_restores_both_counts_and_refresh_age(system, monkeypatch, previous, expected, age):
+    matrix, b = system
+    session = SolverSession(iter_precon=10, max_steps_no_update=3)
+    calls = []
+    iterations = iter([3, 10, 9, 5])
+
+    def step(matrix, rhs, ring_blocks, restart, max_iter, reuse, refinement_steps):
+        calls.append(reuse)
+        return Solve(np.zeros_like(rhs), next(iterations), 1.0, 0.0)
+
+    counters = {"factorizations": 4, "steps_since_update": 2, "previous": previous, "last": 10}
+    monkeypatch.setattr(session, "_step", step)
+    with pytest.raises(ValueError, match="one replayed"):
+        session.restore_reuse_history(**counters)
+    session.solve(matrix, b, 2)
+    for bad in ({"last": 200}, {"factorizations": 0}, {"steps_since_update": 4}):
+        with pytest.raises(ValueError, match="history"):
+            session.restore_reuse_history(**(counters | bad))
+    session.restore_reuse_history(**counters)
+    assert session.reuse_history() == counters
+    for _ in range(3):
+        session.solve(matrix, b, 2)
+    assert calls == expected
+    assert session.factorizations == 5
+    assert session.steps_since_update == age
+
+
+def test_refresh_releases_old_factors_before_allocation_and_retry(system, monkeypatch):
+    matrix, rhs = system
+    session = SolverSession(iter_precon=10, max_steps_no_update=1)
+    calls = []
+
+    def step(matrix, rhs, ring_blocks, restart, max_iter, reuse, refinement_steps):
+        assert reuse == (session._factors is not None)
+        calls.append(reuse)
+        if len(calls) == 3:
+            raise RuntimeError("Simulated failure while refreshing")
+        session._factors = object()
+        return Solve(np.zeros_like(rhs), 4, 1.0, 0.0)
+
+    monkeypatch.setattr(session, "_step", step)
+    session.solve(matrix, rhs, 2)
+    session.solve(matrix, rhs, 2)
+    with pytest.raises(RuntimeError, match="while refreshing"):
+        session.solve(matrix, rhs, 2)
+    assert session.factorizations == session.steps_since_update == 1
+    session.solve(matrix, rhs, 2)
+    assert calls == [False, True, False, False]
+    assert session.factorizations == 2 and session.steps_since_update == 0
+
+
+@pytest.mark.parametrize("limits", [{"iter_precon": -1}, {"max_steps_no_update": -1}])
+def test_invalid_session_limits(limits):
+    with pytest.raises(ValueError, match="nonnegative"):
+        SolverSession(**limits)
+
+
+def test_rejected_system(system):
+    matrix, b = system
+    with pytest.raises(ValueError, match="nonadjacent"):
+        solve(matrix, b, 1)
+    with pytest.raises(ValueError, match="FP64"):
+        solve(matrix, b.astype(np.float32), 2)
+    with pytest.raises(ValueError, match="limits"):
+        solve(matrix, b, 2, max_iter=0)
