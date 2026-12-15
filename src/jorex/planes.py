@@ -10,13 +10,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .compensated import rounded
 from .elements import gauss4
-from .fourier import combine
+from .fourier import Spectrum, combine
 
 
 def plane_integrals(inputs, *, xp=jnp):
     """Evaluate one element. Axes are Gauss point, plane, test DOF, trial DOF."""
     f = inputs
+    n_plane = f["eq_g"].shape[1]
 
     def point(name):
         return f[name].reshape(16, -1, 1, 1)
@@ -24,15 +26,16 @@ def plane_integrals(inputs, *, xp=jnp):
     def field(name):
         return xp.moveaxis(f[name], -1, 0)[..., None, None]
 
-    def separate(value):
-        # An FP64 product must be rounded before adding the next term.
-        return jax.lax.optimization_barrier(value) if xp is jnp else value
+    # Preserve both sides of the cancellations in the poloidal gradients
+    # and weak forces, including in the independent NumPy implementation.
+    def product(value):
+        return rounded(value) if xp is jnp else value
 
     def dot(a, b, c, d):
-        return separate(a * b) + separate(c * d)
+        return product(a * b) + product(c * d)
 
     def cross(a, b, c, d):
-        return separate(a * b) - separate(c * d)
+        return product(a * b) - product(c * d)
 
     r = point("x_g")
     rs, rt, zs, zt = map(point, ("x_s", "x_t", "y_s", "y_t"))
@@ -73,11 +76,11 @@ def plane_integrals(inputs, *, xp=jnp):
     f0 = 10.0
     step = inputs.get("tstep", 3000.0)
     implicit = 0.5 * step
-    bb = separate((100.0 + separate(px * px) + separate(py * py)) / r2)
+    bb = (100.0 + (px * px) + (py * py)) / r2
     dv = cross(vx, py, vy, px) / r
-    dv_k = separate(f0 / r * v) / r
+    dv_k = (f0 / r * v) / r
     dt_b = cross(tx, py, ty, px) / r
-    dt_n = separate(f0 / r * t) / r
+    dt_n = (f0 / r * t) / r
     ddv = cross(vx, ty, vy, tx) / r
     dbb = 2 * dot(tx, px, ty, py) / r2
     grad_product = dot(vx, tx, vy, ty)
@@ -87,39 +90,36 @@ def plane_integrals(inputs, *, xp=jnp):
 
     # Induction, momentum and the two algebraic constraints.
     rhs = [
-        separate(v * eta * (j - source) / r * jac * step)
-        + separate(v * cross(ps, ut, pt, us) * step)
-        - separate(v * f0 / r * up * jac * step),
-        -separate(0.5 * speed2 * rotate * jac * step)
-        - separate(rho_hat * r2 * w * advect * step)
-        + separate(v * cross(ps, jt, pt, js) * step)
-        - separate(mu * r * grad_w * jac * step)
-        - separate(v * f0 / r * jp * jac * step)
-        + separate(r2 * cross(vs, pressure_t, vt, pressure_s) * step),
-        -(dot(vx, px, vy, py) + separate(v * j)) / r * jac,
-        -(dot(vx, ux, vy, uy) + separate(v * w)) * r * jac,
+        (v * eta * (j - source) / r * jac * step)
+        + (v * cross(ps, ut, pt, us) * step)
+        - (v * f0 / r * up * jac * step),
+        -product(0.5 * speed2 * rotate * jac * step)
+        - product(rho_hat * r2 * w * advect * step)
+        + product(v * cross(ps, jt, pt, js) * step)
+        - product(mu * r * grad_w * jac * step)
+        - product(v * f0 / r * jp * jac * step)
+        + product(r2 * cross(vs, pressure_t, vt, pressure_s) * step),
+        -(dot(vx, px, vy, py) + (v * j)) / r * jac,
+        -(dot(vx, ux, vy, uy) + (v * w)) * r * jac,
     ]
     p = {
-        (0, 0): separate(v * t / r * jac) - separate(v * cross(ts, ut, tt, us) * implicit),
+        (0, 0): (v * t / r * jac) - (v * cross(ts, ut, tt, us) * implicit),
         (0, 1): -v * cross(ps, tt, pt, ts) * implicit,
         (0, 2): -eta * v * t / r * jac * implicit,
         (0, 5): -deta * v * t * (j - source) / r * jac * implicit,
         (1, 0): -v * cross(ts, jt, tt, js) * implicit,
-        (1, 1): -separate(r * rho_hat * grad_product * jac)
-        + separate(rho_hat * r2 * w * cross(vs, tt, vt, ts) * implicit)
-        + separate(r2 * dot(tx, ux, ty, uy) * rotate * jac * implicit),
+        (1, 1): -(r * rho_hat * grad_product * jac)
+        + (rho_hat * r2 * w * cross(vs, tt, vt, ts) * implicit)
+        + (r2 * dot(tx, ux, ty, uy) * rotate * jac * implicit),
         (1, 2): -v * cross(ps, tt, pt, ts) * implicit,
-        (1, 3): separate(rho_hat * r2 * t * advect * implicit)
-        + separate(r * grad_product * mu * jac * implicit),
-        (1, 4): separate(
-            0.5 * speed2 * cross(vx, r2 * ty, vy, dot(2 * r, t, r2, tx)) * jac * implicit
-        )
-        + separate(r2 * t * r2 * w * advect * implicit)
-        - separate(r2 * cross(vs * tt, temp, vt * ts, temp) * implicit)
-        - separate(r2 * cross(vs * t, temp_t, vt * t, temp_s) * implicit),
-        (1, 5): -separate(r2 * cross(vs * dens_t, t, vt * dens_s, t) * implicit)
-        - separate(r2 * cross(vs * rho, tt, vt * rho, ts) * implicit)
-        + separate(dmu * t * grad_w * r * jac * implicit),
+        (1, 3): (rho_hat * r2 * t * advect * implicit) + (r * grad_product * mu * jac * implicit),
+        (1, 4): (0.5 * speed2 * cross(vx, r2 * ty, vy, dot(2 * r, t, r2, tx)) * jac * implicit)
+        + (r2 * t * r2 * w * advect * implicit)
+        - (r2 * cross(vs * tt, temp, vt * ts, temp) * implicit)
+        - (r2 * cross(vs * t, temp_t, vt * t, temp_s) * implicit),
+        (1, 5): -(r2 * cross(vs * dens_t, t, vt * dens_s, t) * implicit)
+        - (r2 * cross(vs * rho, tt, vt * rho, ts) * implicit)
+        + (dmu * t * grad_w * r * jac * implicit),
         (2, 0): grad_product / r * jac,
         (2, 2): v * t / r * jac,
         (3, 1): grad_product * r * jac,
@@ -134,44 +134,40 @@ def plane_integrals(inputs, *, xp=jnp):
     def transport(i, value, sx, sy, ss, st, sp, parallel, compression):
         perp = 1e-7
         a = (parallel - perp) * r
-        anis = separate(a / bb)
+        anis = a / bb
         iso = perp * r
-        along = (separate(f0 / r * sp) + separate(sx * py) - separate(sy * px)) / r
+        along = (product(f0 / r * sp) + product(sx * py) - product(sy * px)) / r
         dalong = cross(sx, ty, sy, tx) / r
         adv = cross(ss, ut, st, us)
         comp = v * 2 * compression * r
         rhs.append(
-            separate(v * r2 * adv * step)
-            + separate(comp * value * uy * jac * step)
-            - separate(anis * dv * along * jac * step)
-            - separate(iso * dot(vx, sx, vy, sy) * jac * step)
+            (v * r2 * adv * step)
+            + (comp * value * uy * jac * step)
+            - (anis * dv * along * jac * step)
+            - (iso * dot(vx, sx, vy, sy) * jac * step)
         )
-        rhs_k.append(
-            -separate(anis * dv_k * along * jac * step) - separate(iso * (v * sp / r2) * jac * step)
-        )
+        rhs_k.append(-(anis * dv_k * along * jac * step) - (iso * (v * sp / r2) * jac * step))
         p[i, 0] = (
-            -separate(a * dbb / (bb * bb) * dv * along * jac * implicit)
-            + separate(anis * ddv * along * jac * implicit)
-            + separate(anis * dv * dalong * jac * implicit)
+            -(a * dbb / (bb * bb) * dv * along * jac * implicit)
+            + (anis * ddv * along * jac * implicit)
+            + (anis * dv * dalong * jac * implicit)
         )
-        k[i, 0] = -separate(a * dbb / (bb * bb) * dv_k * along * jac * implicit) + separate(
+        k[i, 0] = -(a * dbb / (bb * bb) * dv_k * along * jac * implicit) + (
             anis * dv_k * dalong * jac * implicit
         )
-        p[i, 1] = -separate(v * r2 * cross(ss, tt, st, ts) * implicit) - separate(
+        p[i, 1] = -(v * r2 * cross(ss, tt, st, ts) * implicit) - (
             comp * value * ty * jac * implicit
         )
         p[i, i] = (
-            separate(v * t * r * jac)
-            - separate(v * r2 * cross(ts, ut, tt, us) * implicit)
-            - separate(comp * t * uy * jac * implicit)
-            + separate(anis * dv * dt_b * jac * implicit)
-            + separate(iso * grad_product * jac * implicit)
+            (v * t * r * jac)
+            - (v * r2 * cross(ts, ut, tt, us) * implicit)
+            - (comp * t * uy * jac * implicit)
+            + (anis * dv * dt_b * jac * implicit)
+            + (iso * grad_product * jac * implicit)
         )
         k[i, i] = anis * dv_k * dt_b * jac * implicit
         n[i, i] = anis * dv * dt_n * jac * implicit
-        kn[i, i] = separate(anis * dv_k * dt_n * jac * implicit) + separate(
-            iso * (v * t / r2) * jac * implicit
-        )
+        kn[i, i] = (anis * dv_k * dt_n * jac * implicit) + (iso * (v * t / r2) * jac * implicit)
 
     transport(4, rho, rx, ry, dens_s, dens_t, dens_p, 0.0, 1.0)
     transport(5, temp, cx, cy, temp_s, temp_t, temp_p, 1.0, 5.0 / 3.0 - 1.0)
@@ -180,15 +176,15 @@ def plane_integrals(inputs, *, xp=jnp):
     wst = xp.outer(weights, weights).reshape(16, 1, 1, 1, 1)
     groups = (p, n, k, kn)
     mat_stack = xp.stack(
-        [xp.broadcast_to(a, (16, 4, 16, 16)) for group in groups for a in group.values()],
+        [xp.broadcast_to(a, (16, n_plane, 16, 16)) for group in groups for a in group.values()],
         axis=1,
     )
     vec_stack = xp.stack(
-        [xp.broadcast_to(a, (16, 4, 16, 1)) for a in (*rhs, *rhs_k)],
+        [xp.broadcast_to(a, (16, n_plane, 16, 1)) for a in (*rhs, *rhs_k)],
         axis=1,
     )
-    mat_terms = separate(mat_stack * wst)
-    vec_terms = separate(vec_stack * wst)
+    mat_terms = mat_stack * wst
+    vec_terms = vec_stack * wst
     if xp is np:
         mat_int = np.add.accumulate(mat_terms, axis=0)[-1]
         vec_int = np.add.accumulate(vec_terms, axis=0)[-1]
@@ -202,7 +198,7 @@ def plane_integrals(inputs, *, xp=jnp):
 
     def unpack_matrix(group, offset):
         count = len(group)
-        grid = xp.zeros((6, 6, 4, 16, 16), dtype=xp.float64)
+        grid = xp.zeros((6, 6, n_plane, 16, 16), dtype=xp.float64)
         if count:
             rows_idx = np.array([i for i, _ in group], dtype=np.int32)
             cols_idx = np.array([j for _, j in group], dtype=np.int32)
@@ -211,19 +207,20 @@ def plane_integrals(inputs, *, xp=jnp):
                 grid = grid.at[rows_idx, cols_idx].set(values)
             else:
                 grid[rows_idx, cols_idx] = values
-        return grid.transpose(2, 3, 0, 4, 1).reshape(4, 96, 96), offset + count
+        return grid.transpose(2, 3, 0, 4, 1).reshape(n_plane, 96, 96), offset + count
 
     mat_p, off = unpack_matrix(p, 0)
     mat_n, off = unpack_matrix(n, off)
     mat_k, off = unpack_matrix(k, off)
     mat_kn, _ = unpack_matrix(kn, off)
-    vec_rhs = vec_int[:6, :, :, 0].transpose(1, 2, 0).reshape(4, 96)
-    vec_rhs_k = vec_int[6:, :, :, 0].transpose(1, 2, 0).reshape(4, 96)
+    vec_rhs = vec_int[:6, :, :, 0].transpose(1, 2, 0).reshape(n_plane, 96)
+    vec_rhs_k = vec_int[6:, :, :, 0].transpose(1, 2, 0).reshape(n_plane, 96)
     return mat_p, mat_n, mat_k, mat_kn, vec_rhs, vec_rhs_k
 
 
 def ordered_element(inputs):
-    return combine(*plane_integrals(inputs))
+    modes = inputs.get("spectrum", Spectrum())
+    return combine(*plane_integrals(inputs), n_tor=modes.n_tor, n_period=modes.n_period)
 
 
 _ORDERED_KEYS = (
@@ -268,6 +265,7 @@ def ordered_batches(state, batch_size=32):
         raise ValueError("Expected a positive timestep and batch size")
     data = ordered_inputs(state)
     constants = {k: data[k] for k in ("H", "H_s", "H_t")}
+    constants["spectrum"] = Spectrum(state.n_tor, state.n_period)
     if state.tstep != 3000.0:
         constants["tstep"] = state.tstep
     ne = len(state.vertex)

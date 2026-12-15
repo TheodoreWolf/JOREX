@@ -143,3 +143,64 @@ def test_transport_tangent_against_finite_differences():
 def test_invalid_physics(bad):
     with pytest.raises(ValueError):
         FullMHD(**bad)
+
+
+def test_poloidal_resistivity_terms():
+    q = np.zeros((5, 8))
+    q[0, 6:] = [1.0, 0.2]
+    q[1, 2], q[2, 1] = 0.25, -0.5
+    q[1, 0], q[2, 0] = 2.0, 1.0
+    q[4, :3] = [7.0, 1.0, 3.0]
+    basis = np.array([[0.9, 0.3, -0.4, 2.0]])
+    source = np.array([[2.0, 3.0, 1.0]])
+
+    def induction(**kw):
+        p = FullMHD(eta=0.4, eta_num=0.1, **kw)
+        return weak_form(q, 2.0, 4.0, source, basis, p)[:, 0, :3]
+
+    full = induction()
+    simple = induction(eta_araz_simple=True)
+    off = induction(eta_araz_on=False)
+    const = induction(eta_araz_on=False, eta_araz_const=0.2)
+    # Only the resistive poloidal curl sees the simplified toroidal field.
+    np.testing.assert_allclose(
+        full[0, 1:] - simple[0, 1:], 0.4 * np.array([-0.4 * 2 + 0.9 * 2, -0.3 * 2 + 0.9 * 3])
+    )
+    np.testing.assert_allclose(full[1], simple[1])
+    np.testing.assert_allclose(
+        simple[0, 1:], 0.4 * 0.75 * np.array([-0.4, -0.3]) - 0.2 * np.array([1.0, 3.0])
+    )
+    np.testing.assert_allclose(off[:, 1:], 0.0, atol=1e-15)
+    np.testing.assert_allclose(const[0, 1:], 0.2 * 2.75 * np.array([-0.4, -0.3]))
+    np.testing.assert_allclose(const[1, 1:], 0.0, atol=1e-15)
+    np.testing.assert_allclose([simple[0, 0], const[0, 0], off[0, 0]], full[0, 0])
+    with pytest.raises(ValueError, match="eta_araz_on"):
+        FullMHD(eta_araz_const=0.1)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_diamagnetic_and_resistive_induction_tangent(enabled):
+    rng = np.random.default_rng(812)
+    q = jnp.asarray(rng.normal(size=(4, 8))).at[0, 6:].set(jnp.array([1.4, 0.003]))
+    direction = jnp.asarray(rng.normal(size=(4, 8))).at[:, 7].multiply(0.001)
+    basis, source = rng.normal(size=(2, 3, 3))
+    args = (2.5, 3.0, source, basis)
+    physics = FullMHD(
+        eta=0.02,
+        eta_t_dependent=True,
+        eta_araz_simple=True,
+        tau_ic=0.001,
+        tau_ic_araz_on=enabled,
+        jorek_linearization=False,
+    )
+    jac, rhs, _ = _point(q, *args, physics)
+    tangent = np.einsum("...ij,ij->...", jac, direction)
+    h = 1.0e-5
+    fd = (
+        weak_form(q + h * direction, *args, physics) - weak_form(q - h * direction, *args, physics)
+    ) / (2 * h)
+    np.testing.assert_allclose(tangent[..., :3], fd[..., :3], rtol=1.0e-7, atol=1.0e-9)
+    other = weak_form(q, *args, replace(physics, tau_ic_araz_on=not enabled))
+    np.testing.assert_allclose(rhs[..., 0], other[..., 0])
+    np.testing.assert_allclose(rhs[..., 3:], other[..., 3:])
+    assert np.max(abs(rhs[..., 1:3] - other[..., 1:3])) > 1.0e-6

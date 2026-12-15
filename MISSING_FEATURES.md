@@ -1,147 +1,62 @@
-# Missing Features Relative to JOREK (Roadmap & TODO)
+# JOREX feature coverage and roadmap
 
-This document compares **JOREX** (our pure-JAX port) against upstream [JOREK](https://github.com/iterorganization/JOREK) (pinned reference commit `638fdb26`) and provides a prioritized engineering TODO list for turning JOREX into a general, GPU-native tokamak MHD simulator.
+The reference is [JOREK revision 638fdb26](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b). A check means a working implementation for the stated scope. Open items include the boundaries of that scope. The [trajectory guide](tests/data/trajectories/README.md) explains the comparisons, tolerances and reproduction steps. [Upstream observations and reproducers](UPSTREAM_JOREK_ISSUES.md) are separate.
 
-Design principle: JOREX targets **physical / simulator-level agreement** with JOREK (growth rates, energies, mode amplitudes/shapes, and solver tolerances), **not** bit-for-bit CPU/GPU parity.
+## P0 · Generality and startup
 
----
+- [x] **Fourier spectrum.** Models 199, 303, 401, 600, 710 and 750 use packed real harmonics, FFT synthesis and analysis, toroidal derivatives, configurable planes and periodicity. Energy, field comparisons and positivity checks handle multiple sine and cosine pairs. The reference cases exercise one, three and five coefficients, including physical modes 0, 2 and 4.
+- [x] **Mesh connectivity.** Assemble unrefined cubic Bézier quadrilaterals using their global index map. Locate the magnetic axis and exterior limiter edges independently of radial node ordering. Generate rectangular, shaped polar, square–polar and closed flux-aligned grids.
+- [x] **Sparse solves.** Assemble BSR blocks on device or host. Use radial bands when available. For a general sparse graph, compare the native and reverse Cuthill–McKee bandwidths and factor the narrower block bands in JAX. For wider graphs, optionally order by nested dissection and eliminate sparse fronts in batches. Support default, user-specified and weighted overlapping mode families, restarted GMRES, FGMRES, BiCGSTAB and a coupled direct LU solve. Factor reuse and compensated iterative refinement are optional.
+- [x] **Fixed-boundary equilibrium.** Solve Grad–Shafranov by Picard or moving-axis Newton iteration. The CPU setup uses SciPy. The differentiable JAX solve supports profile-scale sensitivities. Project fields and seed individual harmonics by field, optionally randomizing phases.
+- [x] **EQDSK.** Read G-EQDSK flux grids, contours and profiles. Trace a closed core, re-solve for force balance and initialize evolution. Users can choose the measured pressure or reconstruct profiles from the supplied derivatives. Check consistency before interpreting a reconstructed equilibrium.
+- [x] **Namelists and profiles.** Read the supported subset of `&in1`, scalar or multi-block time schedules, solver options and numerical profiles. Evaluate analytic profiles and tables for density, total or species temperature, FF′, ion and electron diffusivity, rotation and neoclassical terms. See `RunConfiguration.ignored_keys` for unused names.
+- [x] **Archived references.** Isolate the optional two-rank Model 710 current-drive behavior in [legacy.py](src/jorex/legacy.py). Ordinary runs use one flux normalization on every row. Compensated operations retain explicit rounding where cancellation affects small perturbations.
+- [ ] **Diverted topology.** Generate single-null and double-null grids, open field lines, private flux, wall extensions and multiple physical boundary regions. The current solver assumes a fixed limiter with nested surfaces for initialization. Magnetic lines can be followed to that limiter.
+- [ ] **Sparse scalability.** Nested dissection lowers storage on the [4,050-element test](tests/data/trajectories/README.md#sparse-lu). Dense separators can still dominate memory, and pivoting stays within each front. Evaluate subdomains, block ILU or multigrid on larger geometries.
+- [ ] **Configuration coverage.** Cover additional model and grid namelists, sparse physical mode lists, external F and potential profiles in the evolution equations. `read_profile_files` can inspect additional tables. Passing an unsupported active table to the solver raises an error.
+- [ ] Retire the deprecated `two_rank` keyword and archived CLI presets when the old MPI fixtures are replaced.
 
-## 1. What JOREX Implements Today
+## P1 · Tokamak physics and boundaries
 
-| Area | Currently Implemented in JOREX |
-|---|---|
-| **Physics models** | Reduced MHD **Model 199** ($\psi, u, j, \omega, \rho, T$) and single-temperature compressible full MHD **Model 710** ($A_3, A_R, A_Z, u_R, u_Z, u_\phi, \rho, T$). |
-| **Model 710 physics** | Equilibrium $F(\psi)$ current drive (hardcoded `kink` and `tear` circular profiles), isotropic & anisotropic viscosity / particle / heat transport, temperature-dependent $\eta(T)$, $\mu(T)$, $\kappa_\parallel(T)$, ion-diamagnetic drift ($\tau_{\mathrm{IC}}$), Ohmic heating, 4th-order hyperdiffusion, constant + Gaussian particle/heat sources, `linear_run`, `fix_axis_nodes`. |
-| **Spatial discretization** | Axisymmetric 2D bi-cubic ($G^1$, `n_order=3`) Bézier finite elements on **unrefined circular fixed-boundary grids** with **3 toroidal harmonics ($n=0,1$)** and **4 toroidal planes** (`n_period=1`). |
-| **Time integration** | Linearized single-step implicit Crank-Nicolson ($\theta=0.5, \zeta=0$) and variable-step Gear/BDF2 ($\theta=1, \zeta=0.5$). |
-| **Assembly & linear solver** | Host (`scipy.sparse.bsr_matrix`) and device (`jorex.device_assembly`) BSR assembly; pure-JAX **radial-ring block-tridiagonal preconditioner** (`jorex.radial`) + left-preconditioned restarted GMRES (`jorex.solver`) with JOREK-style factor reuse (`SolverSession`) and optional compensated iterative refinement (`jorex.refinement`). |
-| **I/O & diagnostics** | Loading JOREK HDF5 restarts (`rst_hdf5_version` 0–2) and writing compact JOREX HDF5 checkpoints; modal magnetic/kinetic energies (`jorex.diagnostics`); mean/$n=1$/total magnetic norms + amplitude/phase/coherence fit (`jorex.magnetic`); continuous cubic positivity bounds for $\rho, T$ (`jorex.positivity`). |
+| Model | Evolving fields and constraints | Features exercised |
+| --- | --- | --- |
+| 199 | ψ, u, j, ω, ρ, T | Nonlinear tearing, current drive, transport, Ohmic heating, linear evolution, hyperdiffusion and variable-step Gear |
+| 303 | 199 plus parallel velocity | Pressure waves, parallel momentum, toroidal rotation, diamagnetic terms, neoclassical friction and Taylor–Galerkin stabilization |
+| 401 | 303 with separate Ti and Te | Ion–electron heat exchange, separate conduction and heating, drift, rotation and stabilization |
+| 600 | ψ, u, j, ω, ρ, T or Ti and Te, parallel velocity | Conservative momentum, local Coulomb logarithm, inward pinch, perpendicular and parallel viscous heating, collisional exchange |
+| 710 | A₃, Aᵣ, Aᶻ, uᵣ, uᶻ, uφ, ρ, T | Linear kink and nonlinear evolution, anisotropic transport, thermal coefficients, current drive, induction switches, ion drift, rotation, neoclassical friction and hyperdiffusion |
+| 750 | A₃, Aᵣ, Aᶻ, uᵣ, uᶻ, uφ, ρ, T or Ti and Te, optional ρₙ | Pure plasma or diffusive hydrogenic neutrals, species pressure, anisotropic conduction, heat transfer, ionization, recombination, radiation cooling, temperature-dependent resistivity and viscosity, ion drift and fourth-order diffusion |
 
----
+- [x] Compose the reduced models with `ReducedMHD`, `ParallelFlow` and `TwoTemperature`. Control the full-MHD induction terms with `eta_araz_on`, `eta_araz_simple`, `eta_araz_const` and `tau_ic_araz_on`.
+- [x] Evolve separate ion and electron temperatures and diffusive hydrogenic neutrals (ionization, recombination, line/bremsstrahlung/background radiative cooling and anisotropic neutral diffusion) in [full MHD](tests/data/trajectories/README.md#modular-full-mhd). Check signed species and neutral responses, magnetic growth and continuation through JOREK.
+- [ ] Extend Model 600 to fluid neutrals, and extend the modular 600 and 750 families to charge exchange, impurities, ADAS radiation and runaway electrons.
+- [x] Calculate Sauter bootstrap current in Models 303, 401 and 710 for singly charged plasmas, with the surface-dependent trapped fraction and the equilibrium contribution subtracted. Verify the signed current or magnetic-potential response against matched controls. Model 710 needs the upstream changes described in the [reference guide](tests/data/trajectories/README.md#bootstrap-current-and-controls).
+- [x] Add Gaussian and tabulated inward pinch, cylindrical viscous stress, viscous heating and temperature limits in the pure-plasma [Model 600](tests/data/trajectories/README.md#modular-reduced-mhd) builds.
+- [ ] Add external poloidal fields and X-point transport cutoffs. Complete additional profile-dependent viscosity and hyperdiffusion options.
+- [x] Drive fixed-boundary magnetic harmonics with flux and derivative tables, scheduled ramps, adaptive timesteps and device rollouts. The driven-slot boundary constraints depend on the model. See [reference coverage](tests/data/trajectories/README.md#driven-boundary-tests).
+- [ ] Implement Bohm/Mach-1 outflow, parallel-velocity smoothing and sheath heat-flux conditions.
+- [ ] Couple a free boundary to STARWALL or CARIDDI vacuum response matrices, time-dependent PF coil currents and resistive-wall currents.
+- [ ] Generalize to higher-order elements, polar-axis coordinate transformations, local refinement and constrained hanging nodes.
 
-## 2. Prioritized Missing Features & TODO List
+## P2 · Time integration, stabilization and scale
 
-### P0 — Core Generality & Standalone Usability (Next Up)
+- [x] Crank–Nicolson, implicit Euler and variable-step Gear history. `advance_adaptive` and `DeviceStepper` retry failed steps from the accepted state. Successful rollouts can regrow the step and clip it to a final time.
+- [x] Inexact Newton iterations, decreasing-residual line search, iteration limits, step rejection and implicit derivatives of the converged root. The nonlinear option keeps inertia at the start of the step and evaluates forces at both endpoints. The JOREK option uses its original linear residual.
+- [x] Device stepping, fixed and bounded rollouts, factor reuse, JIT, JVP, reverse derivatives and batching on a single device.
+- [x] Fourth-order diffusion, thermal and density safeguards for the implemented model terms, continuous cubic positivity checks on the host and Taylor–Galerkin terms in Models 303 and 401.
+- [ ] Add variational multiscale stabilization, shock capturing, more extensive positivity control and error-based adaptive integration. Current retry logic detects numerical failure and inadmissible states. It does not estimate local truncation error.
+- [ ] Shard assembly, Fourier transforms and mode-family solves across GPUs. Profile memory and communication on production meshes.
 
-These are the biggest structural gaps preventing JOREX from running general tokamak MHD simulations end-to-end on GPU.
+## P3 · Diagnostics, coupling and other models
 
-- [ ] **Arbitrary toroidal harmonics & plane counts ($n_{\mathrm{tor}} > 3$, $n_{\mathrm{plane}} > 4$, $n_{\mathrm{period}} > 1$)**
-  - *Gap:* `fourier.py`, `planes.py`, `kink.py`, `model710.py`, `diagnostics.py`, `magnetic.py`, `positivity.py`, `radial.py`, and `timestep.py` are hardcoded to 3 harmonics ($n=0,1$), 4 planes, and 1 period. (Only `model199.py` generalizes $n_{\mathrm{tor}}$.)
-  - *TODO:* Replace 4-plane formulas with batched real FFTs (`jnp.fft.rfft` / `irfft`) over arbitrary $n_{\mathrm{plane}}$ and mode lists (`det_modes`), generalize diagnostics and positivity bounds to arbitrary harmonic spectra, and generalize the preconditioner to arbitrary mode-family partitions (`autodistribute_modes`, custom and overlapping mode families with `weights_per_family`).
+- [x] Read JOREK restart versions 0–2 and write compact checkpoints or JOREK v2 restarts with time histories. Verify continuation by the Fortran solver. Balance channels without a JOREX measurement are marked missing.
+- [x] Compute harmonic and modal energies, magnetic amplitude and phase, fitted growth rates, density, temperature and parallel-flow errors, volume integrals, signed safety factors, closed contours and flux-surface averages. Compare profiles against JOREK postprocessing.
+- [x] Sample fields in physical coordinates, trace magnetic lines in both toroidal directions, record Poincaré crossings, connection lengths and limiter intersections. Export sections, periodic toroidal volumes and field lines as binary VTK for ParaView.
+- [ ] Complete 3D balances, strike-point heat flux, SOL currents, wall forces, synthetic diagnostics and IMAS IDS exchange.
+- [ ] Add pellet ablation, SPI, massive gas injection, ECCD, actuator waveforms and feedback control.
+- [ ] Implement full-orbit and guiding-center particles, initialization, collisions, radiation and fluid coupling.
+- [ ] Add 3D geometry harmonics, GVEC import and stellarator equations.
 
-- [ ] **General / non-circular mesh topologies & X-point geometries**
-  - *Gap:* `timestep.py` and `radial.py` require a circular mesh with a single outer boundary ring (`boundary == 2`) ordered strictly by radial rings. Diverted (single-null, double-null), SOL, private-flux, and wall-extended meshes are unsupported.
-  - *TODO:* Remove circular-ring assumptions from assembly, boundary indexing, and diagnostics; support arbitrary unstructured quad Bézier connectivity and multi-region boundary markers.
+## How to check a new item
 
-- [ ] **General GPU-native sparse solver & preconditioner (beyond circular ring-tridiagonal)**
-  - *Gap:* `radial.py` relies on a strict block-tridiagonal ring structure that fails on X-point, double-null, and refined meshes. JOREK relies on sparse direct solvers per toroidal mode family (MUMPS, PaStiX, STRUMPACK) inside GMRES (or standalone direct solve when `gmres = .false.`).
-  - *TODO:* Add a general sparse preconditioner/solver backend per mode family that runs on GPU for arbitrary mesh graphs (e.g., JAX FFI to cuDSS / batched sparse LU, block-ILU/AMG, or domain-decomposition / nested-dissection preconditioners), plus optional direct solve and BiCGSTAB/FGMRES.
-
-- [ ] **Grid generation & Grad-Shafranov equilibrium solver (start without Fortran restarts)**
-  - *Gap:* JOREX cannot initialize a simulation from scratch; every run currently requires a pre-built Fortran HDF5 restart file.
-  - *TODO:* Port JOREK's equilibrium pipeline:
-    - Initial grids (`grid_polar_bezier`, `grid_bezier_square`, `grid_bezier_square_polar`)
-    - Fixed-boundary (and later free-boundary) Grad-Shafranov solver (`models/equilibrium.f90`, Picard & Newton GS)
-    - Flux-surface aligned mesh generators (`grid_flux_surface`, `grid_xpoint`, `grid_double_xpoint`, `grid_xpoint_wall`)
-    - Initial condition & perturbation setup (`initial_conditions.f90`: equilibrium field projection + deterministic/random/mode-targeted seeds, EQDSK/g-file import)
-
-- [ ] **General namelist / configuration & numerical profile ingestion**
-  - *Gap:* Model 199 in `timestep.py` is tied to hardcoded `tear_circ_199` parameters (`planes.py`), and Model 710 only supports two hardcoded `CircularProfile` presets (`KINK`, `TEAR`) with analytical $FF'$ and $T(\psi)$.
-  - *TODO:*
-    - Wire `model199.py` into `timestep.py` with configurable parameters (eliminating the hardcoded `tear_circ_199` path in `planes.py`).
-    - Add a JOREK namelist (`input`) / structured TOML/YAML parser covering time blocks (`nstep_n`, `tstep_n`), transport profiles, sources, and solver controls.
-    - Support 1D tabulated numerical profiles from disk (`rho_file`, `T_file`, `Te_file`, `Ti_file`, `ffprime_file`, `Fprofile_file`, `d_perp_file`, `zk_perp_file`, `v_pinch_file`, `rot_file`, `neo_file`, `Phi_file`) with spline/cubic-derivative evaluation (`read_num_profiles.f90`).
-
-- [ ] **Refactor legacy bit-matching host code into pure vectorized JAX**
-  - *Gap:* `ordered_inputs.py`, `kink.py`, `diagnostics.py`, `planes.py`, and `model710_tangents.py` still contain scalar Python/libm loops (`_scalar_map`, `math.pow`), host-side preprocessing, `jax.lax.optimization_barrier` fences, and a `two_rank` flag that reproduces an MPI broadcast bug from a pinned Fortran revision.
-  - *TODO:* Vectorize Gauss-point geometry, axis finding, and profile evaluation directly on the JAX device; remove unnecessary `optimization_barrier`s; make `--device-assembly` the default on GPU so an entire multi-step trajectory can stay device-resident (enabling `jax.lax.scan` and end-to-end `jax.grad`).
-
----
-
-### P1 — Core Tokamak Physics & Boundary Conditions
-
-- [ ] **Modular Reduced MHD (`model600`) & Full MHD (`model750`) families**
-  - *Gap:* Upstream JOREK unifies production models into composable families (`model600` for reduced MHD, `model750` for full MHD). JOREX currently only covers legacy `model199` (no $v_\parallel$, single $T$) and `model710` (single $T$, no neutrals/impurities).
-  - *TODO:* Implement composable JAX physics extensions:
-    - Parallel velocity $v_\parallel$ in reduced MHD (`model303`/`model600` `with_vpar`) — essential for sound waves, SOL flows, and ELMs
-    - Two-temperature ($T_e, T_i$) evolution with electron–ion equilibration $P_{ei}$ and separate $\kappa_{e/i,\parallel,\perp}$ (`model401`/`model600` `with_TiTe`, `model711`/`model750`)
-    - Fluid neutrals ($\rho_n$) with ionization/recombination/charge-exchange (`model500`/`model600`/`model712`/`model750`, `mod_atomic_coeff_deuterium`)
-    - Fluid impurities ($\rho_{\mathrm{imp}}$) with coronal/ADAS radiation cooling (`mod_impurity`, `adas`)
-    - Runaway electron fluid extension (`with_refluid`)
-
-- [ ] **Missing physics terms inside Models 199 & 710**
-  - *Model 199 gaps (in `timestep.py` / `planes.py` / `model199.py`):* Configurable `dt`/`theta`/`zeta` (Gear/BDF2), `eta_num`, `visco_num`, `eta_ohmic`, `d_par`, particle/heat sources, `linear_run`, temperature caps (`T_max_eta`, `T_max_eta_ohm`), and X-point negative-threshold guards.
-  - *Model 710 gaps:* Bootstrap current (`mod_bootstrap_functions` with $q(\psi)$ and trapped-particle fraction $f_t$ splines), neoclassical poloidal viscosity / friction (`NEO`, `neo_coef`), equilibrium toroidal rotation (`V_0`, `num_rot`), diamagnetic drift (`diamag`, `wdia`), inward particle pinch (`v_pinch`), viscous heating, external poloidal field (`use_epf`), X-point temperature cuts (`T_min`, `T_min_ZKpar`), and switches (`eta_ARAZ_on`, `eta_ARAZ_simple`, `tauIC_ARAZ_on`).
-
-- [ ] **Open field-line, divertor sheath & RMP boundary conditions**
-  - *Gap:* `assembly.py` only enforces fixed-boundary Dirichlet wall penalties (`1e12`) for markers `0–3`.
-  - *TODO:* Port `mod_boundary_matrix_open.f90` and `mod_boundary_conditions.f90` features:
-    - Bohm / Mach-1 parallel flow boundary conditions at divertor targets (`Mach1_openBC`, `mach_one_bnd_integral`, `Vpar_smoothing`)
-    - Sheath heat-flux transmission boundary conditions (`sheath_heatflux_bc`)
-    - Time-dependent external Resonant Magnetic Perturbations (`RMP_on`, `read_RMP_profiles`, harmonic spectra and ramp waveforms)
-
-- [ ] **Free-boundary MHD & resistive wall coupling (`vacuum/`)**
-  - *Gap:* Fixed ideal-wall boundary only; no vacuum domain, external coils, or resistive wall.
-  - *TODO:* Implement STARWALL / CARIDDI response-matrix interface (`vacuum.f90`, `vacuum_response.f90`, `vacuum_equilibrium.f90`), wall eddy-current potential evolution ($Y_k$), external PF coil current waveforms (`coil_field.dat`), and free-boundary boundary-condition coupling for VDEs, RWMs, and disruptions.
-
-- [ ] **Higher-order $G^m$ Bézier elements, axis transformation & local mesh refinement**
-  - *Gap:* Fixed bi-cubic (`n_order=3`, 4 DOFs/node) elements, unrefined meshes only, no polar axis coordinate transformation.
-  - *TODO:*
-    - Generalize Bézier basis construction (`elements.py`) to arbitrary odd polynomial order ($G^m$ continuity, e.g., quintic `n_order=5`)
-    - Polar magnetic-axis coordinate treatment (`grids/mod_axis_treatment.f90`)
-    - Local element $h$-refinement with constrained/hanging nodes (`refinement/`)
-
----
-
-### P2 — Numerics, Stabilization & Multi-GPU Scaling
-
-- [ ] **Nonlinear Newton / Inexact-Newton iterations**
-  - *Gap:* Only a single linearized implicit step is performed per timestep.
-  - *TODO:* Add optional nonlinear Newton / Picard sub-iterations (`solvers/mod_newton_solver.f90`) with residual tolerance checks and line search / damping for strongly nonlinear transients.
-
-- [ ] **Adaptive timestepping & automatic step recovery**
-  - *Gap:* Fixed or manually listed `--tstep` values; non-convergence or negative $\rho/T$ aborts the run.
-  - *TODO:* Automatic timestep halving/retry on GMRES failure or `PositivityError`, and gradual timestep growth when solves converge quickly.
-
-- [ ] **Numerical stabilization schemes**
-  - *Gap:* Only 4th-order hyperdiffusion (`*_num`) and `corr_neg_temp` are implemented.
-  - *TODO:* Variational Multiscale Stabilization (VMS), shock capturing (`shock_capturing`), Taylor-Galerkin stabilization (`tgnum`), and density floor/positivity stabilization (`corr_neg`).
-
-- [ ] **Multi-GPU scaling & differentiable simulation**
-  - *Gap:* Single-device execution with host-side assembly/preprocessing.
-  - *TODO:*
-    - Sharded multi-GPU execution via `jax.sharding` / `shard_map` across elements and toroidal mode families for production-scale 3D meshes.
-    - Clean end-to-end autodiff compatibility (`jax.grad` / `jax.vjp` through `advance`) for inverse modeling, control optimization, and sensitivity studies.
-
----
-
-### P3 — Disruption Mitigation, Kinetic Particles, 3D Geometry & Ecosystem
-
-- [ ] **Actuators, fuelling & feedback controllers**
-  - *Gap:* Only static constant/Gaussian volumetric sources in Model 710.
-  - *TODO:* Pellet ablation (`pellet_module.f90`), Shattered Pellet Injection (SPI), Massive Gas Injection (MGI, `mod_injection_source.f90`), ECCD current drive (`model305`/`306`), and feedback control loops (`controllers_and_actuators`).
-
-- [ ] **Kinetic particle module (`particles/`)**
-  - *Gap:* Fluid-only today.
-  - *TODO:* GPU-vectorized particle pushers (Boris full-orbit, relativistic guiding-center, variational GC), Coulomb collisions, synchrotron radiation reaction, marker initialization, and fluid–kinetic coupling (energetic ions, runaway electrons, kinetic neutrals/impurities).
-
-- [ ] **3D / Stellarator geometry (`n_coord_tor > 1`, `model180`/`183`)**
-  - *Gap:* Axisymmetric geometry (`n_coord_tor == 1`) is strictly enforced in `restart.py` and element kernels.
-  - *TODO:* Non-axisymmetric 3D toroidal coordinate Fourier harmonics (`x` with `n_coord_tor > 1`), GVEC equilibrium import, and stellarator MHD equations.
-
-- [ ] **Diagnostics, Post-processing & I/O Ecosystem**
-  - *Gap:* Only modal energy (`diagnostics.py`), magnetic field norms (`magnetic.py`), and compact HDF5 checkpoints (`checkpoint.py`).
-  - *TODO:*
-    - Full JOREK-compatible HDF5 output (`xtime`, `energies`, `psi_axis_t`, `psi_bnd_t`, live diagnostic time series) readable by existing JOREK tools and ParaView/VTK exporters (`jorek2vtk`, `jorek2vtk_3d`)
-    - IMAS IDS I/O
-    - Core tokamak diagnostics: $q$-profile (`q_fmhd`, `determine_q_profile`), flux-surface tracing & flux-surface averages (`find_flux_surfaces`), Poincaré field-line integration (`jorek2_poincare`), strike-point heat fluxes & wall electromagnetic forces (`find_strike`, `jorek2_wall_forces`, `jorek2_SOLcurrent`), 3D volume/surface integrals (`integrals_3D`), synthetic fast camera
-    - "Same-simulator" validation suite: automated physical benchmarks comparing linear growth rates, nonlinear saturation amplitudes, energy histories, and phase-aligned mode shapes against JOREK reference runs across CPU and GPU
-
----
-
-## 3. Suggested Next Milestones
-
-1. **Milestone 1 — Generalize circular JAX simulator (P0):** Vectorize preprocessing on GPU (removing `ordered_inputs` scalar loops & `two_rank` hacks), support arbitrary $n_{\mathrm{tor}} / n_{\mathrm{plane}}$ via `jnp.fft.rfft`, wire general `model199.py` + TOML/namelist & 1D profile ingestion into `timestep.py`.
-2. **Milestone 2 — Standalone equilibrium & X-point meshes (P0):** Implement polar/flux-aligned/X-point grid generation, a JAX Grad-Shafranov solver, and a general GPU sparse preconditioner per mode family (removing the circular-ring restriction in `radial.py`).
-3. **Milestone 3 — Production tokamak physics (P1):** Add $v_\parallel$ and two-temperature ($T_e, T_i$) reduced/full MHD (`model600`/`model750` core), open-field-line Mach-1 / sheath boundary conditions, and adaptive timestepping.
-4. **Milestone 4 — Free-boundary, mitigation & multi-GPU (P1–P3):** Add STARWALL/CARIDDI vacuum-wall coupling, fluid impurities/neutrals & SPI/MGI sources, multi-GPU sharding, and VTK/Poincaré/q-profile diagnostics.
+Use a nontrivial JOREK trajectory with the same initial state and physical parameters. Advance JOREX freely through the schedule. Compare the time histories, mode growth, signed field structure and relevant conservation or transfer diagnostics. Include a control with the term disabled or a refinement study when a small difference could hide an inactive term. Check sensitivity to seed amplitude and timestep before attributing a discrepancy to either code.

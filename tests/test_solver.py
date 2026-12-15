@@ -304,3 +304,110 @@ def test_rejected_system(system):
         solve(matrix, b.astype(np.float32), 2)
     with pytest.raises(ValueError, match="limits"):
         solve(matrix, b, 2, max_iter=0)
+
+
+@pytest.mark.parametrize("method", ["fgmres", "bicgstab"])
+def test_alternative_krylov_solve(system, method):
+    matrix, b = system
+    session = SolverSession(iter_precon=50)
+    for rhs in (b, b[::-1].copy(), 0 * b):
+        result = session.solve(matrix, rhs, 2, krylov=method, restart=3, rtol=1.0e-11)
+        expected = np.linalg.solve(matrix.toarray(), rhs)
+        np.testing.assert_allclose(result.increment, expected, rtol=1.0e-10, atol=2.0e-13)
+        if np.any(rhs):
+            assert result.iterations > 1
+            check = measure_linear_residual(matrix, rhs, result, session)
+            assert check.relative_preconditioned < 1.0e-11
+            assert check.relative < 1.0e-11
+        else:
+            assert result.iterations == 0 and result.residual == 0
+    assert session.factorizations == 1
+    with pytest.raises(ValueError, match="Krylov settings"):
+        session.solve(matrix, b, 2, restart=3, krylov="gmres")
+    with pytest.raises(RuntimeError, match=f"{method.upper()} did not converge"):
+        solve(matrix, b, 2, krylov=method, max_iter=1)
+    corrected = solve(matrix, b, 2, krylov=method, rtol=1.0e-5, refinement_steps=3)
+    assert corrected.refinement is not None
+    assert measure_linear_residual(matrix, b, corrected).relative < 1.0e-14
+
+
+def test_alternative_selection_and_breakdown(system):
+    import jax.numpy as jnp
+
+    from jorex import ModeFamilies
+    from jorex.krylov import bicgstab, gmres
+
+    matrix, b = system
+    with pytest.raises(ValueError, match="krylov"):
+        solve(matrix, b, 2, krylov="unknown")
+    with pytest.raises(ValueError, match="direct"):
+        solve(matrix, b, 2, krylov="bicgstab", mode_families=ModeFamilies.coupled(3))
+    args = {"max_iter": 8, "rtol": 1.0e-10, "atol": 1.0e-36}
+    # Handle s = 0 at the BiCG half step without computing 0/0.
+    b = jnp.array([1.0, -1.0])
+    x, k, _, error, status = bicgstab(lambda v: 2.0 * v, b, **args)
+    np.testing.assert_allclose(x, b / 2, atol=1.0e-15)
+    assert k == 1 and status == 0 and error < 1.0e-14
+    assert bicgstab(lambda v: 2.0 * v, b, **{**args, "max_iter": 1})[-1] == 3
+    for solver, extra in [(bicgstab, {}), (gmres, {"restart": 4, "flexible": True})]:
+        assert solver(lambda v: 0.0 * v, b, **args, **extra)[-1] == 2
+        assert solver(lambda v: v, b, **args, **extra)[1] == 0
+
+
+@pytest.mark.parametrize("method", ["fgmres", "bicgstab"])
+def test_krylov_implicit_derivatives_and_status(method, system):
+    import jax.numpy as jnp
+
+    from jorex.radial import partition
+    from jorex.solver import solve_linear_device, solve_linear_device_with_info
+
+    matrix, b = system
+    dense = matrix.toarray()
+    data, cols, gather = _operator(matrix)
+    rings, pad, slots = partition(matrix, 2)
+    kw = {
+        "rings": rings,
+        "pad": pad,
+        "ring_blocks": 2,
+        "block_width": 18,
+        "restart": 4,
+        "rtol": 1.0e-12,
+        "krylov": method,
+    }
+
+    def linear(d, b):
+        return solve_linear_device(d, cols, gather, b, slots, **kw)
+
+    def info(d, b):
+        return solve_linear_device_with_info(d, cols, gather, b, slots, **kw)
+
+    rhs = jnp.asarray(b)
+    w = jnp.cos(jnp.arange(len(b)))
+    rng = np.random.default_rng(47)
+    delta = matrix.copy()
+    delta.data[:] = rng.normal(size=data.shape)
+    reference = np.linalg.solve(dense, b)
+    expected = np.linalg.solve(dense, w - delta @ reference)
+    x, dx = jax.jit(
+        lambda d, y: jax.jvp(lambda a, c: info(a, c)[0], (d, y), (jnp.asarray(delta.data), w))
+    )(data, rhs)
+    np.testing.assert_allclose(x, reference, atol=1.0e-13)
+    np.testing.assert_allclose(dx, expected, rtol=1.0e-11, atol=1.0e-13)
+    # The transpose solve scales even extremely small cotangents before
+    # iteration. Compare derivatives with respect to A as well as b.
+    lam = np.linalg.solve(dense.T, w)
+    rows = np.repeat(np.arange(len(matrix.indptr) - 1), np.diff(matrix.indptr))
+    grad = -lam.reshape(-1, 18)[rows, :, None] * reference.reshape(-1, 18)[matrix.indices, None, :]
+    for fun in (linear, lambda d, y: info(d, y)[0]):
+        da, db = jax.jit(jax.grad(lambda d, y, fun=fun: 1.0e-40 * jnp.dot(w, fun(d, y)), (0, 1)))(
+            data, rhs
+        )
+        np.testing.assert_allclose(da / 1.0e-40, grad, rtol=2.0e-11, atol=2.0e-14)
+        np.testing.assert_allclose(db / 1.0e-40, lam, rtol=2.0e-11, atol=2.0e-14)
+    x, it, status = jax.jit(jax.vmap(info, in_axes=(None, 0)))(data, jnp.stack([rhs, 0 * rhs]))
+    np.testing.assert_allclose(x[0], reference, atol=1.0e-13)
+    np.testing.assert_array_equal(x[1], 0.0)
+    assert it[0] > 0 and it[1] == 0
+    np.testing.assert_array_equal(status, 0)
+    x, it, status = solve_linear_device_with_info(data, cols, gather, rhs, slots, **kw, max_iter=1)
+    assert status == 3 and it == 1 and np.isnan(x).all()

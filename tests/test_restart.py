@@ -81,7 +81,7 @@ def test_interpolate_restart_at_vertex(restart_file):
 @pytest.mark.parametrize(
     "name, bad",
     [
-        ("jorek_model", [303]),
+        ("jorek_model", [999]),
         ("n_order", [5]),
         ("n_coord_tor", [3]),
         ("n_tor", [2]),

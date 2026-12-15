@@ -23,7 +23,12 @@ def _check(label, result, reference):
     assert np.isfinite(result).all() and np.isfinite(reference).all()
     differences = np.count_nonzero(result.view(np.uint64) != reference.view(np.uint64))
     if differences:
-        compare_blocks(label, result, reference, k=8)
+        # In the induction equation eta*(j - j_eq) subtracts two almost
+        # equal currents. A single ulp of j_eq on CPU can produce a larger
+        # relative error in the temperature derivative and the forcing.
+        budget = np.full((6,) * result.ndim, 8)
+        budget[(0, 5) if result.ndim == 2 else 0] = 1024
+        compare_blocks(label, result, reference, k=budget)
     return differences
 
 

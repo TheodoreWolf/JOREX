@@ -1,6 +1,21 @@
-"""Four-plane Fourier assembly for JOREK's three-slot, single-period models."""
+"""Real toroidal synthesis, differentiation and weak-form projection."""
 
+from dataclasses import dataclass
+from functools import lru_cache
+from numbers import Integral
+
+import jax
 import jax.numpy as jnp
+import numpy as np
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True)
+class Spectrum:
+    """Static metadata carried with plane data through vmap and chunking."""
+
+    n_tor: int = 3
+    n_period: int = 1
 
 
 def _radix4(planes):
@@ -36,7 +51,7 @@ def cardinal_sum(p, n, k, kn, rp, rk):
     return matrix, jnp.stack((mean, cosine, sine), axis=-1).ravel()
 
 
-def combine(p, n, k, kn, rp, rk, nn=None, *, xp=jnp):
+def _combine_four(p, n, k, kn, rp, rk, nn, xp):
     """Combine plane integrals in the order of model199/mod_elt_matrix_fft.f90.
 
     The four (..., 4, size, size) matrices multiply undifferentiated, trial-phi,
@@ -48,14 +63,6 @@ def combine(p, n, k, kn, rp, rk, nn=None, *, xp=jnp):
     """
     batch = p.shape[:-3]
     size = p.shape[-1]
-    if size not in (96, 128):
-        raise ValueError("Expected 16 basis functions and 6 or 8 fields")
-    if any(a.shape != (*batch, 4, size, size) for a in (p, n, k, kn)):
-        raise ValueError("Expected four plane matrices shaped (..., 4, size, size)")
-    if any(a.shape != (*batch, 4, size) for a in (rp, rk)):
-        raise ValueError("Expected two plane vectors shaped (..., 4, size)")
-    if any(a.dtype != xp.float64 for a in (p, n, k, kn, rp, rk)):
-        raise TypeError("Fourier assembly requires float64 plane integrals")
 
     def transform(a):
         return _radix4(xp.moveaxis(a, len(batch), 0))
@@ -96,3 +103,123 @@ def combine(p, n, k, kn, rp, rk, nn=None, *, xp=jnp):
     _, dc, di, _ = transform(rk)
     rhs = xp.stack((r0, rc + di, -ri + dc), axis=-1)
     return matrix, rhs.reshape(*batch, 3 * size)
+
+
+def validate_spectrum(n_tor, n_plane, n_period):
+    """A real spectrum consists of the mean and complete cosine/sine pairs."""
+    if any(isinstance(i, bool) or not isinstance(i, Integral) for i in (n_tor, n_plane, n_period)):
+        raise ValueError("Expected integer n_tor, n_plane and n_period")
+    if n_tor < 1 or n_tor % 2 == 0:
+        raise ValueError("n_tor must be positive and odd")
+    if n_plane < n_tor or n_period < 1:
+        raise ValueError("Require n_plane >= n_tor and n_period >= 1")
+
+
+def differentiate(coeff, n_period=1):
+    """Differentiate real Fourier coefficients along their last axis."""
+    n_tor = coeff.shape[-1]
+    k = jnp.arange(1, n_tor // 2 + 1) * n_period
+    pairs = jnp.stack((coeff[..., 2::2] * k, -coeff[..., 1::2] * k), axis=-1)
+    return jnp.concatenate(
+        (jnp.zeros_like(coeff[..., :1]), pairs.reshape(coeff.shape[:-1] + (n_tor - 1,))), axis=-1
+    )
+
+
+def synthesize(coeff, n_plane, n_period=1, *, derivative=0):
+    """Sample the last axis on one period, with optional physical phi derivatives."""
+    n_tor = coeff.shape[-1]
+    validate_spectrum(n_tor, n_plane, n_period)
+    if derivative not in (0, 1, 2):
+        raise ValueError("Expected derivative order 0, 1 or 2")
+    if n_tor == 1:
+        mean = coeff if derivative == 0 else jnp.zeros_like(coeff)
+        return jnp.broadcast_to(mean, (*coeff.shape[:-1], n_plane))
+    modes = (coeff[..., 1::2] - 1j * coeff[..., 2::2]) * 0.5
+    if derivative:
+        k = jnp.arange(1, n_tor // 2 + 1) * n_period
+        modes = modes * (1j * k) ** derivative
+    mean = jnp.zeros_like(coeff[..., :1]) if derivative else coeff[..., :1]
+    spectrum = jnp.concatenate((mean, modes), axis=-1)
+    return jnp.fft.irfft(spectrum, n=n_plane, norm="forward")
+
+
+@lru_cache(maxsize=64)
+def _products(n_tor, n_plane, n_period, test_order, trial_order):
+    """Frequency indices and factors for products of two real Fourier bases.
+
+    If the sum frequency is outside the resolved half spectrum JOREK drops
+    that term, rather than wrapping it back into a lower Jacobian mode.
+    """
+    slots = np.arange(n_tor)
+    mode = (slots + 1) // 2
+    sine = (slots > 0) & (slots % 2 == 0)
+
+    def derivative(order):
+        k = mode * n_period
+        if order == 0:
+            return sine, np.ones_like(k)
+        if order == 1:
+            return ~sine, np.where(sine, k, -k)
+        return sine, -(k * k)
+
+    a, da = derivative(test_order)
+    b, db = derivative(trial_order)
+    a, b = a[:, None], b[None, :]
+    scale = da[:, None] * db[None, :] * 0.5
+    # Equal trig functions use Re FFT. Mixed products use -Im FFT.
+    mixed = a != b
+    plus = mode[:, None] + mode[None, :]
+    minus = mode[:, None] - mode[None, :]
+    plus_weight = np.where(a & b, -scale, scale)
+    minus_weight = np.where(~a & b, -scale, scale)
+    sign = np.where(mixed, -1, 1)
+    i = 2 * np.minimum(plus, n_plane // 2) + mixed
+    j = 2 * np.abs(minus) + mixed
+    return (
+        i.astype(np.int32),
+        j.astype(np.int32),
+        sign * plus_weight * (plus <= n_plane // 2),
+        sign * minus_weight * np.where(mixed, np.sign(minus), 1),
+    )
+
+
+def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp):
+    """Project plane matrices and loads onto JOREK's real Fourier basis.
+
+    The plane axis precedes the final two matrix axes or final vector axis.
+    The four matrices multiply plain, trial-phi, test-phi and mixed basis
+    products. Optional nn multiplies a second trial-phi derivative. JOREK
+    sums over planes, so the forward FFT is unnormalized.
+    """
+    batch, planes, size = p.shape[:-3], p.shape[-3], p.shape[-1]
+    validate_spectrum(n_tor, planes, n_period)
+    if any(a.shape != (*batch, planes, size, size) for a in (p, n, k, kn)):
+        raise ValueError("Expected matching square plane matrices")
+    if any(a.shape != (*batch, planes, size) for a in (rp, rk)):
+        raise ValueError("Expected matching plane vectors")
+    if any(a.dtype != xp.float64 for a in (p, n, k, kn, rp, rk)):
+        raise TypeError("Fourier assembly requires float64 plane integrals")
+    if nn is not None and (nn.shape != p.shape or nn.dtype != xp.float64):
+        raise ValueError("Expected an FP64 second-derivative plane matrix matching p")
+    if (n_tor, planes, n_period) == (3, 4, 1):
+        return _combine_four(p, n, k, kn, rp, rk, nn, xp)
+    if n_tor == 1:
+        return xp.sum(p, axis=-3), xp.sum(rp, axis=-2)
+
+    def project(a, test, trial):
+        fft = xp.fft.rfft(xp.moveaxis(a, -3, -1), axis=-1)
+        bins = xp.stack((fft.real, fft.imag), axis=-1).reshape(*batch, size, size, -1)
+        i, j, wi, wj = _products(n_tor, planes, n_period, test, trial)
+        return bins[..., i] * wi + bins[..., j] * wj
+
+    matrix = project(p, 0, 0) + project(n, 0, 1) + project(k, 1, 0) + project(kn, 1, 1)
+    if nn is not None:
+        matrix += project(nn, 0, 2)
+    matrix = matrix.swapaxes(-3, -2).reshape(*batch, size * n_tor, size * n_tor)
+    plain = xp.fft.rfft(rp, axis=-2)[..., : n_tor // 2 + 1, :]
+    phi = xp.fft.rfft(rk, axis=-2)[..., : n_tor // 2 + 1, :]
+    freq = xp.arange(n_tor // 2 + 1) * n_period
+    load = plain - 1j * freq[:, None] * phi
+    pairs = xp.stack((load.real, -load.imag), axis=-2).reshape(*batch, n_tor + 1, size)
+    rhs = xp.concatenate((pairs[..., :1, :], pairs[..., 2:, :]), axis=-2)
+    return matrix, rhs.swapaxes(-1, -2).reshape(*batch, size * n_tor)

@@ -8,7 +8,47 @@ import numpy as np
 
 FIELDS = ("psi", "u", "zj", "w", "rho", "T")
 FULL_FIELDS = ("A3", "AR", "AZ", "uR", "uZ", "up", "rho", "T")
-MODEL_FIELDS = {199: FIELDS, 710: FULL_FIELDS}
+MODEL_FIELDS = {
+    199: FIELDS,
+    303: (*FIELDS, "vpar"),
+    401: (*FIELDS[:5], "Ti", "vpar", "Te"),
+    710: FULL_FIELDS,
+    750: (*FULL_FIELDS[:7], "Ti", "Te"),
+}
+
+
+def field_layout(model, n_var, *, neutrals=None):
+    """Identify the field ordering separately from the JOREK model number.
+
+    The modular file records n_var but omits the build switches.
+    Subtract any extra species densities before inferring Ti/Te.
+    """
+    if neutrals is None:
+        neutrals = model == 750 and n_var == 10
+    if neutrals:
+        if model != 750:
+            raise ValueError("Fluid neutrals require Model 750")
+        n_var -= 1
+    if model == 600:
+        if n_var not in (7, 8):
+            raise ValueError("Model 600 requires 7 fields or 8 with separate Ti and Te")
+        return 401 if n_var == 8 else 303
+    if model == 750:
+        if n_var not in (8, 9):
+            raise ValueError("Model 750 requires 8 plasma fields or 9 with separate Ti and Te")
+        return 750 if n_var == 9 else 710
+    if model not in MODEL_FIELDS:
+        raise ValueError(f"Unsupported jorek_model={model}")
+    return model
+
+
+def thermal_indices(model, n_var=None, *, neutrals=None):
+    """Positions of rho and all temperatures. Models 401 and 710 both have eight fields."""
+    return tuple(
+        i
+        for i, name in enumerate(MODEL_FIELDS[field_layout(model, n_var, neutrals=neutrals)])
+        if name in ("rho", "T", "Ti", "Te")
+    )
 
 
 @dataclass(frozen=True)
@@ -34,12 +74,19 @@ class Restart:
     # A new JOREK process reconstructs the previous Gear step from the
     # timestamps. Save this difference only if it differs from tstep.
     restart_tstep: float | None = None
+    neutrals: bool = False
+
+    @property
+    def full_mhd(self) -> bool:
+        return self.model in (710, 750)
+
+    @property
+    def layout_model(self) -> int:
+        return field_layout(self.model, self.values.shape[-1], neutrals=self.neutrals)
 
     @property
     def fields(self) -> tuple[str, ...]:
-        if self.model not in MODEL_FIELDS:
-            raise ValueError(f"Unsupported jorek_model={self.model}")
-        return MODEL_FIELDS[self.model]
+        return MODEL_FIELDS[self.layout_model] + (("rhon",) if self.neutrals else ())
 
 
 def _read(file, name, shape=(), *, integer=False):
@@ -100,8 +147,12 @@ def _restart_tstep(file, index_now, t_now, tstep):
     return previous if previous != tstep else None
 
 
-def load_restart(path: str | Path) -> Restart:
-    """Load a cubic, axisymmetric-geometry restart without transferring it to JAX."""
+def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
+    """Read a cubic, axisymmetric-geometry restart on the host.
+
+    For an unmarked nine-field Model 750 file, pass neutrals=True if
+    the last two fields are T and rhon. The default is Ti and Te.
+    """
     with h5py.File(path, "r") as file:
 
         def metadata(name):
@@ -111,9 +162,16 @@ def load_restart(path: str | Path) -> Restart:
         if version not in (0, 1, 2):
             raise ValueError(f"Unsupported rst_hdf5_version={version}")
         model = metadata("jorek_model")
-        if model not in MODEL_FIELDS:
-            raise ValueError(f"Unsupported jorek_model={model}")
-        fields = MODEL_FIELDS[model]
+        width = metadata("n_var")
+        marker = file.attrs.get("jorex_neutrals")
+        if neutrals is None:
+            neutrals = bool(marker) if marker is not None else model == 750 and width == 10
+        elif not isinstance(neutrals, bool):
+            raise TypeError("neutrals must be boolean")
+        elif marker is not None and bool(marker) != neutrals:
+            raise ValueError("Neutral layout disagrees with checkpoint")
+        layout = field_layout(model, width, neutrals=neutrals)
+        fields = MODEL_FIELDS[layout] + (("rhon",) if neutrals else ())
         required = {
             "n_order": 3,
             "n_dim": 2,
@@ -151,13 +209,11 @@ def load_restart(path: str | Path) -> Restart:
             x = _read(file, "x", (nodes, 4, 2))
         shape = (nodes, n_tor, 4, len(fields))
         t_now, tstep = _read(file, "t_now"), _read(file, "tstep")
-        fprof = width = restart_tstep = None
-        if model == 710:
+        restart_tstep = _restart_tstep(file, index_now, t_now, tstep)
+        fprof = width = None
+        if model in (710, 750):
             fprof = _read(file, "Fprof_eq", (nodes, 4))
             width = _initial_width(file, index_now)
-            restart_tstep = _restart_tstep(file, index_now, t_now, tstep)
-        elif "restart_tstep" in file:
-            raise ValueError("Only model 710 uses restart_tstep")
         return Restart(
             model=model,
             fprof_eq=fprof,
@@ -176,4 +232,5 @@ def load_restart(path: str | Path) -> Restart:
             t_now=t_now,
             tstep=tstep,
             restart_tstep=restart_tstep,
+            neutrals=neutrals,
         )

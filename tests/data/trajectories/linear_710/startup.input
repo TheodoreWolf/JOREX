@@ -1,0 +1,94 @@
+&in1
+ linear_run=.true.
+ fix_axis_nodes=.true.
+ use_mumps=.true.
+ use_strumpack=.false.
+
+  restart           = .f.
+  tstep_n           = 300.,
+  nstep_n = 6
+
+  nout              = 1
+
+  fbnd(1)           = 2.
+  fbnd(2:4)         = 0.
+  mf                = 0
+
+  ellip             = 1.
+  tria_u            = 0.
+  tria_l            = 0.
+  quad_u            = -0.
+  quad_l            = -0.
+
+  xampl             = +0.
+  xsig              = 0.6
+  xwidth            = 1.5
+  xtheta            = 4.7
+  xshift            = 0.0
+  xpoint            = .f.
+
+  xr1               = 0.726
+  sig1              = 0.1
+
+  R_geo             = 10.0
+  Z_geo             = 0.
+
+  F0                = 10.0
+
+  amin              = 1.
+
+  n_R               = 0
+  n_Z               = 0
+  n_radial          = 40
+  n_pol             = 32
+
+  n_flux            = 10
+  n_tht             = 8
+  n_open            = 0
+  n_leg             = 0
+  n_private         = 0
+
+  eta               = 1.d-5
+  visco             = 0.d-6
+
+  eta_T_dependent   = .false.
+  visco_T_dependent = .false.
+
+  D_par             = 0.d0
+  D_perp            = 0.d-5
+
+  ZK_par            = 0.d0
+  ZK_perp           = 0.d-5
+
+  FF_0              = 2.d0
+  FF_1              = 0.
+  FF_coef(1)        = -1.0
+  FF_coef(2)        = 0.d0
+  FF_coef(3)        = 0.d0
+  FF_coef(4)        = 0.03d0
+  FF_coef(5)        = 5.0d0
+  FF_coef(6)        = 1.d0
+  FF_coef(7)        = 10.d0
+  FF_coef(8)        = 1.d0
+  FF_coef(9)        = 1.d0
+
+  heatsource        = 0.d0
+  particlesource    = 0.d0
+
+  T_0               = 2.d-3
+  T_1               = 1.d-8
+  T_coef(1)         = -0.8d0
+  T_coef(2)         = +0.0d0
+  T_coef(3)         = 0.d0
+  T_coef(4)         = 1.d0
+  T_coef(5)         = 5.d0
+
+  rho_0             = 1.d0
+  rho_1             = 1.d-1
+  rho_coef(1)       =  -1.0d0
+  rho_coef(2)       =  0.0
+  rho_coef(3)       =  0.0
+  rho_coef(4)       =  1.d0
+  rho_coef(5)       =  5.d0
+
+&end

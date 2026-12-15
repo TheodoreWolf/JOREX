@@ -31,13 +31,38 @@ The Newton convergence test is `newton_relative_residual`. The separately report
 
 ## Supported simulations
 
-- Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. Model 710 evolves compressible full MHD.
+- Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. The pure-plasma [Model 600](tests/data/trajectories/README.md#modular-reduced-mhd) builds add conservative momentum, pinch and viscous heating. Model 710 evolves compressible full MHD. [Model 750](tests/data/trajectories/README.md#modular-full-mhd) supports one or two temperatures in full MHD, with optional diffusive hydrogenic neutrals (`FluidNeutrals` / `--neutrals`). Model 600 currently assumes a pure plasma.
 - Start from a JOREK restart, generate an analytic fixed boundary or import the closed core of an EQDSK equilibrium. Meshes are unrefined, axisymmetric cubic Bézier quadrilaterals.
+- Models 303, 401 and 710 support the Sauter bootstrap current on closed flux surfaces. Use `--bootstrap sauter` with a namelist for resolved pitch integrals. See [bootstrap conventions](tests/data/trajectories/README.md#bootstrap-current-and-controls) for replay and the effective radius.
 - Apply a fixed-wall resonant perturbation with `RMP` or `RMP_on` and the two JOREK profile files. The [drive guide](tests/data/trajectories/README.md#driven-boundary-tests) covers harmonic order, timing and ramp choices.
+- Select `--krylov gmres` (default), `fgmres` or `bicgstab`. For a wide mesh graph, try `--dissection-leaf-size 40`. See the [solver comparisons](tests/data/trajectories/README.md#krylov-solvers) for accuracy, memory and compilation costs.
 - `prepare_stepper` provides differentiable steps, adaptive retries and rollouts. `prepare_equilibrium` provides a differentiable equilibrium solve. Mesh construction and file I/O run on the host.
 - `modal_energies`, `volume_integrals`, `flux_surfaces` and `compare_trajectory` expose physical diagnostics.
 
 Check the reported unused namelist keys before interpreting a new input. Diverted open field lines, free boundaries and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
+
+## Trace magnetic lines and export to ParaView
+
+Add `--vtk final.vtk` to an evolution command for a poloidal section. Set `--vtk-phi` in radians, `--vtk-subdivisions` for the number of linear intervals per element edge and `--vtk-planes 64` for a closed torus. Both VTK and HDF5 output may be requested together. Files must be new.
+
+```python
+from pathlib import Path
+from jorex import load_namelist, load_restart, trace_field_lines, write_field_lines, write_vtk
+
+case = Path("tests/data/trajectories/wave_303")
+state = load_restart(case / "initial.h5")
+f0 = load_namelist(case / "input", state).physics.f0
+lines = trace_field_lines(
+    state, [(10.3, 0.05), (10.6, -0.1)], f0=f0, periods=12, samples_per_period=128
+)
+print(lines.poincare, lines.length, lines.hit_wall)
+write_field_lines("lines.vtk", lines)
+write_vtk("torus.vtk", state, f0=f0, planes=64)
+```
+
+Use `sample_fields` at (R, Z, φ) coordinates in metres and radians. Omit `f0` for Models 710 and 750, which use the stored equilibrium field. Positive tracing direction means increasing φ. Each Poincaré sample is one field period apart. Increase `samples_per_period` for a smooth 3D curve. A wall hit records the intersection in `end` and leaves subsequent samples as NaN. A vanishing toroidal field or passage through singular polar coordinates can prevent tracing. At a collapsed polar edge the sampler retains nodal fields and drops terms requiring an inverse Jacobian.
+
+Vectors use (R, Z, φ) components in a section. The torus and line files use the default JOREK 3D frame (R cos φ, Z, R sin φ). Exported field values are in simulation units. See the [postprocessor checks](tests/data/trajectories/README.md#magnetic-field-lines-and-vtk-samples).
 
 ## Validation
 

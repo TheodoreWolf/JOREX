@@ -1,0 +1,25 @@
+&in1
+  restart = .true.
+  n_flux = 11, n_tht = 12
+  nstep_n = 6, tstep_n = 1.0
+  nout = 1
+  newton_gs_fixbnd = .true.
+  equil_accuracy = 1.0d-11
+  eta = 1.e-6, visco = 1.e-7
+  eta_T_dependent = .false., visco_T_dependent = .false.
+  D_perp = 1.e-7, ZK_perp = 1.e-7
+  ZK_par = 1.e-5, ZKpar_T_dependent=.false.
+  particlesource = 0., heatsource=0.
+  gmres_tol=1.e-9
+  use_mumps = .true.
+  F0 = 6.9805609936000002
+  R_geo = 2.990592498, Z_geo = 0.2949484103
+  rho_0=1., rho_1=1.
+  T_0=0.1588546325287679,T_1=0.0358724639265743
+  T_file = 'T.dat'
+  ffprime_file = 'ffprime.dat'
+  use_mumps_eq=.true., use_mumps_prj=.true.
+  use_pastix=.false.,use_pastix_eq=.false.,use_pastix_prj=.false.
+  use_strumpack=.false.,use_strumpack_eq=.false.,use_strumpack_prj=.false.
+  write_ps=.false.
+/

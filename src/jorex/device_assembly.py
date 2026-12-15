@@ -77,6 +77,18 @@ def _groups(index):
     return bulk, high
 
 
+@jax.custom_jvp
+def _positive_zero(x):
+    """Canonicalize -0.0 to +0.0 while keeping unit derivatives at zero."""
+    return jnp.where(x == 0, 0.0, x)
+
+
+@_positive_zero.defjvp
+def _positive_zero_jvp(primals, tangents):
+    (x,), (dx,) = primals, tangents
+    return _positive_zero(x), dx
+
+
 def _reduce_bucket(local, bucket, vector, width, shape, linear_stride):
     dest, table, counts = bucket
 
@@ -95,11 +107,11 @@ def _reduce_bucket(local, bucket, vector, width, shape, linear_stride):
                 frozen = (field[:, None] == field) & (field % linear_stride == 0)
                 x = jnp.where((test == trial)[:, None, None] & frozen, 1e15, x)
             active = (i < counts)[:, None, None]
-        return jnp.where(active, jax.lax.optimization_barrier(total + x), total)
+        return jnp.where(active, (total + x), total)
 
     initial = jnp.zeros((len(dest), *shape), dtype=local.dtype)
     accumulated = jax.lax.fori_loop(0, table.shape[0], add, initial)
-    return dest, jnp.where(accumulated == 0, 0.0, accumulated)
+    return dest, _positive_zero(accumulated)
 
 
 def _reduce(local, buckets, linear_stride):
@@ -187,7 +199,7 @@ def _update_chunk_bucket(arr, flat_local, dest_c, table_c, counts_c, *, is_matri
     def add(i, total):
         x = flat_local[table_c[i]]
         active = (i < counts_c)[:, None, None] if is_matrix else (i < counts_c)[:, None]
-        return jnp.where(active, jax.lax.optimization_barrier(total + x), total)
+        return jnp.where(active, (total + x), total)
 
     updated = jax.lax.fori_loop(0, table_c.shape[0], add, cur)
     return arr.at[dest_c].set(updated, mode="drop", unique_indices=True)
@@ -261,8 +273,8 @@ def assemble_chunked(
     blocks, rhs, valid = jax.lax.fori_loop(
         0, n_chunks, body, (init_blocks, init_rhs, jnp.bool_(True))
     )
-    blocks = jnp.where(blocks == 0, 0.0, blocks)
-    rhs = jnp.where(rhs == 0, 0.0, rhs)
+    blocks = _positive_zero(blocks)
+    rhs = _positive_zero(rhs)
     raw = None if diagonal is None else jnp.diagonal(blocks, axis1=1, axis2=2)[diagonal]
     diag, field, values = penalties
     blocks = blocks.at[diag, field, field].set(values, unique_indices=True)
@@ -271,10 +283,11 @@ def assemble_chunked(
 
 @dataclass(frozen=True)
 class _DevicePlan:
-    model: int
+    fields: tuple[str, ...]
     n_tor: int
     linear_run: bool
     fix_axis_nodes: bool
+    driven_slots: tuple[int, ...]
     vertex: np.ndarray
     index: np.ndarray
     boundary: np.ndarray
@@ -292,14 +305,15 @@ class _DevicePlan:
 _PLAN_CACHE: list[_DevicePlan] = []
 
 
-def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=False):
+def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=False, driven_slots=()):
     axis_zeros = state.size[:, :, 2:] == 0
     for idx, plan in enumerate(_PLAN_CACHE):
         if (
-            plan.model == state.model
+            plan.fields == state.fields
             and plan.n_tor == state.n_tor
             and plan.linear_run == linear_run
             and plan.fix_axis_nodes == fix_axis_nodes
+            and plan.driven_slots == driven_slots
             and np.array_equal(plan.vertex, state.vertex)
             and np.array_equal(plan.index, state.index)
             and np.array_equal(plan.boundary, state.boundary)
@@ -309,10 +323,11 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
                 bg = _groups(plan.layout.slots)
                 rg = _groups(plan.layout.ids)
                 plan = _DevicePlan(
-                    plan.model,
+                    plan.fields,
                     plan.n_tor,
                     plan.linear_run,
                     plan.fix_axis_nodes,
+                    plan.driven_slots,
                     plan.vertex,
                     plan.index,
                     plan.boundary,
@@ -328,16 +343,17 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
                 )
                 _PLAN_CACHE[idx] = plan
             return plan
-    layout = _layout(state, linear_run, fix_axis_nodes)
+    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots)
     bg = rg = None
     if need_groups:
         bg = jax.device_put(_groups(layout.slots))
         rg = jax.device_put(_groups(layout.ids))
     plan = _DevicePlan(
-        state.model,
+        state.fields,
         state.n_tor,
         linear_run,
         fix_axis_nodes,
+        driven_slots,
         state.vertex.copy(),
         state.index.copy(),
         state.boundary.copy(),

@@ -1,7 +1,7 @@
 """Host assembly for unrefined, fixed-boundary cubic meshes.
 
 Use the restart's native degrees of freedom without an axis transformation
-or vacuum response. Model 710 also supports the linear kink constraints.
+or vacuum response. Both models can freeze the axisymmetric background.
 """
 
 from collections.abc import Iterable
@@ -35,11 +35,9 @@ class _Layout:
     penalties: tuple[np.ndarray, np.ndarray, np.ndarray]
 
 
-def _layout(state, linear_run, fix_axis_nodes):
+def _layout(state, linear_run, fix_axis_nodes, driven_slots=()):
     width = len(state.fields) * state.n_tor
-    if state.model != 710 and (linear_run or fix_axis_nodes):
-        raise ValueError("Linear kink constraints require Model 710")
-    if state.model == 710:
+    if state.full_mhd or fix_axis_nodes:
         # On circular grids the coincident axis nodes share one value index.
         # grid_flux_surface zeros the t and st basis factors at these vertices.
         values = state.index[:, 0]
@@ -71,13 +69,23 @@ def _layout(state, linear_run, fix_axis_nodes):
         penalty[:: state.n_tor] = 1e15
     wall_values = np.zeros((n, width))
     wall_values[_fixed_blocks(state)] = penalty
-    if state.model == 710:
+    if state.full_mhd:
         # A3 fixes all wall derivatives in addition to the field constraints.
         wall = np.unique(state.index[state.boundary != 0])
         wall_values[wall, : state.n_tor] = penalty[: state.n_tor]
-        if fix_axis_nodes:
-            # The axis override runs last, even on n=0 in a linear run.
-            wall_values[state.index[axis, 2:].ravel()] = 1e12
+        if driven_slots:
+            # The RMP supplies only A3 and its tangential derivative. In
+            # these slots the full-MHD wall leaves the remaining magnetic
+            # degrees free, including AR and AZ (model710, lines 361–407).
+            driven = np.asarray(driven_slots)
+            if np.any((driven < 1) | (driven >= state.n_tor)):
+                raise ValueError("Invalid driven magnetic harmonics")
+            magnetic = (driven[:, None] + state.n_tor * np.arange(3)).ravel()
+            wall_values[np.ix_(wall, magnetic)] = 0.0
+            wall_values[np.ix_(_fixed_blocks(state), driven)] = penalty[driven]
+    if fix_axis_nodes:
+        # The axis override runs last, even on n=0 in a linear run.
+        wall_values[state.index[axis, 2:].ravel()] = 1e12
     row, field = np.nonzero(wall_values)
     penalties = (diagonal[row], field, wall_values[row, field])
     return _Layout(width, ids, slots, cols, indptr, diagonal, penalties)
@@ -110,6 +118,7 @@ def assemble(
     linear_run=False,
     fix_axis_nodes=False,
     diagonal_out: np.ndarray | None = None,
+    driven_slots: tuple[int, ...] = (),
 ) -> tuple[bsr_matrix, np.ndarray]:
     """Assemble ordered (start, ELM, RHS) batches from the mesh replay.
 
@@ -119,7 +128,7 @@ def assemble(
     If supplied, diagonal_out receives the scalar diagonal before the wall and
     axis overwrites, with shape (number of blocks, block width).
     """
-    layout = _layout(state, linear_run, fix_axis_nodes)
+    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots)
     n, width = len(layout.indptr) - 1, layout.width
     blocks = np.zeros((len(layout.cols), width, width))
     rhs = np.zeros((n, width))

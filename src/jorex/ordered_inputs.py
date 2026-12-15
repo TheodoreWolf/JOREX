@@ -11,10 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .equilibrium import _boundary_flux_device
+from .compensated import determinant, rounded
+from .equilibrium import _axis_flux, _boundary_flux_device, limiter_edges
+from .fourier import Spectrum, synthesize, validate_spectrum
 from .restart import Restart
-
-_rounded = jax.lax.optimization_barrier
 
 _BASIS_DS = np.array([0, 1, 0, 3, 2, 0], dtype=np.int32)[:, None]
 _BASIS_DT = np.array([0, 0, 1, 3, 0, 2], dtype=np.int32)[:, None]
@@ -31,8 +31,8 @@ _DEGREE_FIRST = np.arange(16, dtype=np.int32).reshape(4, 4).T.ravel()
 
 def _line_jax(x):
     a = x - 1.0
-    a2 = _rounded(a * a)
-    x2 = _rounded(x * x)
+    a2 = a * a
+    x2 = x * x
     one = jnp.ones_like(x)
     c = jnp.array(
         [
@@ -48,21 +48,21 @@ def _line_jax(x):
             [a2, a2, x2, a],
             [a, a, a, x],
             [
-                _rounded(2.0 * x) - 1.0,
-                _rounded(3.0 * x) - 2.0,
-                _rounded(2.0 * x) - 1.0,
-                _rounded(3.0 * x) - 1.0,
+                (2.0 * x) - 1.0,
+                rounded(3.0 * x) - 2.0,
+                (2.0 * x) - 1.0,
+                rounded(3.0 * x) - 1.0,
             ],
-            [a, 1.0 - _rounded(4.0 * x) + _rounded(3.0 * x2), a, x],
+            [a, 1.0 - (4.0 * x) + rounded(3.0 * x2), a, x],
         ],
         dtype=jnp.float64,
     )
     f2 = jnp.array(
         [
-            [1.0 + _rounded(2.0 * x), x, _rounded(2.0 * x) - 3.0, x2],
-            [x, _rounded(3.0 * x) - 1.0, x, _rounded(3.0 * x) - 2.0],
+            [1.0 + (2.0 * x), x, (2.0 * x) - 3.0, x2],
+            [x, rounded(3.0 * x) - 1.0, x, rounded(3.0 * x) - 2.0],
             [one, one, one, one],
-            [x, one, x, _rounded(3.0 * x) - 2.0],
+            [x, one, x, rounded(3.0 * x) - 2.0],
         ],
         dtype=jnp.float64,
     )
@@ -77,13 +77,13 @@ def _basis_jax(s, t):
     cb, c, d = cc[_BASIS_DT, _BASIS_J], cd[_BASIS_DT, _BASIS_J], ce[_BASIS_DT, _BASIS_J]
     a_sw, b_sw = jnp.where(_SWAP_S, b, a), jnp.where(_SWAP_S, a, b)
     c_sw, d_sw = jnp.where(_SWAP_T, d, c), jnp.where(_SWAP_T, c, d)
-    alt_s = 3.0 - _rounded(6.0 * s)
-    alt_t = 3.0 - _rounded(6.0 * t)
+    alt_s = 3.0 - rounded(6.0 * s)
+    alt_t = 3.0 - rounded(6.0 * t)
     ca = jnp.where(_ALT_S, 2.0, ca)
     a_sw = jnp.where(_ALT_S, alt_s, a_sw)
     cb = jnp.where(_ALT_T, 2.0, cb)
     c_sw = jnp.where(_ALT_T, alt_t, c_sw)
-    return _rounded(_rounded(_rounded(_rounded(_rounded(ca * cb) * a_sw) * b_sw) * c_sw) * d_sw)
+    return ((((ca * cb) * a_sw) * b_sw) * c_sw) * d_sw
 
 
 def _axis_flux_device(psi16, rz16, points, basis):
@@ -93,15 +93,15 @@ def _axis_flux_device(psi16, rz16, points, basis):
 
     def accum_grad(idx, acc):
         i = order[idx]
-        return acc + _rounded(basis[1:3, None, :, i, None] * coeff[None, :, i, None, :])
+        return acc + (basis[1:3, None, :, i, None] * coeff[None, :, i, None, :])
 
     partials = jax.lax.fori_loop(0, 16, accum_grad, jnp.zeros((2, psi16.shape[0], 16, 3)))
     ps, xs, ys = partials[0, :, :, 0], partials[0, :, :, 1], partials[0, :, :, 2]
     pt, xt, yt = partials[1, :, :, 0], partials[1, :, :, 1], partials[1, :, :, 2]
-    jac = _rounded(xs * yt) - _rounded(xt * ys)
-    px = (_rounded(ps * yt) - _rounded(pt * ys)) / jac
-    py = (_rounded(pt * xs) - _rounded(ps * xt)) / jac
-    score = jnp.sqrt(_rounded(px * px) + _rounded(py * py))
+    jac = (xs * yt) - (xt * ys)
+    px = ((ps * yt) - (pt * ys)) / jac
+    py = ((pt * xs) - (ps * xt)) / jac
+    score = jnp.sqrt((px * px) + (py * py))
     starts = points[jnp.argmin(score, axis=1)]
 
     def newton(p16, start):
@@ -109,14 +109,12 @@ def _axis_flux_device(psi16, rz16, points, basis):
             point, done, saved_val = carry
             h = _basis_jax(point[0], point[1])
             flux = jax.lax.fori_loop(
-                0, 16, lambda i, acc: acc + _rounded(p16[i] * h[:, i]), jnp.zeros(6)
+                0, 16, lambda i, acc: acc + rounded(p16[i] * h[:, i]), jnp.zeros(6)
             )
             val, ds, dt, st, ss, tt = flux
             hit_res = (~done) & (jnp.abs(ds) + jnp.abs(dt) <= 1e-16)
-            det = _rounded(tt * ss) - _rounded(st * st)
-            num = jnp.array(
-                [_rounded(st * dt) - _rounded(tt * ds), _rounded(st * ds) - _rounded(ss * dt)]
-            )
+            det = determinant(tt, st, st, ss)
+            num = jnp.array([determinant(st, tt, ds, dt), determinant(st, ss, dt, ds)])
             ch = jnp.where(det == 0, -jnp.array([ds, dt]), num / jnp.where(det == 0, 1.0, det))
             trial = jnp.clip(point + jnp.clip(ch, -0.25, 0.25), 0.0, 1.0)
             done_after = done | hit_res | (jnp.abs(ch).sum() <= 1e-8)
@@ -127,7 +125,7 @@ def _axis_flux_device(psi16, rz16, points, basis):
         point, conv, saved_val = jax.lax.fori_loop(0, 20, step, (start, jnp.bool_(False), jnp.nan))
         h0 = _basis_jax(point[0], point[1])[0]
         eval_val = jax.lax.fori_loop(
-            0, 16, lambda i, acc: acc + _rounded(p16[i] * h0[i]), jnp.float64(0.0)
+            0, 16, lambda i, acc: acc + rounded(p16[i] * h0[i]), jnp.float64(0.0)
         )
         return jnp.where(jnp.isnan(saved_val), eval_val, saved_val), conv
 
@@ -179,9 +177,18 @@ def _quadrature():
     return points, _basis(*points.T)
 
 
-@lru_cache(maxsize=1)
-def _plane_basis():
-    """The two four-plane transforms, including the scalar libm rounding."""
+@lru_cache(maxsize=32)
+def _plane_basis(n_tor=3, n_plane=4, n_period=1):
+    """Tabulate a mean and real cosine/sine pairs over one toroidal period."""
+    validate_spectrum(n_tor, n_plane, n_period)
+    if (n_tor, n_plane, n_period) != (3, 4, 1):
+        modes = np.arange(1, n_tor // 2 + 1)[:, None]
+        phase = (2 * np.pi / n_plane) * modes * np.arange(n_plane)
+        hz = np.ones((n_tor, n_plane))
+        hp = np.zeros_like(hz)
+        hz[1::2], hz[2::2] = np.cos(phase), np.sin(phase)
+        hp[1::2], hp[2::2] = -(modes * n_period) * hz[2::2], (modes * n_period) * hz[1::2]
+        return hz, hp
     angle = math.pi * np.arange(4) / 2
     c = np.array([math.cos(a) for a in angle], dtype=np.float64)
     s = np.array([math.sin(a) for a in angle], dtype=np.float64)
@@ -192,7 +199,7 @@ def _coordinates_device(rz, h):
     """Map the grid in serial vertex and degree order on the JAX device."""
     zero = jnp.zeros((rz.shape[0], 16, 2), dtype=jnp.float64)
     return jax.lax.fori_loop(
-        0, 16, lambda i, acc: acc + _rounded(rz[:, i, None, :] * h[None, :, i, None]), zero
+        0, 16, lambda i, acc: acc + rounded(rz[:, i, None, :] * h[None, :, i, None]), zero
     )
 
 
@@ -202,9 +209,12 @@ def _interpolate_device(coeff, h, modes):
 
     def add(i, acc):
         hi = h[None, :, i, None, None]
-        acc = acc + _rounded(_rounded(coeff[:, i, 0, None, None, :] * hi) * modes[0, :, None])
-        acc = acc + _rounded(_rounded(coeff[:, i, 1, None, None, :] * hi) * modes[1, :, None])
-        return acc + _rounded(_rounded(coeff[:, i, 2, None, None, :] * hi) * modes[2, :, None])
+        # The four cardinal planes require the same equilibrium products
+        # before applying the signs of the sine and cosine perturbations.
+        for mode in range(3):
+            value = rounded(coeff[:, i, mode, None, None, :] * hi)
+            acc += rounded(value * modes[mode, :, None])
+        return acc
 
     return jax.lax.fori_loop(0, 16, add, zero)
 
@@ -238,13 +248,19 @@ def _current_device(r, psi, axis, boundary):
     return ffprime - r * r * (derivative * attenuation + profile * d_attenuation)
 
 
-def interpolate_planes_device(values, x, vertex, size, boundary, *, second=False):
+def _sample_planes(coeff, basis, n_plane, n_period, derivative=0):
+    slots = jnp.einsum("...qi,eihf->...eqfh", basis, coeff)
+    return synthesize(slots, n_plane, n_period, derivative=derivative).swapaxes(-1, -2)
+
+
+def interpolate_planes_device(
+    values, x, vertex, size, boundary, *, second=False, n_plane=4, n_period=1
+):
     """Pure-JAX point data in (element, ms*4+mt, plane, field) order."""
     n = vertex.shape[0]
-    points_np, basis_np = _quadrature()
-    points = jnp.asarray(points_np)
-    basis = jnp.asarray(basis_np)
-    hz_np, hp_np = _plane_basis()
+    basis = jnp.asarray(_quadrature()[1])
+    n_tor = values.shape[1]
+    hz_np, hp_np = _plane_basis(n_tor, n_plane, n_period)
     hz = jnp.asarray(hz_np)
     hp = jnp.asarray(hp_np)
 
@@ -252,11 +268,19 @@ def interpolate_planes_device(values, x, vertex, size, boundary, *, second=False
     rz_grid = x[vertex] * size[..., None]
     rz_flat = rz_grid.reshape(n, 16, 2)
     psi_grid = values[vertex, 0, :, 0] * size
-    bound, has_outer = _boundary_flux_device(psi_grid, boundary[vertex])
-    axis = _axis_flux_device(psi_grid.reshape(n, 16), rz_flat, points, basis)
+    edges = boundary[vertex] if boundary.ndim == 1 else boundary
+    bound, has_outer = _boundary_flux_device(psi_grid, edges)
+    if (n_tor, n_plane, n_period) == (3, 4, 1):
+        # Keep ordered arithmetic for the original four-plane captures.
+        axis = _axis_flux_device(
+            psi_grid.reshape(n, 16), rz_flat, jnp.asarray(_quadrature()[0]), basis
+        )
+        axis = jax.lax.cond(jnp.isfinite(axis), lambda: axis, lambda: _axis_flux(psi_grid, rz_grid))
+    else:
+        axis = _axis_flux(psi_grid, rz_grid)
     valid_flux = jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
 
-    vals = values[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, 3, -1)
+    vals = values[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, n_tor, -1)
     coeff = vals * size_flat[:, :, None, None]
 
     out = {
@@ -268,7 +292,8 @@ def interpolate_planes_device(values, x, vertex, size, boundary, *, second=False
     }
 
     if second:
-        hpp = -hz.at[0].set(0.0)
+        mode = (jnp.arange(n_tor) + 1) // 2 * n_period
+        hpp = -hz * (mode[:, None] ** 2)
         geom_names = ("g", "s", "t", "st", "ss", "tt")
         geom_basis = basis
         field_names = ("g", "s", "t", "p", "st", "ss", "tt", "sp", "tp", "pp")
@@ -287,45 +312,68 @@ def interpolate_planes_device(values, x, vertex, size, boundary, *, second=False
         out["x_" + name] = geom_all[idx, :, :, 0]
         out["y_" + name] = geom_all[idx, :, :, 1]
 
-    eq_all = jax.vmap(_interpolate_device, in_axes=(None, 0, 0))(coeff, field_basis, field_modes)
-    for idx, name in enumerate(field_names):
-        out["eq_" + name] = eq_all[idx]
+    if (n_tor, n_plane, n_period) == (3, 4, 1):
+        eq_all = jax.vmap(_interpolate_device, in_axes=(None, 0, 0))(
+            coeff, field_basis, field_modes
+        )
+        for idx, name in enumerate(field_names):
+            out["eq_" + name] = eq_all[idx]
+    else:
+        samples = _sample_planes(coeff, geom_basis, n_plane, n_period)
+        for idx, name in enumerate(geom_names):
+            out["eq_" + name] = samples[idx]
+        if second:
+            out["eq_p"], out["eq_sp"], out["eq_tp"] = _sample_planes(
+                coeff, basis[:3], n_plane, n_period, 1
+            )
+            out["eq_pp"] = _sample_planes(coeff, basis[0], n_plane, n_period, 2)
+        else:
+            out["eq_p"] = _sample_planes(coeff, basis[0], n_plane, n_period, 1)
 
-    out["xjac"] = _rounded(out["x_s"] * out["y_t"]) - _rounded(out["x_t"] * out["y_s"])
+    out["xjac"] = determinant(out["x_s"], out["x_t"], out["y_s"], out["y_t"])
     return out, has_outer, valid_flux
 
 
-def ordered_inputs_device(values, x, vertex, size, boundary):
+def ordered_inputs_device(values, x, vertex, size, boundary, *, n_plane=4, n_period=1):
     """Pure-JAX fixed Model 199 transport coefficients and equilibrium current."""
     out, has_outer, valid_flux = interpolate_planes_device(
-        values, x, vertex, size, boundary, second=False
+        values, x, vertex, size, boundary, second=False, n_plane=n_plane, n_period=n_period
     )
     out["current_source"] = _current_device(
         out["x_g"], out["eq_g"][:, :, 0, 0], out["psi_axis"], out["psi_bnd"]
     )
     out.update(_transport_device(out["eq_g"][..., 5]))
+    if (values.shape[1], n_period) != (3, 1):
+        out["spectrum"] = Spectrum(values.shape[1], n_period)
     return out, has_outer, valid_flux
 
 
-_jit_interpolate_planes = partial(jax.jit, static_argnames=("second",))(interpolate_planes_device)
-_jit_ordered_inputs = jax.jit(ordered_inputs_device)
+_jit_interpolate_planes = partial(jax.jit, static_argnames=("second", "n_plane", "n_period"))(
+    interpolate_planes_device
+)
+_jit_ordered_inputs = jax.jit(ordered_inputs_device, static_argnames=("n_plane", "n_period"))
 
 
 def interpolate_planes(state: Restart, *, second=False) -> dict[str, np.ndarray]:
     """Compute point data in (element, ms*4+mt, plane, field) order.
 
-    The circular case uses three harmonics, four planes and a limiter at
-    s=1. The magnetic axis uses the constant harmonic of psi, while the
+    The circular case uses a limiter at s=1. The magnetic axis uses the constant harmonic of psi, while the
     Model 199 current profile samples the first plane including perturbations.
     Model 710 optionally needs the Hessian for the curl of the magnetic field.
     """
-    if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
-        raise ValueError("Expected three harmonics and four planes in one period")
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
     out, has_outer, valid_flux = _jit_interpolate_planes(
-        state.values, state.x, state.vertex, state.size, state.boundary, second=second
+        state.values,
+        state.x,
+        state.vertex,
+        state.size,
+        limiter_edges(state),
+        second=second,
+        n_plane=state.n_plane,
+        n_period=state.n_period,
     )
     if not bool(has_outer):
-        raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+        raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux):
         raise ValueError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)
@@ -335,13 +383,18 @@ def ordered_inputs(state: Restart) -> dict[str, np.ndarray]:
     """Prepare the fixed model 199 transport coefficients and equilibrium current."""
     if state.model != 199:
         raise ValueError("Expected model 199")
-    if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
-        raise ValueError("Expected three harmonics and four planes in one period")
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
     out, has_outer, valid_flux = _jit_ordered_inputs(
-        state.values, state.x, state.vertex, state.size, state.boundary
+        state.values,
+        state.x,
+        state.vertex,
+        state.size,
+        limiter_edges(state),
+        n_plane=state.n_plane,
+        n_period=state.n_period,
     )
     if not bool(has_outer):
-        raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+        raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux):
         raise ValueError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)

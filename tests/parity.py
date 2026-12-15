@@ -29,4 +29,4 @@ def compare_blocks(label, actual, expected, k):
         f"max_block_relative={relative.max():.6e}"
     )
     print(report)
-    assert relative.max() <= k * np.finfo(np.float64).eps, report
+    assert np.all(relative <= k * np.finfo(np.float64).eps), report

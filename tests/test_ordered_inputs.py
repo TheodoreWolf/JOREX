@@ -19,6 +19,16 @@ def _assert_bits(actual, expected):
     )
 
 
+def _compare_input(name, actual, expected):
+    # Transcendentals and fused multiply-adds differ slightly between
+    # libm, XLA CPU and CUDA. Keep the interpolation checks exact.
+    if name in ("current_source", "eta_T", "visco_T", "deta_dT", "dvisco_dT"):
+        assert actual.dtype == expected.dtype == np.float64
+        np.testing.assert_array_max_ulp(actual, expected.reshape(actual.shape), maxulp=8)
+    else:
+        _assert_bits(actual, expected)
+
+
 def test_circular_point_data():
     # Keep the five non-flux fields of the captured element. Give it a
     # quadratic psi with a known axis and limiter so it can stand alone.
@@ -75,10 +85,10 @@ def test_ordered_inputs_against_fortran(pytestconfig):
         for name in ("psi_axis", "psi_bnd"):
             _assert_bits(data[name], ref[name])
         for name in ("eq_g", "current_source"):
-            _assert_bits(data[name][267], ref[name])
+            _compare_input(name, data[name][267], ref[name])
             mesh_capture = path.parent / "mesh" / f"{name}.npy"
             if mesh_capture.exists():
-                _assert_bits(data[name], np.load(mesh_capture))
+                _compare_input(name, data[name], np.load(mesh_capture))
 
     # A diagnostic capture can include the unprojected Fortran intermediates.
     capture = path.parent / "element199.npz"
@@ -101,5 +111,5 @@ def test_ordered_inputs_against_fortran(pytestconfig):
                 "visco_T",
                 "dvisco_dT",
             ):
-                _assert_bits(data[name][267], ref[name])
+                _compare_input(name, data[name][267], ref[name])
             _assert_bits(data["xjac"][267], ref["xjac"][..., 0])

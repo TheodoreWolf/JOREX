@@ -1,4 +1,4 @@
-"""Unaligned mean, first-harmonic and total field norms with compensated quadrature.
+"""Unaligned mean, per-harmonic and total field norms with compensated quadrature.
 
 This measures the stored field in the cubic representation. Use
 diagnostics.harmonic_energies to reproduce JOREK's evaluation order.
@@ -17,6 +17,7 @@ import numpy as np
 
 from .compensated import two_product, two_sum
 from .elements import gauss4
+from .fourier import validate_spectrum
 from .ordered_inputs import _basis
 from .restart import Restart
 
@@ -108,11 +109,12 @@ class MagneticFit:
 
 @dataclass(frozen=True)
 class MagneticComparison:
-    """Mean and total norms plus the complex first-harmonic comparison."""
+    """Mean and total norms and the fit for each nonzero physical mode."""
 
     mean: MagneticNorms
-    first: MagneticFit
+    first: MagneticFit | None
     total: MagneticNorms
+    modes: dict[int, MagneticFit]
 
 
 def _parts(x):
@@ -164,7 +166,7 @@ def _stack_twofold(parts):
     )
 
 
-def _energy(coeff, size, basis, weights, *, fit, mean):
+def _energy(coeff, size, basis, weights, mode, *, fit, mean):
     # Reconstruct geometry and all three sets of magnetic coefficients in
     # the same loop. Coefficients are exact high/low input differences.
     c = coeff * size[:, :, None]
@@ -197,7 +199,7 @@ def _energy(coeff, size, basis, weights, *, fit, mean):
         return (rs * field(2, k) - rt * field(1, k)) / jac
 
     def dp(k):
-        return field(0, k).map(lambda x: jnp.stack((x[..., 1], -x[..., 0]), axis=-1))
+        return field(0, k).map(lambda x: jnp.stack((x[..., 1], -x[..., 0]), axis=-1)) * mode
 
     factor = weights.map(lambda v: v[None, :, None, None]) * jac
     if values.high.shape[-1] > 1:
@@ -228,12 +230,13 @@ def _normalized(x):
     return x.map(lambda y: np.ldexp(y, -power)), power
 
 
-def _pack(actual, expected, *, mean):
-    width = 3 if expected.model == 710 else 1
+def _pack(actual, expected, *, harmonic):
+    mean = harmonic == 0
+    width = 3 if expected.full_mhd else 1
     shape = (len(expected.x), 1 if mean else 2, 4, width)
 
     def coefficients(s):
-        slot = slice(0, 1) if mean else slice(1, None)
+        slot = slice(0, 1) if mean else slice(2 * harmonic - 1, 2 * harmonic + 1)
         a = s.values[:, slot, :, :width]
         if a.shape != shape or a.dtype != np.float64 or not np.isfinite(a).all():
             raise ValueError("Expected matching finite binary64 magnetic coefficients")
@@ -271,7 +274,7 @@ def _pack(actual, expected, *, mean):
 
 
 def first_harmonic_norms(actual: Restart, expected: Restart) -> MagneticNorms:
-    """Measure the n=1 field difference on a shared circular mesh.
+    """Measure the first nonzero harmonic field difference on a shared circular mesh.
 
     Use JOREK's four-point Gauss rule and normalizations for Models 199
     and 710. Compute the curl, geometric map and integrated squares with
@@ -289,7 +292,7 @@ def first_harmonic_fit(actual: Restart, expected: Restart) -> MagneticFit:
 
 
 def magnetic_comparison(actual: Restart, expected: Restart) -> MagneticComparison:
-    """Compare both harmonics and their unaligned sum on the same mesh.
+    """Compare all harmonics and their unaligned sum on the same mesh.
 
     In Model 710 the mean includes the toroidal equilibrium field from
     each restart. Model 199 uses the poloidal energy from the flux. Sum
@@ -298,13 +301,16 @@ def magnetic_comparison(actual: Restart, expected: Restart) -> MagneticCompariso
     return _measure(actual, expected, fit=True, include_mean=True)
 
 
-def _squares(actual, expected, *, fit, mean):
-    c, powers = _pack(actual, expected, mean=mean)
+def _squares(actual, expected, *, fit, harmonic):
+    mean = harmonic == 0
+    c, powers = _pack(actual, expected, harmonic=harmonic)
     size = expected.size.reshape(-1, 16)
-    energy, valid, aligned = jax.device_get(_jit_energy(c, size, *_rule(), fit=fit, mean=mean))
+    energy, valid, aligned = jax.device_get(
+        _jit_energy(c, size, *_rule(), float(harmonic * expected.n_period), fit=fit, mean=mean)
+    )
     if not valid or not np.isfinite(energy).all() or (energy.high < 0).any():
         raise ValueError("Invalid magnetic quadrature")
-    factor = _PI if expected.model == 710 else Decimal(1)
+    factor = _PI if expected.full_mhd else Decimal(1)
     if not mean:
         factor /= 2
     squares = []
@@ -325,25 +331,38 @@ def _norms(squares):
 
 
 def _measure(actual, expected, *, fit, include_mean=False):
-    modes = expected.n_tor, expected.n_period, expected.n_plane
-    if expected.model not in (199, 710) or modes != (3, 1, 4):
-        raise ValueError("Expected a circular three-harmonic restart with four planes")
+    validate_spectrum(expected.n_tor, expected.n_plane, expected.n_period)
+    if expected.model not in (199, 303, 401, 600, 710, 750):
+        raise ValueError("Expected Model 199, 303, 401 or 710")
+    if not include_mean and expected.n_tor < 3:
+        raise ValueError("First-harmonic comparison requires a nonzero toroidal mode")
+    if actual.values.shape[1] != actual.n_tor or expected.values.shape[1] != expected.n_tor:
+        raise ValueError("Magnetic coefficient count must match n_tor")
     for k in ("model", "n_tor", "n_period", "n_plane", "vertex", "size", "x"):
         if not np.array_equal(getattr(actual, k), getattr(expected, k)):
             raise ValueError(f"Magnetic comparison mismatch in {k}")
     # Keep both parts through the final square roots and rescaling. An
     # early rounding here would spoil ratios close to a tolerance boundary.
     with localcontext(Context(prec=72)):
-        squares, aligned, factor, powers = _squares(actual, expected, fit=fit, mean=False)
-        norms, magnitudes = _norms(squares)
-        if not fit:
-            return norms
-        first = _fit(norms, aligned, magnitudes, factor, powers)
-        if not include_mean:
-            return first
-        mean, *_ = _squares(actual, expected, fit=False, mean=True)
-        total = [a + b for a, b in zip(squares, mean, strict=True)]
-        return MagneticComparison(_norms(mean)[0], first, _norms(total)[0])
+        modes = {}
+        if include_mean:
+            mean, *_ = _squares(actual, expected, fit=False, harmonic=0)
+            total = mean.copy()
+        for harmonic in range(1, expected.n_tor // 2 + 1):
+            squares, aligned, factor, powers = _squares(
+                actual, expected, fit=fit, harmonic=harmonic
+            )
+            norms, magnitudes = _norms(squares)
+            if not fit:
+                return norms
+            result = _fit(norms, aligned, magnitudes, factor, powers)
+            if not include_mean:
+                return result
+            modes[harmonic * expected.n_period] = result
+            total = [a + b for a, b in zip(squares, total, strict=True)]
+        return MagneticComparison(
+            _norms(mean)[0], modes.get(expected.n_period), _norms(total)[0], modes
+        )
 
 
 def _angle_degrees(y, x):

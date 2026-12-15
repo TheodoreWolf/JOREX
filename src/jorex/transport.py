@@ -43,6 +43,7 @@ def transport(
     t_max_eta_ohm=1e99,
     eta_t_dependent=True,
     visco_t_dependent=True,
+    signed=False,
 ) -> Transport:
     """Evaluate model 199 at signed quadrature temperatures in JOREK units.
 
@@ -51,8 +52,9 @@ def transport(
     temperature and omit derivatives of abs and corr_neg_temp, as in JOREK.
     """
     t_0 = jnp.asarray(t_0, dtype=jnp.float64)
+    temperature = jnp.asarray(temperature, dtype=jnp.float64)
     corrected = corr_neg_temp(
-        jnp.abs(jnp.asarray(temperature, dtype=jnp.float64)),
+        temperature if signed else jnp.abs(temperature),
         t_1=t_1,
         t_min_neg=t_min_neg,
         corr_neg_temp_coef=corr_neg_temp_coef,

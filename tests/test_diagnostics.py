@@ -45,8 +45,8 @@ def test_harmonic_energy_symmetries():
 
 def test_harmonic_energies_require_supported_geometry():
     state = load_restart(DATA / "tear710_step1.h5")
-    with pytest.raises(ValueError, match="n=0,1"):
-        harmonic_energies(replace(state, n_period=2))
+    with pytest.raises(ValueError, match="n_period"):
+        harmonic_energies(replace(state, n_period=0))
     with pytest.raises(ValueError, match="Fprof_eq"):
         harmonic_energies(replace(state, fprof_eq=None))
     with pytest.raises(ValueError, match="Jacobians"):

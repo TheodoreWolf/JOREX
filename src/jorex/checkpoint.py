@@ -29,15 +29,15 @@ def _validate(state: Restart) -> None:
     fields = (nodes, state.n_tor, 4, len(state.fields))
     extra = {}
     if state.restart_tstep is not None:
-        if state.model != 710 or state.index_now < 2:
-            raise ValueError("restart_tstep requires model 710 and at least two steps")
+        if state.index_now < 2:
+            raise ValueError("restart_tstep requires at least two steps")
         extra["restart_tstep"] = ()
-    if state.model == 710:
+    if state.full_mhd:
         extra["fprof_eq"] = (nodes, 4)
         if state.initial_flux_width is not None or state.index_now:
             extra["initial_flux_width"] = ()
     elif state.fprof_eq is not None or state.initial_flux_width is not None:
-        raise ValueError("Only model 710 uses fprof_eq and initial_flux_width")
+        raise ValueError("Only full MHD uses fprof_eq and initial_flux_width")
     for name, shape in {
         **extra,
         "vertex": (elements, 4),
@@ -78,34 +78,45 @@ def write_checkpoint(path: str | Path, state: Restart) -> None:
     """
     _validate(state)
     with h5py.File(path, "x") as f:
-        for name, value in {
-            "rst_hdf5_version": 2,
-            "jorek_model": state.model,
-            "n_order": 3,
-            "n_dim": 2,
-            "n_var": len(state.fields),
-            "n_degrees": 4,
-            "n_vertex_max": 4,
-            "n_coord_tor": 1,
-            "n_nodes": len(state.x),
-            "n_elements": len(state.vertex),
-        }.items():
-            f[name] = [value]
-        for name in _COUNTS + _TIMES:
-            f[name] = [getattr(state, name)]
-        # The Fortran HDF5 interface reverses all axes. Coordinates have one
-        # constant harmonic, and both index maps use one-based IDs on disk.
-        if state.model == 710:
-            f["Fprof_eq"] = state.fprof_eq.T
-            if state.initial_flux_width is not None:
-                f["initial_flux_width"] = [state.initial_flux_width]
-            if state.restart_tstep is not None:
-                f["restart_tstep"] = [state.restart_tstep]
-        f["x"] = state.x[:, None, :, :].T
-        for name in ("vertex", "index"):
-            f[name] = np.asarray(getattr(state, name), dtype=np.int64).T + 1
-        for name in ("boundary", "size", *_SOLUTION):
-            f[name] = getattr(state, name).T
+        _write_state(f, state, compact=True)
+
+
+def _write_state(f, state, *, compact):
+    """Common state in the Fortran HDF5 layout. Full restarts use INTEGER(4)."""
+    if state.model == 750:
+        f.attrs["jorex_neutrals"] = int(state.neutrals)
+    integer = np.int64 if compact else np.int32
+    for name, value in {
+        "rst_hdf5_version": 2,
+        "jorek_model": state.model,
+        "n_order": 3,
+        "n_dim": 2,
+        "n_var": len(state.fields),
+        "n_degrees": 4,
+        "n_vertex_max": 4,
+        "n_coord_tor": 1,
+        "n_nodes": len(state.x),
+        "n_elements": len(state.vertex),
+    }.items():
+        f[name] = np.array([value], dtype=integer)
+    for name in _COUNTS:
+        f[name] = np.array([getattr(state, name)], dtype=integer)
+    for name in _TIMES:
+        f[name] = [getattr(state, name)]
+    # The Fortran HDF5 interface reverses all axes. Coordinates have one
+    # constant harmonic, and both index maps use one-based IDs on disk.
+    if state.full_mhd:
+        f["Fprof_eq"] = state.fprof_eq.T
+        if compact and state.initial_flux_width is not None:
+            f["initial_flux_width"] = [state.initial_flux_width]
+    if compact and state.restart_tstep is not None:
+        f["restart_tstep"] = [state.restart_tstep]
+    f["x"] = state.x[:, None, :, :].T
+    for name in ("vertex", "index"):
+        f[name] = np.asarray(getattr(state, name), dtype=integer).T + 1
+    f["boundary"] = state.boundary.astype(integer, copy=False)
+    for name in ("size", *_SOLUTION):
+        f[name] = getattr(state, name).T
 
 
 def compare_step(
@@ -125,7 +136,7 @@ def compare_step(
         raise ValueError("b1_rtol must be finite and nonnegative")
     _validate(actual)
     _validate(expected)
-    for name in ("model", *_COUNTS, *_TIMES, "initial_flux_width", "restart_tstep"):
+    for name in ("model", "neutrals", *_COUNTS, *_TIMES, "initial_flux_width", "restart_tstep"):
         a, b = getattr(actual, name), getattr(expected, name)
         if a != b:
             raise ValueError(f"{name}: got {a}, expected {b}")

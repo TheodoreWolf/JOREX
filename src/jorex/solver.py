@@ -1,4 +1,4 @@
-"""Left-preconditioned restarted GMRES for three-harmonic circular meshes, in JAX FP64."""
+"""Preconditioned Krylov solvers for toroidal mode families, in JAX FP64."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -6,10 +6,20 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
-import jax.scipy.linalg as la
 import numpy as np
+from jax.experimental import hijax
 
-from .radial import apply, build_preconditioner, partition
+from .krylov import bicgstab, gmres, validate_krylov
+from .loops import _bdims_at_front, _HiPrim, _instantiate_zeros, _unmap_avals, _vmap_rule
+from .radial import (
+    ModeFamilies,
+    _build_families,
+    _build_transpose_families,
+    apply,
+    build_preconditioner,
+    harmonic_counts,
+    partition,
+)
 from .refinement import Refinement, compensated_residual, refine_device
 
 
@@ -33,9 +43,28 @@ class LinearResidual:
         return self.preconditioned_norm / self.initial_preconditioned_norm
 
 
+class LinearSolveError(RuntimeError):
+    """The numerical solve failed and a smaller physical step may recover."""
+
+
+@dataclass(frozen=True)
+class NewtonHistory:
+    """Accepted outer residuals, correction iteration counts and line search scales."""
+
+    linear_iterations: tuple[int, ...]
+    relative_residuals: tuple[float, ...]
+    damping: tuple[float, ...]
+    predictor_initial_residual: float = 0.0
+
+
 @dataclass(frozen=True)
 class Solve:
-    """GMRES statistics for the original RHS, plus optional correction statistics."""
+    """Step increment and total Krylov iterations.
+
+    For Newton, the two Krylov residuals refer to the last correction. The
+    outer convergence test is in ``newton.relative_residuals``. An optional
+    ``linear_residual`` always evaluates the original linearized equations.
+    """
 
     increment: np.ndarray
     iterations: int
@@ -43,6 +72,7 @@ class Solve:
     residual: float
     refinement: Refinement | None = None
     linear_residual: LinearResidual | None = None
+    newton: NewtonHistory | None = None
 
 
 def _finite(x):
@@ -52,15 +82,16 @@ def _finite(x):
 
 
 def _validate_matrix(matrix):
+    harmonic_counts(matrix.blocksize[0])
     counts = np.diff(matrix.indptr)
     if (
         not matrix.has_canonical_format
-        or matrix.blocksize not in ((18, 18), (24, 24))
+        or matrix.blocksize[0] != matrix.blocksize[1]
         or matrix.shape[0] != matrix.shape[1]
         or not counts.size
         or counts.min() < 1
     ):
-        raise ValueError("Expected a square canonical 18x18 or 24x24 BSR with no empty rows")
+        raise ValueError("Expected a square canonical field-block BSR with no empty rows")
     if matrix.dtype != np.float64 or not _finite(matrix.data):
         raise ValueError("Expected finite double-precision entries")
     return counts
@@ -90,115 +121,303 @@ def _matvec(operator, vector):
     return jnp.sum(terms[gather], axis=1).ravel()
 
 
-def _residual(operator, factors, b, x):
-    # Match the subtraction order in JOREK's mod_gmres2.f90.
-    r = b - apply(factors, _matvec(operator, x))
-    return r, jnp.linalg.norm(r)
-
-
-def _orthogonalize(basis, v):
-    """Iterated classical Gram-Schmidt. Unused basis rows are zero."""
-    start = jnp.linalg.norm(v)
-
-    def project(state):
-        i, h, w = state
-        s = basis @ w
-        return i + 1, h + s, w - s @ basis
-
-    def again(state):
-        i, _, w = state
-        return (i < 3) & (2 * jnp.linalg.norm(w) <= start)
-
-    first = project((0, jnp.zeros(len(basis)), v))
-    _, h, w = jax.lax.while_loop(again, project, first)
-    return h, w
-
-
-def _cycle(operator, factors, r, rho, threshold, limit, *, m):
-    """Run one Krylov cycle on device, stopping at the first passing iteration."""
-    basis = jnp.zeros((m + 1, r.size)).at[0].set(r / rho)
-    h = jnp.eye(m)
-    g = jnp.zeros(m + 1).at[0].set(rho)
-    rotations = jnp.zeros((m, 2))
-
-    def active(state):
-        j, _, _, g, _ = state
-        return (j < limit) & (jnp.abs(g[j]) >= threshold)
-
-    def step(state):
-        j, basis, h, g, rot = state
-        v = apply(factors, _matvec(operator, basis[j]))
-        col, w = _orthogonalize(basis, v)
-        beta = jnp.linalg.norm(w)
-        basis = basis.at[j + 1].set(w / jnp.where(beta == 0, 1.0, beta))
-
-        def rotate(k, y):
-            c, s = rot[k]
-            a, b = y[k], y[k + 1]
-            return y.at[k].set(c * a + s * b).at[k + 1].set(c * b - s * a)
-
-        col = jax.lax.fori_loop(0, j, rotate, col)
-        hyp = jnp.hypot(col[j], beta)
-        c, s = col[j] / hyp, beta / hyp
-        rot = rot.at[j].set(jnp.array([c, s]))
-        h = h.at[:, j].set(col[:-1].at[j].set(hyp))
-        g = g.at[j + 1].set(-s * g[j]).at[j].set(c * g[j])
-        return j + 1, basis, h, g, rot
-
-    used, basis, h, g, _ = jax.lax.while_loop(active, step, (0, basis, h, g, rotations))
-    # Unused columns are the identity so this solve has a fixed JIT shape.
-    y = la.solve_triangular(h, jnp.where(jnp.arange(m) < used, g[:-1], 0.0))
-    return y @ basis[:-1], used, jnp.abs(g[used])
-
-
-def _gmres_device(operator, factors, rhs, *, restart, max_iter, rtol, atol):
-    """Pure-JAX restarted GMRES using lax.while_loop without host syncs."""
-    m = min(restart, max_iter)
+def _krylov_mv(matvec, factors, rhs, *, restart, max_iter, rtol, atol, krylov="gmres"):
+    """Use the same left scaling and initial guess across Krylov methods."""
+    validate_krylov(krylov, factors.groups)
+    if factors.groups.direct:
+        # The coupled matrix has already been factored. apply includes a
+        # residual correction in the original equations.
+        x = apply(factors, rhs)
+        initial = jnp.linalg.norm(rhs)
+        error = jnp.linalg.norm(rhs - matvec(x))
+        finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
+        converged = error <= jnp.maximum(atol, rtol * initial)
+        status = jnp.where(finite, jnp.where(converged, 0, 5), 4).astype(jnp.int32)
+        return x, jnp.int32(0), initial, error, status
     b = apply(factors, rhs)
-    x0 = b
-    r0, rho0 = _residual(operator, factors, b, x0)
-    initial = rho0
-    threshold = jnp.maximum(atol, rtol * initial)
-    init_finite = jnp.isfinite(rho0)
-    init_status = jnp.where(init_finite, jnp.int32(0), jnp.int32(1))
-    init_done = (~init_finite) | (rho0 < threshold)
 
-    def cond(carry):
-        _x, _r, _rho, iters, _error, _status, done = carry
-        return (~done) & (iters < max_iter)
+    def operator(x):
+        return apply(factors, matvec(x))
 
-    def body(carry):
-        x, r, rho, iters, _error, _status, _done = carry
-        limit = jnp.minimum(m, max_iter - iters)
-        dx, used, estimate = _cycle(operator, factors, r, rho, threshold, limit, m=m)
-        x_new = x + dx
-        iters_new = iters + used
-        bad_cycle = (~jnp.isfinite(estimate)) | (used == 0)
-        converged = estimate < threshold
-        need_residual = (~bad_cycle) & (~converged) & (iters_new < max_iter)
-
-        def next_residual(_):
-            r_next, rho_next = _residual(operator, factors, b, x_new)
-            res_finite = jnp.isfinite(rho_next)
-            st = jnp.where(res_finite, jnp.int32(0), jnp.int32(1))
-            dn = (~res_finite) | (rho_next < threshold)
-            return r_next, rho_next, rho_next, st, dn
-
-        def finish_cycle(_):
-            st = jnp.where(bad_cycle, jnp.int32(2), jnp.int32(0))
-            return r, rho, estimate, st, jnp.bool_(True)
-
-        r_out, rho_out, error_out, status_out, done_out = jax.lax.cond(
-            need_residual, next_residual, finish_cycle, None
-        )
-        return x_new, r_out, rho_out, iters_new, error_out, status_out, done_out
-
-    x, _r, _rho, iters, error, status, _done = jax.lax.while_loop(
-        cond, body, (x0, r0, rho0, jnp.int32(0), rho0, init_status, init_done)
+    if krylov == "bicgstab":
+        return bicgstab(operator, b, max_iter=max_iter, rtol=rtol, atol=atol)
+    return gmres(
+        operator,
+        b,
+        restart=restart,
+        max_iter=max_iter,
+        rtol=rtol,
+        atol=atol,
+        flexible=krylov == "fgmres",
     )
-    status = jnp.where((status == 0) & (iters >= max_iter), jnp.int32(3), status)
-    status = jnp.where((status == 0) & (~jnp.all(jnp.isfinite(x))), jnp.int32(4), status)
-    return x, iters, initial, error, status
+
+
+def _krylov_device(operator, factors, rhs, *, restart, max_iter, rtol, atol, krylov="gmres"):
+    return _krylov_mv(
+        lambda v: _matvec(operator, v),
+        factors,
+        rhs,
+        restart=restart,
+        max_iter=max_iter,
+        rtol=rtol,
+        atol=atol,
+        krylov=krylov,
+    )
+
+
+def _scaled_krylov(mv, factors, b, *, restart, max_iter, rtol, atol, krylov="gmres"):
+    """Solve mv(x) = b with peak rescaling, zero fast-path, and NaN on non-convergence."""
+    peak = jnp.max(jnp.abs(b))
+    is_zero = peak == 0.0
+    safe_peak = jnp.where((peak > 0.0) & jnp.isfinite(peak), peak, 1.0)
+    y, _iters, _init, _err, status = _krylov_mv(
+        mv,
+        factors,
+        b / safe_peak,
+        restart=restart,
+        max_iter=max_iter,
+        rtol=rtol,
+        atol=atol,
+        krylov=krylov,
+    )
+    y_scaled = jnp.where(status == 0, y * safe_peak, jnp.nan)
+    return jnp.where(is_zero, jnp.zeros_like(b), y_scaled)
+
+
+def solve_linear_device(
+    data,
+    cols,
+    gather,
+    rhs,
+    slots,
+    *,
+    rings,
+    pad,
+    ring_blocks,
+    block_width,
+    restart=20,
+    max_iter=200,
+    rtol=1e-8,
+    atol=1e-36,
+    transpose_rtol=None,
+    factors=None,
+    mode_families=None,
+    krylov="gmres",
+):
+    """Solve A x = rhs in pure JAX with reverse-mode AD via custom_linear_solve.
+
+    Forward solves A x = rhs with a left-preconditioned Krylov solve (returning
+    NaN entries if it does not converge before max_iter or encounters a
+    breakdown/non-finite residual). Reverse-mode AD solves A^T lam = ct with the
+    transposed radial block-tridiagonal preconditioner, avoiding backprop
+    through Krylov iteration or preconditioner factorizations.
+    """
+    operator = (data, cols, gather)
+    data_const = jax.lax.stop_gradient(data)
+    fac_const = None if factors is None else jax.lax.stop_gradient(factors)
+    validate_krylov(krylov, mode_families)
+    t_rtol = rtol if transpose_rtol is None else transpose_rtol
+
+    def matvec(x):
+        return _matvec(operator, x)
+
+    def forward_solve(mv, b):
+        fac = (
+            fac_const
+            if fac_const is not None
+            else _build_families(
+                data_const,
+                slots,
+                rings=rings,
+                pad=pad,
+                ring_blocks=ring_blocks,
+                block_width=block_width,
+                mode_families=mode_families,
+            )
+        )
+        x, _iters, _init, _err, status = _krylov_mv(
+            mv, fac, b, restart=restart, max_iter=max_iter, rtol=rtol, atol=atol, krylov=krylov
+        )
+        return jnp.where(status == 0, x, jnp.nan)
+
+    def transpose_solve(vm, b):
+        # Scale cotangents so tiny/huge loss gradients stay in FP64's well-scaled range.
+        factors_t = _build_transpose_families(
+            data_const,
+            slots,
+            rings=rings,
+            pad=pad,
+            ring_blocks=ring_blocks,
+            block_width=block_width,
+            mode_families=mode_families,
+        )
+        return _scaled_krylov(
+            vm,
+            factors_t,
+            b,
+            restart=restart,
+            max_iter=max_iter,
+            rtol=t_rtol,
+            atol=atol,
+            krylov=krylov,
+        )
+
+    return jax.lax.custom_linear_solve(
+        matvec, rhs, solve=forward_solve, transpose_solve=transpose_solve
+    )
+
+
+class _LinearSolveInfoPrim(_HiPrim):
+    """HiPrim for A x = rhs returning (x, iters, status) with implicit JVP/VJP/vmap."""
+
+    def __init__(self, fwd, bwd, jvp_fn, in_avals, out_aval):
+        self.in_avals, self.out_aval = in_avals, out_aval
+        self.params = {"fwd": fwd, "bwd": bwd, "jvp_fn": jvp_fn}
+        super().__init__()
+
+    def expand(self, *args):
+        return self.fwd(*args)[0]
+
+    def vjp_fwd(self, _nzs_in, /, *args):
+        return self.fwd(*args)
+
+    def vjp_bwd_retval(self, res, g):
+        g_x, _, _ = _instantiate_zeros(g)
+        return self.bwd(res, g_x)
+
+    def jvp(self, primals, tangents):
+        data_in, rhs_in, fac_in = primals
+        d_data, d_rhs, _ = _instantiate_zeros(tangents)
+        out, dx = self.jvp_fn(data_in, rhs_in, fac_in, d_data, d_rhs)
+        return out, (dx, hijax.Zero(self.out_aval[1]), hijax.Zero(self.out_aval[2]))
+
+    def batch(self, axis_data, args, dims):
+        if not jax.tree.leaves(dims):
+            return self(*args), jax.tree.map(lambda _: None, self.out_aval)
+        args = _bdims_at_front(axis_data, args, dims)
+        in_avals = jax.tree.map(jax.typeof, args)
+        out_dims = jax.tree.map(lambda _: 0, self.out_aval)
+        out_aval = _unmap_avals(axis_data, self.out_aval, out_dims)
+        fwd = _vmap_rule(axis_data, self.fwd, 0, 0)
+        bwd = _vmap_rule(axis_data, self.bwd, 0, 0)
+        jvp_fn = _vmap_rule(axis_data, self.jvp_fn, 0, 0)
+        prim = _LinearSolveInfoPrim(fwd, bwd, jvp_fn, in_avals, out_aval)
+        return prim(*args), out_dims
+
+
+def solve_linear_device_with_info(
+    data,
+    cols,
+    gather,
+    rhs,
+    slots,
+    *,
+    rings,
+    pad,
+    ring_blocks,
+    block_width,
+    restart=20,
+    max_iter=200,
+    rtol=1e-8,
+    atol=1e-36,
+    transpose_rtol=None,
+    factors=None,
+    mode_families=None,
+    krylov="gmres",
+):
+    """Solve A x = rhs returning ``(x, iters, status)`` with implicit JVP/VJP/vmap.
+
+    Reuses ``factors`` when supplied (detached via ``stop_gradient``). Sets ``x``
+    to NaN if ``status != 0`` so non-convergence never silently propagates.
+    """
+    validate_krylov(krylov, mode_families)
+    t_rtol = rtol if transpose_rtol is None else transpose_rtol
+    if factors is None:
+        fac = _build_families(
+            jax.lax.stop_gradient(data),
+            slots,
+            rings=rings,
+            pad=pad,
+            ring_blocks=ring_blocks,
+            block_width=block_width,
+            mode_families=mode_families,
+        )
+    else:
+        fac = jax.lax.stop_gradient(factors)
+    fac_flat, fac_tree = jax.tree.flatten(fac)
+    fac_avals = tuple(jax.typeof(leaf) for leaf in fac_flat)
+
+    def fwd(data_in, rhs_in, fac_in):
+        fac_obj = jax.tree.unflatten(fac_tree, fac_in)
+        op = (data_in, cols, gather)
+        x, iters, _init, _err, status = _krylov_mv(
+            lambda v: _matvec(op, v),
+            fac_obj,
+            rhs_in,
+            restart=restart,
+            max_iter=max_iter,
+            rtol=rtol,
+            atol=atol,
+            krylov=krylov,
+        )
+        x_safe = jnp.where(status == 0, x, jnp.nan)
+        return (x_safe, iters, status), (data_in, x_safe)
+
+    def bwd(res, g_x):
+        data_in, x_safe = res
+        data_c = jax.lax.stop_gradient(data_in)
+        factors_t = _build_transpose_families(
+            data_c,
+            slots,
+            rings=rings,
+            pad=pad,
+            ring_blocks=ring_blocks,
+            block_width=block_width,
+            mode_families=mode_families,
+        )
+        vm = lambda v: jax.linear_transpose(lambda x_: _matvec((data_c, cols, gather), x_), x_safe)(
+            v
+        )[0]
+        lam = _scaled_krylov(
+            vm,
+            factors_t,
+            g_x,
+            restart=restart,
+            max_iter=max_iter,
+            rtol=t_rtol,
+            atol=atol,
+            krylov=krylov,
+        )
+        _, vjp_mv = jax.vjp(lambda d: _matvec((d, cols, gather), x_safe), data_in)
+        (g_data,) = vjp_mv(-lam)
+        g_fac = [jnp.zeros(aval.shape, aval.dtype) for aval in fac_avals]
+        return g_data, lam, g_fac
+
+    def jvp_fn(data_in, rhs_in, fac_in, d_data, d_rhs):
+        out, _ = fwd(data_in, rhs_in, fac_in)
+        x_safe = out[0]
+        fac_obj = jax.tree.unflatten(fac_tree, fac_in)
+        t_rhs = d_rhs - _matvec((d_data, cols, gather), x_safe)
+        dx = _scaled_krylov(
+            lambda v: _matvec((data_in, cols, gather), v),
+            fac_obj,
+            t_rhs,
+            restart=restart,
+            max_iter=max_iter,
+            rtol=rtol,
+            atol=atol,
+            krylov=krylov,
+        )
+        return out, dx
+
+    args = (data, rhs, fac_flat)
+    in_avals = jax.tree.map(jax.typeof, args)
+    out_aval = (
+        in_avals[1],
+        jax.core.ShapedArray(shape=(), dtype=jnp.int32),
+        jax.core.ShapedArray(shape=(), dtype=jnp.int32),
+    )
+    return _LinearSolveInfoPrim(fwd, bwd, jvp_fn, in_avals, out_aval)(*args)
 
 
 def _solve_device(
@@ -213,16 +432,24 @@ def _solve_device(
     refinement_steps,
     corr_restart,
     corr_max_iter,
+    krylov="gmres",
 ):
-    """Single pure-JAX solve entry point combining GMRES and optional refinement."""
-    x, iters, initial, error, status = _gmres_device(
-        operator, factors, rhs, restart=restart, max_iter=max_iter, rtol=rtol, atol=atol
+    """Single pure-JAX solve entry point combining Krylov iteration and optional refinement."""
+    x, iters, initial, error, status = _krylov_device(
+        operator,
+        factors,
+        rhs,
+        restart=restart,
+        max_iter=max_iter,
+        rtol=rtol,
+        atol=atol,
+        krylov=krylov,
     )
     if not refinement_steps:
         return x, iters, initial, error, status, None
 
     def correct(b):
-        return _gmres_device(
+        return _krylov_device(
             operator,
             factors,
             b,
@@ -230,6 +457,7 @@ def _solve_device(
             max_iter=corr_max_iter,
             rtol=rtol,
             atol=atol,
+            krylov=krylov,
         )
 
     def run_refine(_):
@@ -256,7 +484,14 @@ def _solve_device(
 
 _jit_solve_device = partial(
     jax.jit,
-    static_argnames=("restart", "max_iter", "refinement_steps", "corr_restart", "corr_max_iter"),
+    static_argnames=(
+        "krylov",
+        "restart",
+        "max_iter",
+        "refinement_steps",
+        "corr_restart",
+        "corr_max_iter",
+    ),
 )(_solve_device)
 
 
@@ -305,11 +540,14 @@ def _validate_rhs(
         raise ValueError("Expected a finite FP64 RHS vector of the same length as the matrix")
 
 
-def _check_iterations(iterations, max_iter):
-    # JOREK's mod_sparse.f90 tests iter_gmres < iter_max after GMRES returns.
-    # A residual first below tolerance on the last iteration still fails.
-    if iterations >= max_iter:
-        raise RuntimeError(f"GMRES did not converge before the JOREK iteration limit ({max_iter})")
+@dataclass(frozen=True)
+class _SessionLayout:
+    blocksize: tuple[int, int]
+    ring_blocks: int | None
+    families: ModeFamilies | None
+    restart: int
+    max_iter: int
+    krylov: str
 
 
 class SolverSession:
@@ -347,6 +585,7 @@ class SolverSession:
     def _can_reuse(self):
         return (
             self.factorizations > 0
+            and not (self._layout.families and self._layout.families.direct)
             and self._last + self._previous <= 2 * self.iter_precon
             and self.steps_since_update < self.max_steps_no_update
         )
@@ -378,7 +617,7 @@ class SolverSession:
         """Restore the counters after replaying a checkpoint's last refresh."""
         if self.factorizations != 1 or self.steps_since_update != 0 or self._layout is None:
             raise ValueError("Expected exactly one replayed refresh")
-        limit = self._layout[-1]
+        limit = self._layout.max_iter
         if (
             any(type(i) is not int for i in (factorizations, steps_since_update, previous, last))
             or factorizations < 1
@@ -400,7 +639,7 @@ class SolverSession:
         self,
         matrix,
         rhs,
-        ring_blocks,
+        ring_blocks=None,
         *,
         restart=20,
         max_iter=200,
@@ -408,7 +647,10 @@ class SolverSession:
         refinement_steps=0,
         correction_restart=None,
         correction_max_iter=None,
+        mode_families=None,
+        krylov="gmres",
     ):
+        validate_krylov(krylov, mode_families)
         _validate_rhs(
             matrix,
             rhs,
@@ -419,7 +661,9 @@ class SolverSession:
             correction_restart=correction_restart,
             correction_max_iter=correction_max_iter,
         )
-        layout = (matrix.blocksize, ring_blocks, restart, max_iter)
+        layout = _SessionLayout(
+            matrix.blocksize, ring_blocks, mode_families, restart, max_iter, krylov
+        )
         if self._layout is None:
             self._layout = layout
             self._ptr = matrix.indptr.copy()
@@ -429,7 +673,7 @@ class SolverSession:
             or not np.array_equal(self._ptr, matrix.indptr)
             or not np.array_equal(self._col, matrix.indices)
         ):
-            raise ValueError("Solver sessions require a fixed matrix structure and GMRES limits")
+            raise ValueError("Solver sessions require a fixed matrix structure and Krylov settings")
 
         reuse = not self._new_block and self._can_reuse()
         if not reuse:
@@ -439,6 +683,8 @@ class SolverSession:
             # will also enter the refresh branch.
             self._factors = None
         extra = {}
+        if krylov != "gmres":
+            extra["krylov"] = krylov
         if rtol != 1e-8:
             extra["rtol"] = rtol
         if correction_restart is not None:
@@ -467,6 +713,7 @@ class SolverSession:
         rtol=1e-8,
         correction_restart=None,
         correction_max_iter=None,
+        krylov="gmres",
     ):
         operator = _operator(matrix, cached_structure=self._structure)
         if self._structure is None:
@@ -475,10 +722,16 @@ class SolverSession:
             factors = self._factors
         else:
             if self._partitioned is None:
-                rings, pad, slots = partition(matrix, ring_blocks)
+                rings, pad, slots = partition(
+                    matrix, ring_blocks, mode_families=self._layout.families
+                )
                 self._partitioned = (rings, pad, jax.device_put(slots))
             factors = build_preconditioner(
-                matrix, ring_blocks, operator[0], partitioned=self._partitioned
+                matrix,
+                ring_blocks,
+                operator[0],
+                partitioned=self._partitioned,
+                mode_families=self._layout.families,
             )
         result = _solve(
             operator,
@@ -491,6 +744,7 @@ class SolverSession:
             refinement_steps,
             correction_restart,
             correction_max_iter,
+            krylov=krylov,
         )
         self._factors = factors
         return result
@@ -520,14 +774,21 @@ def measure_linear_residual(matrix, rhs, result, session=None):
     )
     preconditioned = None if prec_norm is None else float(prec_norm)
     if preconditioned is not None and not np.isfinite(preconditioned):
-        raise RuntimeError("Nonfinite rechecked preconditioned residual")
-    return LinearResidual(float(rhs_norm), float(res_norm), result.initial_residual, preconditioned)
+        raise LinearSolveError("Nonfinite rechecked preconditioned residual")
+    # Krylov iteration starts from M^{-1}b, so the denominator is the residual
+    # at that guess for the predictor, even after Newton corrections.
+    initial = (
+        result.initial_residual
+        if result.newton is None
+        else result.newton.predictor_initial_residual
+    )
+    return LinearResidual(float(rhs_norm), float(res_norm), initial, preconditioned)
 
 
 def solve(
     matrix,
     rhs,
-    ring_blocks,
+    ring_blocks=None,
     *,
     restart=20,
     max_iter=200,
@@ -536,10 +797,15 @@ def solve(
     refinement_steps=0,
     correction_restart=None,
     correction_max_iter=None,
+    mode_families=None,
+    krylov="gmres",
 ):
     """Solve A dx = rhs with JOREK's strict iterations < max_iter rule.
 
-    Each refinement pass defaults to the primary GMRES basis size and
+    Omit ring_blocks to infer a band ordering from the sparse graph.
+    ModeFamilies.coupled(n_tor) uses full block LU with a checked residual.
+    Choose gmres, fgmres or bicgstab. BiCGSTAB uses a fixed workspace.
+    Each refinement pass defaults to the primary Krylov basis size and
     strict limit. Override these with correction_restart and
     correction_max_iter without changing primary acceptance.
     """
@@ -554,8 +820,9 @@ def solve(
         correction_restart,
         correction_max_iter,
     )
+    validate_krylov(krylov, mode_families)
     operator = _operator(matrix)
-    factors = build_preconditioner(matrix, ring_blocks, operator[0])
+    factors = build_preconditioner(matrix, ring_blocks, operator[0], mode_families=mode_families)
     return _solve(
         operator,
         factors,
@@ -567,18 +834,21 @@ def solve(
         refinement_steps,
         correction_restart,
         correction_max_iter,
+        krylov=krylov,
     )
 
 
-def _status_message(status, iterations, max_iter):
+def _status_message(status, iterations, max_iter, krylov="gmres"):
     if status == 1:
         return "Nonfinite preconditioned residual"
     if status == 2:
-        return f"GMRES breakdown at iteration {iterations}"
+        return f"{krylov.upper()} breakdown at iteration {iterations}"
     if status == 3:
-        return f"GMRES did not converge before the JOREK iteration limit ({max_iter})"
+        return f"{krylov.upper()} did not converge before the JOREK iteration limit ({max_iter})"
     if status == 4:
-        return "Nonfinite GMRES increment"
+        return "Nonfinite linear solve increment"
+    if status == 5:
+        return "Coupled direct solve did not meet the residual tolerance"
     return None
 
 
@@ -593,6 +863,8 @@ def _solve(
     refinement_steps,
     correction_restart=None,
     correction_max_iter=None,
+    *,
+    krylov="gmres",
 ):
     corr_restart = correction_restart or restart
     corr_max_iter = correction_max_iter or max_iter
@@ -607,20 +879,21 @@ def _solve(
         refinement_steps=int(refinement_steps),
         corr_restart=int(corr_restart),
         corr_max_iter=int(corr_max_iter),
+        krylov=krylov,
     )
     status_int = int(status)
     iters_int = int(iterations)
     if status_int:
-        raise RuntimeError(_status_message(status_int, iters_int, max_iter))
+        raise LinearSolveError(_status_message(status_int, iters_int, max_iter, krylov))
     refinement = None
     if ref_out is not None:
         ref_iters, ref_count, unchanged, before, after, fail_step, fail_code, fail_iter = ref_out
         fail_code_int = int(fail_code)
         if fail_code_int == 5:
-            raise RuntimeError("Nonfinite refinement residual")
+            raise LinearSolveError("Nonfinite refinement residual")
         if fail_code_int:
-            msg = _status_message(fail_code_int, int(fail_iter), corr_max_iter)
-            raise RuntimeError(f"Refinement correction {int(fail_step)} failed: {msg}")
+            msg = _status_message(fail_code_int, int(fail_iter), corr_max_iter, krylov)
+            raise LinearSolveError(f"Refinement correction {int(fail_step)} failed: {msg}")
         count = int(ref_count)
         refinement = Refinement(
             tuple(int(v) for v in np.asarray(ref_iters)[:count]),

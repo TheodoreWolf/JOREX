@@ -1,18 +1,338 @@
-"""Local reduced-MHD weak form for cubic JOREK model 199 elements.
+"""Local reduced-MHD weak forms for cubic JOREK Models 199, 303 and 401.
 
-This implements direct toroidal quadrature with axisymmetric geometry and
-visco_num = 0. There are no boundary terms or global constraints here.
-The field order is psi, u, zj, w, rho, T. The integration measure follows
+The configurable kernel projects plane integrals with real Fourier transforms.
+The independent direct quadrature below is useful for checking the weak form.
+The field order is psi, u, zj, w, rho, T, followed by Vpar for Model 303.
+Model 401 replaces T with Ti and appends Te. The integration measure follows
 models/model199/mod_elt_matrix.f90, including the *sum* over toroidal planes.
 """
 
+import math
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
+from .bootstrap import Bootstrap, _bootstrap_delta
 from .elements import cubic_basis, fourier_basis, gauss4
+from .fourier import combine, synthesize, validate_spectrum
 from .interpolation import interpolate
+from .modular import ModularPoint, ModularTransport, modular_coefficients
+from .profiles import Diffusivity, EquilibriumProfiles, Neoclassical
+from .sources import sources, validate_gaussians
+from .transport import corr_neg_temp, transport
+from .two_temperature import TwoTemperature, _SpeciesPoint, species_coefficients
+
+_REDUCED_DYNAMIC_FIELDS = (
+    "eta",
+    "eta_num",
+    "visco_num",
+    "visco",
+    "eta_ohmic",
+    "d_par",
+    "d_perp",
+    "zk_par",
+    "zk_perp",
+    "f0",
+    "theta",
+    "zeta",
+    "t_0",
+    "t_1",
+    "t_min_neg",
+    "t_max_eta",
+    "t_max_eta_ohm",
+    "particles",
+    "heat",
+    "edge_particles",
+    "particle_center",
+    "particle_width",
+    "edge_center",
+    "edge_width",
+    "heat_center",
+    "heat_width",
+    "particle_gaussians",
+    "heat_gaussians",
+    "ff_coef",
+    "t_slope",
+    "parallel",
+    "two_temperature",
+    "neoclassical",
+    "modular",
+)
+_REDUCED_STATIC_FIELDS = (
+    "eta_t_dependent",
+    "visco_t_dependent",
+    "corr_neg_temp_coef",
+    "linear_run",
+    "fix_axis_nodes",
+    "keep_current",
+    "equilibrium",
+    "particle_diffusivity",
+    "heat_diffusivity",
+    "bootstrap",
+)
+
+
+def _is_jax_value(value) -> bool:
+    return isinstance(value, (jax.Array, jax.core.Tracer))
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class ParallelFlow:
+    """Parallel velocity and pressure transport for Models 303 and 401.
+
+    Vpar is the coefficient of B in the parallel velocity. The heat
+    equation advances pressure through the variations of both rho and T.
+    """
+
+    visco_par: float = 1.0e-5
+    visco_par_num: float = 0.0
+    d_perp_num: float = 0.0
+    zk_perp_num: float = 0.0
+    zk_par_max: float = 1.0e20
+    rho_1: float = 1.0
+    rho_min_neg: float = -1.0e12
+    zkpar_t_dependent: bool = field(default=True, metadata={"static": True})
+    normalized_velocity_profile: bool = field(default=True, metadata={"static": True})
+    corr_neg_dens_coef: tuple[float, float] = field(default=(0.5, 0.5), metadata={"static": True})
+
+    # None omits Hessian channels in the ordinary pressure-wave kernel.
+    tau_ic: float | None = None
+    wdia: bool = field(default=False, metadata={"static": True})
+    # Taylor-Galerkin coefficients in the model's equation order.
+    tgnum: tuple[float, ...] | None = None
+
+    def validate(self):
+        if (
+            self.tau_ic is not None
+            and not _is_jax_value(self.tau_ic)
+            and (isinstance(self.tau_ic, bool) or not math.isfinite(self.tau_ic))
+        ):
+            raise ValueError("Expected finite tau_ic")
+        if self.tgnum is not None and (
+            not isinstance(self.tgnum, tuple)
+            or any(
+                not _is_jax_value(x) and (isinstance(x, bool) or not math.isfinite(x) or x < 0)
+                for x in self.tgnum
+            )
+        ):
+            raise ValueError("Expected nonnegative Taylor-Galerkin coefficients")
+        for key in ("zkpar_t_dependent", "normalized_velocity_profile", "wdia"):
+            if not isinstance(getattr(self, key), bool):
+                raise TypeError(f"{key} must be boolean")
+        for key in (
+            "visco_par",
+            "visco_par_num",
+            "d_perp_num",
+            "zk_perp_num",
+            "zk_par_max",
+            "rho_1",
+            "rho_min_neg",
+        ):
+            value = getattr(self, key)
+            if not _is_jax_value(value) and (
+                isinstance(value, bool)
+                or not math.isfinite(value)
+                or (key != "rho_min_neg" and value < 0)
+            ):
+                raise ValueError(f"Invalid parallel flow parameter {key}")
+        if (
+            not isinstance(self.corr_neg_dens_coef, tuple)
+            or len(self.corr_neg_dens_coef) != 2
+            or any(not math.isfinite(v) or v < 0 for v in self.corr_neg_dens_coef)
+        ):
+            raise ValueError("Expected two nonnegative density correction coefficients")
+
+
+@jax.tree_util.register_pytree_node_class
+@dataclass(frozen=True)
+class ReducedMHD:
+    """Configurable Model 199, 303 or 401 coefficients in normalized JOREK units.
+
+    Defaults match the circular tearing case (tear_circ_199). Continuous scalar
+    fields are registered as JAX pytree leaves so trajectories can be
+    differentiated w.r.t. transport, time-integration, and source parameters.
+    """
+
+    eta: float = 1e-6
+    eta_num: float = 0.0
+    visco_num: float = 0.0
+    visco: float = 1e-7
+    eta_ohmic: float = 0.0
+    d_par: float = 0.0
+    d_perp: float = 1e-7
+    zk_par: float = 1.0
+    zk_perp: float = 1e-7
+    f0: float = 10.0
+    theta: float = 0.5
+    zeta: float = 0.0
+    t_0: float = 1e-6
+    t_1: float = 1e-8
+    t_min_neg: float = -1e12
+    t_max_eta: float = 1e99
+    t_max_eta_ohm: float = 1e99
+    particles: float = 0.0
+    heat: float = 0.0
+    edge_particles: float = 0.0
+    particle_center: float = 100.0
+    particle_width: float = 0.1
+    edge_center: float = 0.98
+    edge_width: float = 0.01
+    heat_center: float = 1.0
+    heat_width: float = 0.1
+    particle_gaussians: tuple[tuple[float, float, float], ...] = ()
+    heat_gaussians: tuple[tuple[float, float, float], ...] = ()
+    linear_run: bool = False
+    fix_axis_nodes: bool = False
+    keep_current: bool = True
+    equilibrium: EquilibriumProfiles | None = None
+    particle_diffusivity: Diffusivity | None = None
+    heat_diffusivity: Diffusivity | None = None
+    ff_coef: float = 1.173
+    t_slope: float = -0.8
+    eta_t_dependent: bool = True
+    visco_t_dependent: bool = True
+    corr_neg_temp_coef: tuple[float, float] = (0.5, 0.5)
+
+    parallel: ParallelFlow | None = None
+    # For 401 the species' own conductivities and heat sources replace
+    # zk_par/zk_perp, heat, heat_gaussians and heat_diffusivity above.
+    two_temperature: TwoTemperature | None = None
+    neoclassical: Neoclassical | None = None
+    bootstrap: Bootstrap | None = None
+    modular: ModularTransport | None = None
+
+    @property
+    def n_fields(self):
+        return 6 + int(self.parallel is not None) + int(self.two_temperature is not None)
+
+    @property
+    def model(self):
+        if self.modular is not None:
+            return 600
+        if self.two_temperature is not None:
+            return 401
+        return 199 if self.parallel is None else 303
+
+    @classmethod
+    def tearing(cls, **overrides):
+        """Preset matching tear_circ_199 with optional parameter overrides."""
+        return cls(**overrides)
+
+    def tree_flatten(self):
+        children = tuple(getattr(self, name) for name in _REDUCED_DYNAMIC_FIELDS)
+        aux_data = tuple(getattr(self, name) for name in _REDUCED_STATIC_FIELDS)
+        return children, aux_data
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        obj = object.__new__(cls)
+        for name, value in zip(_REDUCED_DYNAMIC_FIELDS, children, strict=True):
+            object.__setattr__(obj, name, value)
+        for name, value in zip(_REDUCED_STATIC_FIELDS, aux_data, strict=True):
+            object.__setattr__(obj, name, value)
+        return obj
+
+    def __post_init__(self):
+        if self.equilibrium is not None and not isinstance(self.equilibrium, EquilibriumProfiles):
+            raise TypeError("Expected equilibrium profiles")
+        if self.bootstrap is not None:
+            if not isinstance(self.bootstrap, Bootstrap):
+                raise TypeError("Expected bootstrap parameters")
+            if self.parallel is None or self.equilibrium is None:
+                raise ValueError("Bootstrap requires Model 303 or 401 and equilibrium profiles")
+        for shape in (self.particle_diffusivity, self.heat_diffusivity):
+            if shape is not None and not isinstance(shape, Diffusivity):
+                raise TypeError("Expected a perpendicular diffusivity profile")
+        for name in (
+            "eta_t_dependent",
+            "visco_t_dependent",
+            "linear_run",
+            "fix_axis_nodes",
+            "keep_current",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be boolean")
+        if (
+            not isinstance(self.corr_neg_temp_coef, tuple)
+            or len(self.corr_neg_temp_coef) != 2
+            or any(
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(v)
+                or v < 0
+                for v in self.corr_neg_temp_coef
+            )
+        ):
+            raise ValueError("corr_neg_temp_coef must be a pair of finite nonnegative numbers")
+        if self.modular is not None:
+            if self.parallel is None or not isinstance(self.modular, ModularTransport):
+                raise ValueError("Model 600 requires ParallelFlow and ModularTransport")
+            self.modular.validate()
+        if self.neoclassical is not None and (
+            self.parallel is None or not isinstance(self.neoclassical, Neoclassical)
+        ):
+            raise ValueError("Neoclassical friction requires a parallel velocity and coefficients")
+        if self.parallel is not None:
+            if not isinstance(self.parallel, ParallelFlow):
+                raise TypeError("Expected ParallelFlow settings for Model 303")
+            self.parallel.validate()
+            if self.parallel.tgnum is not None and len(self.parallel.tgnum) != 7 + int(
+                self.two_temperature is not None
+            ):
+                raise ValueError("Expected one tgnum coefficient per model equation")
+        if self.two_temperature is not None:
+            if self.parallel is None or not isinstance(self.two_temperature, TwoTemperature):
+                raise ValueError("Model 401 requires both ParallelFlow and TwoTemperature")
+            self.two_temperature.validate()
+            if self.equilibrium is not None and self.equilibrium.electron_temperature is None:
+                raise ValueError("Model 401 needs both ion and electron profiles")
+        validate_gaussians(self.particle_gaussians, self.heat_gaussians)
+        for name in _REDUCED_DYNAMIC_FIELDS:
+            if name.endswith("_gaussians") or name in (
+                "parallel",
+                "two_temperature",
+                "neoclassical",
+                "modular",
+            ):
+                continue
+            val = getattr(self, name)
+            if _is_jax_value(val):
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"Expected finite model 199 parameter for {name}")
+        if not _is_jax_value(self.theta) and not 0 <= self.theta <= 1:
+            raise ValueError("Invalid theta")
+        if not _is_jax_value(self.zeta) and not 0 <= self.zeta <= 0.5:
+            raise ValueError("Expected 0 <= zeta <= 0.5")
+        for name in (
+            "t_0",
+            "t_1",
+            "t_max_eta",
+            "t_max_eta_ohm",
+            "particle_width",
+            "heat_width",
+            "edge_width",
+        ):
+            val = getattr(self, name)
+            if not _is_jax_value(val) and val <= 0:
+                raise ValueError(f"Expected positive {name}")
+        for name in (
+            "eta",
+            "eta_num",
+            "visco_num",
+            "visco",
+            "eta_ohmic",
+            "d_par",
+            "d_perp",
+            "zk_par",
+            "zk_perp",
+        ):
+            val = getattr(self, name)
+            if not _is_jax_value(val) and val < 0:
+                raise ValueError(f"Negative transport coefficient: {name}")
 
 
 class Parameters(NamedTuple):
@@ -37,6 +357,18 @@ class Parameters(NamedTuple):
     zk_perp: float
 
 
+class _ParallelPoint(NamedTuple):
+    density: float
+    dconductivity: float
+    viscosity: float
+    radial_viscosity: float
+    neoclassical: tuple[float, float] | None = None
+    rotation_gradient: float = 0.0
+    tau_ic: float | None = None
+    viscosity_curvature: float | None = None
+    tgnum: tuple[float, ...] | None = None
+
+
 class Profiles(NamedTuple):
     """Frozen sources and local temperature slopes, on the same grid as Parameters."""
 
@@ -46,6 +378,9 @@ class Profiles(NamedTuple):
     deta_dT: float = 0.0
     dvisco_dT: float = 0.0
     deta_ohmic_dT: float = 0.0
+    parallel: _ParallelPoint | None = None
+    species: _SpeciesPoint | None = None
+    modular: ModularPoint | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -82,8 +417,9 @@ def _samples(test, values):
 def _point_system(change, state, previous, rz, p, profiles):
     """Return a function to linearize and the RHS at a single integration point.
 
-    Work in four test channels instead of looping over 48 test functions.
-    The local tangent is only (4,6,4,6), independent of the number of modes.
+    Use value, two parametric gradients and a toroidal derivative.
+    Diamagnetic drift adds three physical poloidal Hessian entries before
+    the toroidal derivative. This channel count is independent of the modes.
     """
     (radius, _), (rs, zs), (rt, zt) = rz
     jac = rs * zt - rt * zs
@@ -91,24 +427,37 @@ def _point_system(change, state, previous, rz, p, profiles):
     def gradient(ds, dt):
         return (zt * ds - zs * dt) / jac, (rs * dt - rt * ds) / jac
 
-    v, vs, vt, vp = jnp.eye(4, dtype=jnp.float64)
+    v, vs, vt, *test_hessian, vp = jnp.eye(state.shape[0], dtype=jnp.float64)
     vr, vz = gradient(vs, vt)
     # Fortran takes the absolute values of the background rho and T only.
     # The trial variations and spatial derivatives keep their original signs.
-    base = state.at[0, 4:].set(jnp.abs(state[0, 4:]))
-    value, ds, dt, dp = base + change
+    flow, split = profiles.parallel, profiles.species
+    base = state.at[0, 4:].set(jnp.abs(state[0, 4:])) if flow is None else state
+    value, ds, dt, *hessian, dp = base + change
     dr, dz = gradient(ds, dt)
-    psi, u, j, w, rho, temp = range(6)
+    psi, u, j, w, rho, temp, vpar = range(7)
     r2 = radius**2
     rho_hat = r2 * value[rho]
     rho_hat_r = 2 * radius * value[rho] + r2 * dr[rho]
     rho_hat_z = r2 * dz[rho]
-    ps = ds[rho] * value[temp] + value[rho] * ds[temp]
-    pt = dt[rho] * value[temp] + value[rho] * dt[temp]
+    te = 7 if split is not None else temp
+
+    def pressure_derivative(derivative, field):
+        return derivative[rho] * value[field] + value[rho] * derivative[field]
+
+    ps = pressure_derivative(ds, temp)
+    pt = pressure_derivative(dt, temp)
+    if split is not None:
+        ps += pressure_derivative(ds, te)
+        pt += pressure_derivative(dt, te)
     b2 = (p.f0**2 + dr[psi] ** 2 + dz[psi] ** 2) / r2
-    eta = p.eta + profiles.deta_dT * change[0, temp]
-    viscosity = p.visco + profiles.dvisco_dT * change[0, temp]
-    ohmic = p.eta_ohmic + profiles.deta_ohmic_dT * change[0, temp]
+    eta = p.eta + profiles.deta_dT * change[0, te]
+    viscosity = p.visco + profiles.dvisco_dT * change[0, te]
+    ohmic = p.eta_ohmic + profiles.deta_ohmic_dT * change[0, te]
+    modular = profiles.modular
+    if modular is not None:
+        eta += modular.d_eta_drho * change[0, rho]
+        ohmic += modular.d_ohm_drho * change[0, rho]
 
     def bracket(a, b):
         return ds[a] * dt[b] - dt[a] * ds[b]
@@ -126,21 +475,48 @@ def _point_system(change, state, previous, rz, p, profiles):
             (parallel - perpendicular) / b2 * parallel_product + perpendicular * isotropic
         )
 
-    def mass(increment):
-        # JOREK freezes density in the momentum time derivative.
+    # Without diamagnetic drift Model 600 evolves momentum in conservative
+    # form. Both the new increment and the Gear history contain V d(rho).
+    conservative = modular is not None and flow.tau_ic is None
+
+    def mass(increment, *, history=False):
         ur, uz = gradient(increment[1, u], increment[2, u])
         zero = jnp.zeros_like(v)
-        return jac * jnp.stack(
-            (
-                v * increment[0, psi] / radius,
-                -(radius**3) * base[0, rho] * (vr * ur + vz * uz),
-                zero,
-                zero,
-                v * radius * increment[0, rho],
-                v * radius * increment[0, temp],
-            ),
-            axis=-1,
+        inertial = base[0, rho] if flow is None or (history and modular is None) else flow.density
+        poloidal = -(radius**3) * inertial * (vr * ur + vz * uz)
+        if conservative:
+            ur0, uz0 = gradient(base[1, u], base[2, u])
+            poloidal -= radius**3 * increment[0, rho] * (vr * ur0 + vz * uz0)
+        terms = (
+            v * increment[0, psi] / radius,
+            poloidal,
+            zero,
+            zero,
+            v * radius * increment[0, rho],
         )
+        if flow is None:
+            return jac * jnp.stack((*terms, v * radius * increment[0, temp]), axis=-1)
+        # The parallel equation evolves rho B · d(Vpar B)/dt with the
+        # leading toroidal inertia and the poloidal flux variation.
+        psr, psz = gradient(base[1, psi], base[2, psi])
+        dpr, dpz = gradient(increment[1, psi], increment[2, psi])
+        parallel_mass = flow.density if split is not None else inertial
+        momentum = parallel_mass * p.f0**2 * increment[0, vpar]
+        if conservative:
+            momentum += base[0, vpar] * p.f0**2 * increment[0, rho]
+        coupled_mass = flow.density if split is not None or modular is not None else base[0, rho]
+        momentum += coupled_mass * base[0, vpar] * (psr * dpr + psz * dpz)
+
+        def pressure_mass(index, temperature):
+            return (
+                v * radius * (parallel_mass * increment[0, index] + temperature * increment[0, rho])
+            )
+
+        ion = pressure_mass(temp, base[0, temp] if split is None else split.ti)
+        terms = (*terms, ion, v * momentum / radius)
+        if split is not None:
+            terms = (*terms, pressure_mass(te, split.te))
+        return jac * jnp.stack(terms, axis=-1)
 
     # Poloidal brackets are already multiplied by the signed mapping Jacobian.
     induction = (
@@ -150,11 +526,17 @@ def _point_system(change, state, previous, rz, p, profiles):
         + p.eta_num * dot_grad(j) * jac
     )
     speed2 = r2 * (dr[u] ** 2 + dz[u] ** 2)
+    # The default modular viscosity uses the full cylindrical stress. Its
+    # second toroidal trial derivative is assembled separately below.
+    stress_r, stress_z = dr[w], dz[w]
+    if modular is not None and modular.grad_pp is not None:
+        stress_r = r2 * dr[w] + 2 * radius * value[w] + modular.grad_pp[0]
+        stress_z = r2 * dz[w] + modular.grad_pp[1]
     momentum = (
         -0.5 * speed2 * (vr * rho_hat_z - vz * rho_hat_r) * jac
         - rho_hat * r2 * value[w] * (vs * dt[u] - vt * ds[u])
         + v * bracket(psi, j)
-        - viscosity * radius * dot_grad(w) * jac
+        - viscosity * radius * (vr * stress_r + vz * stress_z) * jac
         - v * p.f0 / radius * dp[j] * jac
         + r2 * (vs * pt - vt * ps)
     )
@@ -167,31 +549,236 @@ def _point_system(change, state, previous, rz, p, profiles):
         - transport(rho, p.d_par, p.d_perp) * jac
     )
     gm1 = 5.0 / 3.0 - 1.0
-    temperature = (
-        v * radius * profiles.heat * jac
-        + v * r2 * bracket(temp, u)
-        + 2 * gm1 * v * radius * value[temp] * dz[u] * jac
-        - transport(temp, p.zk_par, p.zk_perp) * jac
-        + v * gm1 * ohmic * (value[j] / radius) ** 2 * radius * jac
-    )
-    forcing = jnp.stack((induction, momentum, current, vorticity, density, temperature), axis=-1)
+    ohmic_heat = gm1 * ohmic * (value[j] / radius) ** 2
+    heating = v * radius * jac * (profiles.heat + ohmic_heat)
+    if flow is None:
+        temperature = (
+            heating
+            + v * r2 * bracket(temp, u)
+            + 2 * gm1 * v * radius * value[temp] * dz[u] * jac
+            - transport(temp, p.zk_par, p.zk_perp) * jac
+        )
+        forcing = jnp.stack(
+            (induction, momentum, current, vorticity, density, temperature), axis=-1
+        )
+    else:
+        # The pressure equation accounts for the variation of both rho
+        # and T. Only the total pressure accelerates the parallel flow.
+        def along(i):
+            return along_b(dr[i], dz[i], dp[i])
+
+        def along_pressure(i):
+            return value[rho] * along(i) + value[i] * along(rho)
+
+        gamma = gm1 + 1
+        velocity = value[vpar]
+        compression = along(vpar)
+        parallel_divergence = velocity * along(rho) + value[rho] * compression
+        if conservative:
+            # Divergence of the advective mass flux, without sources,
+            # diffusion or the prescribed pinch.
+            loading = parallel_divergence - (rho_hat_r * dz[u] - rho_hat_z * dr[u]) / radius
+        else:
+            loading = profiles.particles
+        momentum += radius**3 * loading * dot_grad(u) * jac
+        density -= v * radius * jac * parallel_divergence
+        bp_grad = along_pressure(temp)
+
+        def pressure_equation(i, kpar, slope, kperp, source):
+            poloidal = pressure_derivative(ds, i) * dt[u] - pressure_derivative(dt, i) * ds[u]
+            thermal = kpar + slope * change[0, i]
+            return (
+                source
+                + v * r2 * poloidal
+                + v
+                * radius
+                * jac
+                * (
+                    gamma * value[rho] * value[i] * (2 * dz[u] - compression)
+                    - velocity * along_pressure(i)
+                )
+                - transport(i, thermal, kperp) * jac
+            )
+
+        if split is None:
+            energy = pressure_equation(temp, p.zk_par, flow.dconductivity, p.zk_perp, heating)
+        else:
+            bp_grad += along_pressure(te)
+            ex = split.exchange
+            # Use equal and opposite source and matrix contributions, so
+            # the transfer cancels when the two pressure equations are added.
+            transfer = (
+                ex.heating
+                + ex.density * change[0, rho]
+                + ex.ion * change[0, temp]
+                + ex.electron * change[0, te]
+            )
+            ion, elec = split.ion, split.electron
+            energy = pressure_equation(
+                temp,
+                ion.parallel,
+                ion.derivative,
+                ion.perpendicular,
+                v * radius * jac * (ion.source - transfer),
+            )
+            electrons = pressure_equation(
+                te,
+                elec.parallel,
+                elec.derivative,
+                elec.perpendicular,
+                v * radius * jac * (elec.source + transfer + ohmic_heat),
+            )
+        # Integrate the parallel kinetic pressure gradient by parts.
+        parallel = (
+            radius
+            * jac
+            * (
+                -v * (bp_grad + loading * velocity * b2)
+                + 0.5 * velocity**2 * b2 * (value[rho] * along_b(vr, vz, vp) + v * along(rho))
+                - flow.viscosity * dot_grad(vpar)
+                - flow.radial_viscosity * vr * velocity
+                + flow.rotation_gradient * dot_grad(psi)
+            )
+        )
+        if modular is not None:
+            # Freeze the direction of the prescribed pinch in the matrix.
+            # The density equation is in conservative form. Its companion
+            # in the velocity equation advects the parallel velocity.
+            pr, pz = gradient(base[1, psi], base[2, psi])
+            pinch = (
+                modular.pinch
+                * value[rho]
+                * radius
+                * jac
+                / jnp.sqrt(jnp.maximum(pr**2 + pz**2, 1.0e-30))
+            )
+            density -= pinch * (pr * vr + pz * vz)
+            parallel += v * pinch * (pr * dr[vpar] + pz * dz[vpar])
+
+            # Viscosity deposits energy in ions, or in the combined
+            # pressure for a single T. Keep the parallel flux term after
+            # integrating the viscous work by parts.
+            heat_mu = modular.heating + modular.d_heating * change[0, te]
+            energy += (
+                gm1
+                * radius
+                * jac
+                * (
+                    modular.par_heating
+                    * (v * (dr[vpar] ** 2 + dz[vpar] ** 2) + velocity * dot_grad(vpar))
+                    - v * heat_mu * (dr[u] * stress_r + dz[u] * stress_z)
+                )
+            )
+
+        if flow.tgnum is not None:
+            # Taylor-Galerkin stabilization. The outer residual multiplies
+            # the force by dt, giving the dt² term in the discrete update.
+            tg = flow.tgnum
+            scale = 0.25 * p.dt * jac
+            across_test = vr * dz[u] - vz * dr[u]
+            along_test = along_b(vr, vz, vp)
+
+            def across(i):
+                return dr[i] * dz[u] - dz[i] * dr[u]
+
+            def regularization(i):
+                return scale * (
+                    radius**3 * across(i) * across_test
+                    + radius * velocity**2 * along(i) * along_test
+                )
+
+            momentum -= tg[1] * scale * rho_hat * radius**3 * across(w) * across_test
+            drho = regularization(rho)
+            density -= tg[4] * drho
+            energy -= tg[5] * (value[temp] * drho + value[rho] * regularization(temp))
+            parallel -= (
+                tg[6]
+                * scale
+                * radius
+                * velocity**2
+                * b2
+                * along(vpar)
+                * (value[rho] * along_test + v * along(rho))
+            )
+            if split is not None:
+                electrons -= tg[7] * (value[te] * drho + value[rho] * regularization(te))
+
+        if flow.tau_ic is not None:
+            # A single T represents Ti + Te, with equal species temperatures.
+            # In Model 401 induction uses Pe, while the drift in the ion
+            # momentum and continuity equations is driven by Pi.
+            tau = flow.tau_ic if split is None else 2 * flow.tau_ic
+            n = flow.density + change[0, rho]
+            pi_s, pi_t = pressure_derivative(ds, temp), pressure_derivative(dt, temp)
+            pi_r, pi_z = gradient(pi_s, pi_t)
+            pe_s, pe_t = pressure_derivative(ds, te), pressure_derivative(dt, te)
+            toroidal = p.f0 / radius
+            induction += (
+                v
+                * tau
+                * toroidal**2
+                / (n * b2)
+                * (pe_s * dt[psi] - pe_t * ds[psi] + toroidal * jac * pressure_derivative(dp, te))
+            )
+            rr, rz_cross, zz = hessian
+            pi_rr = pressure_derivative(rr, temp) + 2 * dr[rho] * dr[temp]
+            pi_rz = pressure_derivative(rz_cross, temp) + dr[rho] * dz[temp] + dz[rho] * dr[temp]
+            pi_zz = pressure_derivative(zz, temp) + 2 * dz[rho] * dz[temp]
+            gyro = rz_cross[u] * (pi_rr - pi_zz) - pi_rz * (rr[u] - zz[u])
+            momentum -= (
+                tau
+                * radius**3
+                * (
+                    v * radius * (pi_s * dt[w] - pi_t * ds[w] + gyro * jac)
+                    + pi_z * dot_grad(u) * jac
+                )
+            )
+            density += 2 * v * tau * radius * pi_z * jac
+            if flow.viscosity_curvature is not None:
+                vrr, _, vzz = test_hessian
+                w_dia = (
+                    tau
+                    / n
+                    * (pi_rr + pi_r / radius + pi_zz - (dr[rho] * pi_r + dz[rho] * pi_z) / n)
+                )
+                dmu = profiles.dvisco_dT + flow.viscosity_curvature * change[0, te]
+                momentum += (
+                    radius
+                    * jac
+                    * w_dia
+                    * (dmu * dot_grad(temp) + viscosity * (vrr + vr / radius + vzz))
+                )
+
+        if flow.neoclassical is not None:
+            mu, ki = flow.neoclassical
+            poloidal = (dr[psi] ** 2 + dz[psi] ** 2) / r2
+            scale = poloidal + 1.0e-3
+            drive = value[rho] * (dr[psi] * dr[u] + dz[psi] * dz[u] - velocity * poloidal)
+            if flow.tau_ic is not None:
+                drive += tau * (
+                    dr[psi] * pi_r
+                    + dz[psi] * pi_z
+                    + ki * value[rho] * (dr[psi] * dr[temp] + dz[psi] * dz[temp])
+                )
+            force = mu * b2 * radius * jac * drive / scale
+            parallel += v * force
+            momentum += dot_grad(psi) * force / scale
+        terms = (induction, momentum, current, vorticity, density, energy, parallel)
+        if split is not None:
+            terms = (*terms, electrons)
+        forcing = jnp.stack(terms, axis=-1)
     zeta = p.zeta * 2 * p.dt / (p.dt + p.dt_prev)
     # The two elliptic constraints do not use the time integration factors.
-    evolution = jnp.array([True, True, False, False, True, True])
-    rhs = jnp.where(evolution, p.dt, 1.0) * forcing + zeta * mass(previous * p.dt / p.dt_prev)
+    evolution = (jnp.arange(forcing.shape[-1]) // 2) != 1
+    rhs = jnp.where(evolution, p.dt, 1.0) * forcing + zeta * mass(
+        previous * p.dt / p.dt_prev, history=True
+    )
     lhs = (1 + zeta) * mass(change) - jnp.where(evolution, p.theta * p.dt, 1.0) * forcing
     return lhs, rhs
 
 
-def _element(values, deltas, x, size, params, profiles, n_plane, n_period, *, linearize):
-    if values.ndim != 4 or values.shape[0] != 4 or values.shape[2:] != (4, 6):
-        raise ValueError("Expected values (4, harmonics, 4, 6)")
-    if deltas.shape != values.shape:
-        raise ValueError("deltas must have the same shape as values")
-    if values.dtype != jnp.float64 or deltas.dtype != jnp.float64:
-        raise TypeError("Model 199 requires float64 coefficients")
+def _element_from_quad(test, rz, weights, values, deltas, params, profiles, n_plane, *, linearize):
     n_tor = values.shape[1]
-    test, rz, weights = _quadrature(x, size, n_tor, n_plane, n_period)
     state = _samples(test, values)
     previous = _samples(test, deltas)
 
@@ -217,6 +804,335 @@ def _element(values, deltas, x, size, params, profiles, n_plane, n_period, *, li
     matrix = jnp.einsum("qri,qrfcg,qcj->ifjg", weighted, tangent, test)
     matrix = matrix.reshape(16, n_tor, 6, 16, n_tor, 6).transpose(0, 2, 1, 3, 5, 4)
     return matrix.reshape(rhs.size, rhs.size), rhs
+
+
+def _element(values, deltas, x, size, params, profiles, n_plane, n_period, *, linearize):
+    if values.ndim != 4 or values.shape[0] != 4 or values.shape[2:] != (4, 6):
+        raise ValueError("Expected values (4, harmonics, 4, 6)")
+    if deltas.shape != values.shape:
+        raise ValueError("deltas must have the same shape as values")
+    if values.dtype != jnp.float64 or deltas.dtype != jnp.float64:
+        raise TypeError("Model 199 requires float64 coefficients")
+    n_tor = values.shape[1]
+    test, rz, weights = _quadrature(x, size, n_tor, n_plane, n_period)
+    return _element_from_quad(
+        test, rz, weights, values, deltas, params, profiles, n_plane, linearize=linearize
+    )
+
+
+def _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics: ReducedMHD):
+    if not physics.keep_current:
+        return jnp.zeros_like(psi)
+    width = psi_bnd - psi_axis
+    normalized = jnp.clip((psi - psi_axis) / width, 0.0, 2.0)
+    if physics.equilibrium is not None:
+        return physics.equilibrium.current(radius, normalized, width)
+    ffprime = physics.ff_coef * (1.0 - normalized) + 0.5 / jnp.cosh(normalized - 10.0) ** 2 / width
+    arg = normalized - 5.0
+    dtemp = (
+        (physics.t_0 - physics.t_1)
+        / width
+        * (
+            physics.t_slope * (0.5 - 0.5 * jnp.tanh(arg))
+            - (1.0 + physics.t_slope * normalized) * 0.5 / jnp.cosh(arg) ** 2
+        )
+    )
+    return ffprime - radius**2 * dtemp
+
+
+def _curved_derivatives(h, rz):
+    """Remove the curvature of the coordinate map from (st, ss, tt)."""
+    (rs, zs), (rt, zt) = rz.transpose(1, 2, 0)[1:3]
+    jac = rs * zt - rt * zs
+    dr = (zt[:, None] * h[:, 1] - zs[:, None] * h[:, 2]) / jac[:, None]
+    dz = (rs[:, None] * h[:, 2] - rt[:, None] * h[:, 1]) / jac[:, None]
+    # Subtract the second derivatives of the coordinate map before
+    # contracting the physical Hessian with the inverse metric.
+    corrected = h[:, 3:] - jnp.einsum("qcd,qdi->qci", rz[:, 3:], jnp.stack((dr, dz), axis=1))
+    return dr, corrected, jac
+
+
+def _poloidal_hessian(h, rz):
+    """Transform the covariant Hessian to (RR, RZ, ZZ) on a curved element."""
+    (rs, zs), (rt, zt) = rz.transpose(1, 2, 0)[1:3]
+    _, covariant, jac = _curved_derivatives(h, rz)
+    # H_RZ = J^(-T) H_st J^(-1) in matrix notation.
+    metric = jnp.stack(
+        (
+            jnp.stack((-2 * zs * zt, zt**2, zs**2), axis=1),
+            jnp.stack((rs * zt + rt * zs, -rt * zt, -rs * zs), axis=1),
+            jnp.stack((-2 * rs * rt, rt**2, rs**2), axis=1),
+        ),
+        axis=1,
+    )
+    return (metric @ covariant) / jac[:, None, None] ** 2
+
+
+def _laplacian(h, rz):
+    """Poloidal cylindrical Laplacian of each trial on the curved element."""
+    (r, _), (rs, zs), (rt, zt) = rz.T.swapaxes(0, 1)[:3]
+    dr, corrected, jac = _curved_derivatives(h, rz)
+    metric = jnp.stack((-2 * (rs * rt + zs * zt), rt**2 + zt**2, rs**2 + zs**2), axis=1)
+    lap = jnp.einsum("qc,qci->qi", metric, corrected) / jac[:, None] ** 2
+    return lap + dr / r[:, None], jac
+
+
+def _plane_system(h, rz, weights, state, previous, params, profiles):
+    """Form one fixed-size linearization per plane, independent of slot count."""
+    n_plane = state.shape[1]
+    width = 16 * state.shape[-1]
+
+    def on_grid(a):
+        return jnp.broadcast_to(jnp.asarray(a, jnp.float64), (16, n_plane))
+
+    point = jax.jacfwd(_point_system, has_aux=True)
+    planes = jax.vmap(point, in_axes=(0, 0, 0, None, 0, 0))
+    tangent, rhs = jax.vmap(planes)(
+        jnp.zeros_like(state),
+        state,
+        previous,
+        rz[:, :3],
+        jax.tree.map(on_grid, params),
+        jax.tree.map(on_grid, profiles),
+    )
+    # Split off the phi derivative channel. It uses the value basis H
+    # poloidally and the derivative of the real Fourier basis toroidally.
+    bases = (h[:, : state.shape[2] - 1], h[:, :1])
+    channels = (slice(None, -1), slice(-1, None))
+
+    def matrix(a, b):
+        block = tangent[:, :, channels[a], :, channels[b], :]
+        weighted = bases[a] * weights[:, None, None]
+        return jnp.einsum("qri,qprfcg,qcj->pifjg", weighted, block, bases[b]).reshape(
+            n_plane, width, width
+        )
+
+    def load(a):
+        weighted = bases[a] * weights[:, None, None]
+        return jnp.einsum("qri,qprf->pif", weighted, rhs[:, :, channels[a]]).reshape(n_plane, width)
+
+    return matrix(0, 0), matrix(0, 1), matrix(1, 0), matrix(1, 1), load(0), load(1)
+
+
+def _toroidal_stress(h, rz, weights, values, n_plane, n_period):
+    """Gradient of u and of its second phi derivative at quadrature points."""
+    (_, _), (rs, zs), (rt, zt) = rz[:, :3].transpose(1, 2, 0)
+    jac = rs * zt - rt * zs
+    ds, dt = h[:, 1], h[:, 2]
+    grad = (
+        jnp.stack(
+            (zt[:, None] * ds - zs[:, None] * dt, rs[:, None] * dt - rt[:, None] * ds), axis=1
+        )
+        / jac[:, None, None]
+    )
+    u = values[..., 1].transpose(0, 2, 1).reshape(16, -1)
+    coeff = grad @ u
+    pp = synthesize(coeff, n_plane, n_period, derivative=2)
+    return (
+        (pp[:, 0], pp[:, 1]),
+        grad,
+        synthesize(coeff, n_plane, n_period),
+        weights * jac * rz[:, 0, 0],
+    )
+
+
+def _stress_tangent(matrix, geometry, h, viscosity, heating, dt_theta, nf):
+    """Assemble only the two nonzero blocks that multiply d²/dphi²."""
+    _, grad, velocity, volume = geometry
+    measure = dt_theta * volume[:, None]
+    momentum = jnp.einsum("qki,qp,qkj->pij", grad, measure * viscosity, grad)
+    energy = (5.0 / 3.0 - 1.0) * jnp.einsum(
+        "qi,qp,qkp,qkj->pij", h[:, 0], measure * heating, velocity, grad
+    )
+    out = jnp.zeros_like(matrix)
+    out = out.at[:, 1::nf, 1::nf].set(momentum)
+    return out.at[:, 5::nf, 1::nf].set(energy)
+
+
+def reduced_element_system(
+    values,
+    deltas,
+    x,
+    size,
+    psi_axis,
+    psi_bnd,
+    dt,
+    dt_prev,
+    physics: ReducedMHD,
+    *,
+    bootstrap_table=None,
+    n_plane=4,
+    n_period=1,
+):
+    """Assemble one reduced MHD element, optionally including parallel flow."""
+    flow = physics.parallel
+    split = physics.two_temperature
+    nf = physics.n_fields
+    if values.ndim != 4 or values.shape[0] != 4 or values.shape[2:] != (4, nf):
+        raise ValueError(f"Expected values (4, harmonics, 4, {nf})")
+    if deltas.shape != values.shape:
+        raise ValueError("deltas must have the same shape as values")
+    if values.dtype != jnp.float64 or deltas.dtype != jnp.float64:
+        raise TypeError("Model 199 requires float64 coefficients")
+    n_tor = values.shape[1]
+    validate_spectrum(n_tor, n_plane, n_period)
+    points, w = gauss4()
+    weights = jnp.outer(w, w).ravel()
+    h = jax.vmap(cubic_basis)(jnp.repeat(points, 4), jnp.tile(points, 4))
+    h = (h * size).reshape(16, 6, 16)
+    rz = h @ x.reshape(16, 2)
+    poloidal_basis = h[:, :3]
+    if flow is not None and flow.tau_ic is not None:
+        poloidal_basis = jnp.concatenate((poloidal_basis, _poloidal_hessian(h, rz)), axis=1)
+
+    def sample(a):
+        coeff = a.transpose(0, 2, 3, 1).reshape(16, nf, n_tor)
+        slots = jnp.einsum("qci,ifh->qcfh", poloidal_basis, coeff)
+        poloidal = synthesize(slots, n_plane, n_period)
+        phi = synthesize(slots[:, :1], n_plane, n_period, derivative=1)
+        return jnp.concatenate((poloidal, phi), axis=1).transpose(0, 3, 1, 2)
+
+    state, previous = sample(values), sample(deltas)
+    fields = state[:, :, 0]
+    radius = rz[:, 0, 0]
+    coeff = transport(
+        fields[..., 5 if split is None else 7],
+        signed=flow is not None,
+        eta=physics.eta,
+        visco=physics.visco,
+        eta_ohmic=physics.eta_ohmic,
+        t_0=physics.t_0 if split is None else split.electron.t_0,
+        t_1=physics.t_1,
+        t_min_neg=physics.t_min_neg,
+        corr_neg_temp_coef=physics.corr_neg_temp_coef,
+        t_max_eta=physics.t_max_eta,
+        t_max_eta_ohm=physics.t_max_eta_ohm,
+        eta_t_dependent=physics.eta_t_dependent,
+        visco_t_dependent=physics.visco_t_dependent,
+    )
+    psi = fields[:, 0, 0]
+    current = _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics)
+    particles, heat = sources((psi - psi_axis) / (psi_bnd - psi_axis), physics)
+    # The drive uses the first toroidal plane. Perpendicular transport
+    # instead samples the local flux on every plane in Model 199.
+    norm = (fields[..., 0] - psi_axis) / (psi_bnd - psi_axis)
+    current = current[:, None]
+    if physics.bootstrap is not None:
+        current = current + _bootstrap_delta(
+            state, rz, norm, psi_bnd - psi_axis, bootstrap_table, physics
+        )
+    d, k = physics.d_perp, physics.zk_perp
+    if physics.particle_diffusivity is not None:
+        d = physics.particle_diffusivity.evaluate(norm, d)
+    if physics.heat_diffusivity is not None:
+        k = physics.heat_diffusivity.evaluate(norm, k)
+    parallel = None
+    zk_par = physics.zk_par
+    species = None if split is None else species_coefficients(fields, norm, physics)
+    modular = stress = None
+    if flow is not None:
+        density = corr_neg_temp(
+            fields[..., 4],
+            t_1=flow.rho_1,
+            t_min_neg=flow.rho_min_neg,
+            corr_neg_temp_coef=flow.corr_neg_dens_coef,
+        )
+        if physics.modular is not None:
+            if not physics.modular.visco_old_setup:
+                stress = _toroidal_stress(h, rz, weights, values, n_plane, n_period)
+            coeff, modular = modular_coefficients(
+                fields,
+                density,
+                norm,
+                psi_bnd - psi_axis,
+                coeff,
+                physics,
+                None if stress is None else stress[0],
+            )
+        slope = 0.0
+        if split is None and flow.zkpar_t_dependent:
+            corrected = corr_neg_temp(
+                fields[..., 5],
+                t_1=physics.t_1,
+                t_min_neg=physics.t_min_neg,
+                corr_neg_temp_coef=physics.corr_neg_temp_coef,
+            )
+            zk_par = zk_par * (corrected / physics.t_0) ** 2.5
+            slope = jnp.where(zk_par > flow.zk_par_max, 0.0, 2.5 * zk_par / corrected)
+            zk_par = jnp.minimum(zk_par, flow.zk_par_max)
+        viscosity, radial = flow.visco_par, 0.0
+        if not flow.normalized_velocity_profile:
+            viscosity = viscosity * (physics.f0 / radius[:, None]) ** 2
+            radial = -2 * viscosity / radius[:, None]
+        neo = None if physics.neoclassical is None else physics.neoclassical.evaluate(norm[:, :1])
+        rotation = physics.equilibrium.rotation if physics.equilibrium is not None else None
+        gradient = 0.0
+        if rotation is not None and (rotation.table is not None or abs(rotation.core) >= 1.0e-12):
+            # Sample the target on plane one, varying grad(psi) in each
+            # trial direction while holding dV/dpsi fixed in the matrix.
+            _, dv = rotation.evaluate(norm[:, :1], psi_bnd - psi_axis)
+            scale = 1.0 if flow.normalized_velocity_profile else 2 * jnp.pi * physics.f0
+            gradient = flow.visco_par * scale * dv
+        curvature = None
+        if flow.tau_ic is not None and flow.wdia:
+            temperature = corr_neg_temp(
+                fields[..., 5 if split is None else 7],
+                t_1=physics.t_1,
+                t_min_neg=physics.t_min_neg,
+                corr_neg_temp_coef=physics.corr_neg_temp_coef,
+            )
+            curvature = -2.5 * coeff.dvisco_dT / temperature
+        parallel = _ParallelPoint(
+            density, slope, viscosity, radial, neo, gradient, flow.tau_ic, curvature, flow.tgnum
+        )
+    params = Parameters(
+        dt=dt,
+        dt_prev=dt_prev,
+        theta=physics.theta,
+        zeta=physics.zeta,
+        f0=physics.f0,
+        eta=coeff.eta_T,
+        eta_num=physics.eta_num,
+        visco=coeff.visco_T,
+        eta_ohmic=coeff.eta_T_ohm,
+        d_par=physics.d_par,
+        d_perp=d,
+        zk_par=zk_par,
+        zk_perp=k,
+    )
+    profiles = Profiles(
+        current=current,
+        particles=particles[:, None],
+        heat=heat[:, None],
+        deta_dT=coeff.deta_dT,
+        dvisco_dT=coeff.dvisco_dT,
+        deta_ohmic_dT=coeff.deta_dT_ohm,
+        parallel=parallel,
+        species=species,
+        modular=modular,
+    )
+    p, n, k, kn, rp, rk = _plane_system(
+        poloidal_basis, rz, weights, state, previous, params, profiles
+    )
+    lap, jac = _laplacian(h, rz)
+
+    def biharmonic(matrix, load, row, col, coefficient):
+        hyper = (lap.T * (weights * jac * dt * coefficient)) @ lap
+        field = values[..., col].transpose(0, 2, 1).reshape(16, n_tor)
+        matrix = matrix.at[:, row::nf, col::nf].add(physics.theta * hyper)
+        load = load.at[:, row::nf].add(-synthesize(hyper @ field, n_plane, n_period).T)
+        return matrix, load
+
+    p, rp = biharmonic(p, rp, 1, 3, physics.visco_num)
+    if flow is not None:
+        for index, nu in enumerate((flow.d_perp_num, flow.zk_perp_num, flow.visco_par_num), 4):
+            p, rp = biharmonic(p, rp, index, index, radius * nu)
+        if split is not None:
+            p, rp = biharmonic(p, rp, 7, 7, radius * flow.zk_perp_num)
+    nn = None
+    if stress is not None:
+        nn = _stress_tangent(p, stress, h, coeff.visco_T, modular.heating, dt * physics.theta, nf)
+    return combine(p, n, k, kn, rp, rk, nn, n_tor=n_tor, n_period=n_period)
 
 
 def element_system(

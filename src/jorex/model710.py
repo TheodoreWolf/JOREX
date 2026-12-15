@@ -1,7 +1,7 @@
-"""Single-temperature, compressible full MHD on a torus (JOREK model 710).
+"""Compressible full MHD on a torus (JOREK Models 710 and 750).
 
 The poloidal basis has 16 functions. Each carries A3, AR, AZ, uR, uZ, up,
-rho and T, in that order. The velocity's phi component is physical, while
+rho and T or Ti and Te, in that order. The velocity's phi component is physical, while
 A3 multiplies grad(phi). Derivatives are with respect to R, Z and phi.
 """
 
@@ -16,19 +16,93 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import model710_tangents as tangents
+from .bootstrap import Bootstrap
+from .compensated import determinant, rounded
 from .elements import gauss4
-from .fourier import cardinal_sum, combine
+from .fourier import Spectrum, cardinal_sum, combine
 from .kink import CircularProfile
+from .modular import FullTransport, full_resistivity
+from .neutrals import FluidNeutrals, neutral_sources
 from .ohmic import heating, second_phi
+from .profiles import Diffusivity, EquilibriumProfiles, Neoclassical
+from .sources import heat_source, sources, validate_gaussians
+from .two_temperature import TwoTemperature, electron_ion_exchange
+
+_FULL_DYNAMIC_FIELDS = (
+    "eta",
+    "eta_ohmic",
+    "eta_araz_const",
+    "viscosity",
+    "d_perp",
+    "d_parallel",
+    "k_perp",
+    "k_parallel",
+    "eta_num",
+    "visco_num",
+    "d_perp_num",
+    "k_perp_num",
+    "t_max_eta",
+    "k_parallel_max",
+    "gamma",
+    "theta",
+    "zeta",
+    "tau_ic",
+    "particles",
+    "heat",
+    "edge_particles",
+    "particle_center",
+    "particle_width",
+    "edge_center",
+    "edge_width",
+    "heat_center",
+    "heat_width",
+    "particle_gaussians",
+    "heat_gaussians",
+    "neoclassical",
+    "two_temperature",
+    "modular",
+    "neutrals",
+)
+_FULL_STATIC_FIELDS = (
+    "eta_t_dependent",
+    "viscosity_t_dependent",
+    "k_t_dependent",
+    "two_rank",
+    "eta_araz_on",
+    "eta_araz_simple",
+    "tau_ic_araz_on",
+    "jorek_linearization",
+    "linear_run",
+    "keep_current",
+    "fix_axis_nodes",
+    "profile",
+    "ff_coef6",
+    "particle_diffusivity",
+    "heat_diffusivity",
+    "bootstrap",
+)
 
 
+def _is_jax_value(value) -> bool:
+    return isinstance(value, (jax.Array, jax.core.Tracer))
+
+
+def _is_active(value) -> bool:
+    """True when value is a JAX array/tracer (may vary dynamically) or nonzero Python scalar."""
+    if _is_jax_value(value):
+        return True
+    return bool(value)
+
+
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class FullMHD:
     """Coefficients in normalized units for the circular Model 710 examples.
 
     The default is the kink. Use FullMHD.tearing() for namelist/model710/tear.
-    Use two_rank=True to reproduce the current profile in the pinned MPI
-    regression. With jorek_linearization=False, use the residual derivatives
+    The deprecated two_rank option selects archived input corrections for
+    old Model 710 captures. New runs use one profile on the entire mesh.
+    With jorek_linearization=False, use the residual derivatives
     at fixed equilibrium instead of the pinned implicit matrix conventions.
     Gaussian sources are tuples of (amplitude, flux center, width).
     As in JOREK, linear_run freezes n=0 but retains harmonic couplings.
@@ -58,16 +132,44 @@ class FullMHD:
     particles: float = 0.0
     heat: float = 0.0
     edge_particles: float = 0.0
+    particle_center: float = 1.0
+    particle_width: float = 0.1
+    edge_center: float = 0.98
+    edge_width: float = 0.01
+    heat_center: float = 1.0
+    heat_width: float = 0.1
     particle_gaussians: tuple[tuple[float, float, float], ...] = ()
     heat_gaussians: tuple[tuple[float, float, float], ...] = ()
     two_rank: bool = False
     jorek_linearization: bool = True
     linear_run: bool = False
+    keep_current: bool = True
     fix_axis_nodes: bool = False
-    profile: CircularProfile = CircularProfile.KINK
+    profile: CircularProfile | EquilibriumProfiles = CircularProfile.KINK
+    particle_diffusivity: Diffusivity | None = None
+    heat_diffusivity: Diffusivity | None = None
     # A default physics repr is also the settings key of older checkpoints.
     # Record a non-default FF' perturbation explicitly in the session data.
     ff_coef6: float = field(default=1.0, repr=False)
+    # Resistive and diamagnetic switches for the two poloidal components
+    # of the vector potential. A3 retains the main transport parameters.
+    eta_araz_on: bool = True
+    eta_araz_simple: bool = False
+    eta_araz_const: float = 0.0
+    tau_ic_araz_on: bool = True
+    neoclassical: Neoclassical | None = None
+    bootstrap: Bootstrap | None = None
+    two_temperature: TwoTemperature | None = None
+    modular: FullTransport | None = None
+    neutrals: FluidNeutrals | None = None
+
+    @property
+    def model(self):
+        return 750 if self.modular is not None else 710
+
+    @property
+    def n_fields(self):
+        return 8 + int(self.two_temperature is not None) + int(self.neutrals is not None)
 
     @classmethod
     def tearing(cls, **overrides):
@@ -82,103 +184,159 @@ class FullMHD:
         }
         return cls(profile=CircularProfile.TEAR, **(settings | overrides))
 
+    def tree_flatten(self):
+        children = []
+        dynamic_names = []
+        static_items = []
+        for name in _FULL_DYNAMIC_FIELDS:
+            val = getattr(self, name)
+            if name.endswith("_gaussians"):
+                if val:
+                    children.append(val)
+                    dynamic_names.append(name)
+                else:
+                    static_items.append((name, val))
+            elif _is_active(val):
+                children.append(val)
+                dynamic_names.append(name)
+            else:
+                static_items.append((name, val))
+        for name in _FULL_STATIC_FIELDS:
+            static_items.append((name, getattr(self, name)))
+        return tuple(children), (tuple(dynamic_names), tuple(static_items))
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        dynamic_names, static_items = aux_data
+        obj = object.__new__(cls)
+        for name, value in zip(dynamic_names, children, strict=True):
+            object.__setattr__(obj, name, value)
+        for name, value in static_items:
+            object.__setattr__(obj, name, value)
+        return obj
+
     def __post_init__(self):
         if isinstance(self.ff_coef6, bool) or not isinstance(self.ff_coef6, (int, float)):
             raise TypeError("ff_coef6 must be a real coefficient")
-        if not isinstance(self.profile, CircularProfile):
+        if not isinstance(self.profile, (CircularProfile, EquilibriumProfiles)):
             raise TypeError("Expected a circular Model 710 equilibrium profile")
-        if not all(
-            math.isfinite(x)
-            for k, x in vars(self).items()
-            if k != "profile" and not k.endswith("_gaussians")
+        if self.two_temperature is not None:
+            if not isinstance(self.two_temperature, TwoTemperature):
+                raise TypeError("Expected TwoTemperature for separate species")
+            self.two_temperature.validate()
+            if self.modular is None:
+                object.__setattr__(
+                    self,
+                    "modular",
+                    FullTransport(central_density=self.two_temperature.central_density),
+                )
+        if self.neutrals is not None:
+            if not isinstance(self.neutrals, FluidNeutrals):
+                raise TypeError("Expected FluidNeutrals settings")
+            self.neutrals.validate()
+            if self.modular is None:
+                object.__setattr__(self, "modular", FullTransport())
+        if self.modular is not None:
+            if not isinstance(self.modular, FullTransport):
+                raise TypeError("Expected FullTransport for Model 750")
+            self.modular.validate()
+            if self.two_rank:
+                raise ValueError("Archived two-rank current drive is specific to Model 710")
+        if isinstance(self.profile, EquilibriumProfiles) and (
+            (self.two_temperature is None) != (self.profile.electron_temperature is None)
         ):
-            raise ValueError("Expected finite model 710 parameters")
+            raise ValueError("Full MHD temperature fields must match the equilibrium profiles")
+        for k, x in vars(self).items():
+            if k in ("two_temperature", "modular", "neutrals"):
+                continue
+            if k == "bootstrap":
+                if x is not None:
+                    if not isinstance(x, Bootstrap):
+                        raise TypeError("Expected bootstrap parameters")
+                    if not isinstance(self.profile, EquilibriumProfiles):
+                        raise ValueError("Bootstrap requires equilibrium profiles")
+                continue
+            if k == "neoclassical":
+                if x is not None and not isinstance(x, Neoclassical):
+                    raise TypeError("Expected Neoclassical friction coefficients")
+                continue
+            if k.endswith("_diffusivity"):
+                if x is not None and not isinstance(x, Diffusivity):
+                    raise TypeError("Expected a perpendicular diffusivity profile")
+                continue
+            if k == "profile" or k.endswith("_gaussians") or _is_jax_value(x):
+                continue
+            if not math.isfinite(x):
+                raise ValueError("Expected finite model 710 parameters")
         for name in (
             "eta_t_dependent",
             "viscosity_t_dependent",
             "k_t_dependent",
             "two_rank",
+            "eta_araz_on",
+            "eta_araz_simple",
+            "tau_ic_araz_on",
             "jorek_linearization",
             "linear_run",
+            "keep_current",
             "fix_axis_nodes",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be boolean")
-        for peaks in (self.particle_gaussians, self.heat_gaussians):
-            if not isinstance(peaks, tuple) or len(peaks) > 5:
-                raise ValueError("Specify up to five Gaussian sources as a tuple")
-            for peak in peaks:
-                if (
-                    not isinstance(peak, tuple)
-                    or len(peak) != 3
-                    or not all(map(math.isfinite, peak))
-                    or peak[2] <= 0
-                ):
-                    raise ValueError("Expected (amplitude, normalized flux, positive width)")
-        if self.gamma <= 1 or not 0 <= self.theta <= 1:
-            raise ValueError("Invalid gamma or theta")
-        if not 0 <= self.zeta <= 0.5:
-            raise ValueError("Expected 0 <= zeta <= 0.5")
-        if self.t_max_eta <= 0 or self.k_parallel_max < 0:
-            raise ValueError("Invalid transport limits")
-        if (
-            min(
-                self.eta,
-                self.eta_ohmic,
-                self.viscosity,
-                self.d_perp,
-                self.d_parallel,
-                self.k_perp,
-                self.k_parallel,
-                self.eta_num,
-                self.visco_num,
-                self.d_perp_num,
-                self.k_perp_num,
-            )
-            < 0
+        if self.eta_araz_on and not _is_jax_value(self.eta_araz_const) and self.eta_araz_const:
+            raise ValueError("Set eta_araz_on=False to use eta_araz_const")
+        validate_gaussians(self.particle_gaussians, self.heat_gaussians)
+        for width in (self.particle_width, self.heat_width, self.edge_width):
+            if not _is_jax_value(width) and width <= 0:
+                raise ValueError("Expected positive source widths")
+        if (not _is_jax_value(self.gamma) and self.gamma <= 1) or (
+            not _is_jax_value(self.theta) and not 0 <= self.theta <= 1
         ):
-            raise ValueError("Negative transport coefficient")
+            raise ValueError("Invalid gamma or theta")
+        if not _is_jax_value(self.zeta) and not 0 <= self.zeta <= 0.5:
+            raise ValueError("Expected 0 <= zeta <= 0.5")
+        if (not _is_jax_value(self.t_max_eta) and self.t_max_eta <= 0) or (
+            not _is_jax_value(self.k_parallel_max) and self.k_parallel_max < 0
+        ):
+            raise ValueError("Invalid transport limits")
+        for value in (
+            self.eta,
+            self.eta_ohmic,
+            self.eta_araz_const,
+            self.viscosity,
+            self.d_perp,
+            self.d_parallel,
+            self.k_perp,
+            self.k_parallel,
+            self.eta_num,
+            self.visco_num,
+            self.d_perp_num,
+            self.k_perp_num,
+        ):
+            if not _is_jax_value(value) and value < 0:
+                raise ValueError("Negative transport coefficient")
 
     @property
     def hyperdiffusion(self):
-        return any((self.eta_num, self.visco_num, self.d_perp_num, self.k_perp_num))
+        if self.neutrals is not None and _is_active(self.neutrals.dn_perp_num):
+            return True
+        if self.two_temperature is not None and (
+            _is_active(self.modular.zk_i_perp_num) or _is_active(self.modular.zk_e_perp_num)
+        ):
+            return True
+        return any(
+            _is_active(v) for v in (self.eta_num, self.visco_num, self.d_perp_num, self.k_perp_num)
+        )
 
     @property
     def has_sources(self):
         return bool(
-            self.particles
-            or self.heat
-            or self.edge_particles
+            _is_active(self.particles)
+            or _is_active(self.heat)
+            or _is_active(self.edge_particles)
             or self.particle_gaussians
             or self.heat_gaussians
         )
-
-
-def sources(psi_norm, physics):
-    """Core, edge and Gaussian sources from model710/mod_sources.f90."""
-    return _sources(psi_norm, physics, jnp.tanh, jnp.exp)
-
-
-def _gaussian_sum(psi_norm, peaks, exp, xp):
-    if not peaks:
-        return 0.0
-    params = xp.asarray(peaks, dtype=xp.float64)
-    amp, center, width = params[:, 0], params[:, 1], params[:, 2]
-    x = xp.asarray(psi_norm, dtype=xp.float64)[..., None]
-    return xp.sum(amp * exp(-((x - center) ** 2) / (width**2)), axis=-1)
-
-
-def _sources(psi_norm, physics, tanh, exp):
-    xp = jnp if exp is jnp.exp else np
-    core = 0.5 - 0.5 * tanh((psi_norm - 1.0) / 0.1)
-    edge = 0.5 + 0.5 * tanh((psi_norm - 0.98) / 0.01)
-    particles = (
-        physics.particles * core
-        + physics.edge_particles * edge
-        + _gaussian_sum(psi_norm, physics.particle_gaussians, exp, xp)
-    )
-    heat = physics.heat * core + _gaussian_sum(psi_norm, physics.heat_gaussians, exp, xp)
-    return particles, heat
 
 
 def _transport_temperature(temp, p):
@@ -208,31 +366,58 @@ def magnetic_field(q, r, f):
     return jnp.array([(dz[0] - dp[2]) / r, (dp[1] - dr[0]) / r, (dr[2] - dz[1]) + f / r])
 
 
-def weak_form(q, r, f, source, basis, physics=FullMHD(), psi_norm=None):
+def weak_form(q, r, f, source, basis, physics=FullMHD(), psi_norm=None, *, rotation=None):
     """Return coefficients multiplying a test harmonic and its phi derivative.
 
     q contains values and (R,Z,phi) derivatives for one quadrature point
     and plane. basis has columns (v,v_R,v_Z), source has (JR,JZ,R*Jphi)
-    for each test function. Profiles are frozen during the implicit solve.
+    for each test function. Optional rotation holds the target toroidal
+    speed and its (R,Z) derivatives. Profiles are frozen in the implicit solve.
     For hyperdiffusion append a poloidal Laplacian to q and to each basis
     row. Ohmic heating needs the full Hessian and is added in plane_integrals.
     """
-    return _weak_form(q, r, f, source, basis, physics, psi_norm, implicit=False)
+    return _weak_form(q, r, f, source, basis, physics, psi_norm, implicit=False, rotation=rotation)
 
 
-def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
+def _neo_force(q, r, f, p, flux):
+    """Poloidal force density, including the ion diamagnetic velocity."""
+    if flux is None:
+        raise ValueError("Neoclassical friction requires normalized flux")
+    mu, ki = p.neoclassical.evaluate(flux, full=True)
+    ur, uz, _, rho, temp = q[0, 3:8]
+    br, bz, bp = magnetic_field(q, r, f)
+    btheta2 = jnp.maximum(br**2 + bz**2, 1.0e-20)
+    b2 = br**2 + bz**2 + bp**2
+    mismatch = br * ur + bz * uz
+    if _is_active(p.tau_ic):
+        # Project B x grad(p) onto the poloidal field. The two toroidal
+        # gradient terms cancel in this projection.
+        pr, pz = temp * q[1:3, 6] + rho * q[1:3, 7]
+        factor = p.tau_ic * p.profile.f0 * bp / b2
+        if p.modular is not None and p.two_temperature is None:
+            factor *= 0.5
+        mismatch += factor * (bz * pr - br * pz) / jnp.maximum(rho, 1.0e-12)
+        mismatch -= factor * ki * (br * q[2, 7] - bz * q[1, 7])
+    scale = mu * rho * b2 * mismatch / btheta2**2
+    return scale * br, scale * bz
+
+
+def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None, rotation=None):
     q = jnp.asarray(q)
     u, dr, dz, dp = q[:4]
-    ur, uz, up, rho, temp = u[3:]
+    ur, uz, up, rho, temp = u[3:8]
+    split = p.two_temperature
+    te = 7 if split is None else 8
+    electron = u[te]
     br, bz, bp = magnetic_field(q, r, f)
     v, vr, vz = basis.T[:3]
-    jr, jz, jp = source.T
-    # Prevent contraction across the large, nearly cancelling Maxwell stresses.
-    rounded = jax.lax.optimization_barrier
+    jr, jz, jp = (source if p.keep_current or p.bootstrap is not None else jnp.zeros_like(source)).T
+    # Round the equilibrium stress products consistently before subtracting
+    # the magnetic tension. The perturbation can be many orders smaller.
     b2 = rounded(bp * bp) + rounded(br * br) + rounded(bz * bz)
     bg = rounded(br * vr) + rounded(bz * vz)
     bk = bp * v / r
-    pressure = rounded(rho * temp)
+    pressure = rho * temp if split is None else rho * (temp + electron)
     adv = tangents.advect(u[3:6], dr, dz, dp, r)
     div = dr[3] + ur / r + dz[4] + dp[5] / r
     div_r = vr + v / r
@@ -240,27 +425,55 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
 
     # Resistive induction, with the current integrated by parts. In the
     # toroidal equation the extra R in A3 gives the 2v + R v_R term.
-    eta, deta = _resistivity(temp, p, p.eta)
-    ar = rounded(v * (rounded(uz * bp) - rounded(up * bz)))
-    az = rounded(v * (rounded(up * br) - rounded(ur * bp)))
-    a3 = rounded(r * v * (rounded(ur * bz) - rounded(uz * br)))
+    variable_eta = p.eta_t_dependent or (p.modular is not None and p.modular.eta_coul_log_dep)
+    if p.modular is None:
+        eta, deta = _resistivity(temp, p, p.eta)
+    else:
+        # The 750 matrix holds the density in the logarithm fixed.
+        fixed = implicit and p.jorek_linearization
+        n = background[0, 6] if fixed else rho
+        eta, deta = full_resistivity(
+            electron,
+            jnp.maximum(n, 1.0e-12),
+            p,
+            p.eta,
+            background=background[0, te] if fixed else None,
+        )
+    ar = rounded(v * determinant(uz, up, bz, bp))
+    az = rounded(v * determinant(up, ur, bp, br))
+    a3 = rounded(r * v * determinant(ur, uz, br, bz))
     up2 = tangents.implicit_square(up) if implicit and p.jorek_linearization else up**2
     cr = -v * rho * (adv[3] - up2 / r)
     cz = -v * rho * adv[4]
     cp = -v * rho * (adv[5] + ur * up / r)
-    density = -v * (rounded(rho * div) + adv[6])
-    energy = v * (
-        -rounded(rho * adv[7]) - rounded(temp * adv[6]) - rounded(p.gamma * pressure * div)
-    )
-    if p.tau_ic:
+    density = -v * ((rho * div) + adv[6])
+    ion_pressure = pressure if split is None else rho * temp
+    energy = v * (-(rho * adv[7]) - (temp * adv[6]) - (p.gamma * ion_pressure * div))
+    if split is not None:
+        electrons = v * (-(rho * adv[8]) - (electron * adv[6]) - (p.gamma * rho * electron * div))
+        # The pinned 750 build evaluates this transfer explicitly in the
+        # implicit matrix. The outer trajectory derivative still sees it.
+        base = background if implicit and p.jorek_linearization else q
+        rate = electron_ion_exchange(*jnp.maximum(base[0, 6:9], 1.0e-12), split).heating
+        energy -= v * rate
+        electrons += v * rate
+    elif p.modular is not None and implicit and p.jorek_linearization:
+        # Optional compatibility with the single-T radial column in
+        # model750/mod_elt_matrix_fft.f90:4159. The physical force uses T.
+        energy += 0.5 * v * temp * dr[6] * (ur - background[0, 3])
+    if _is_active(p.tau_ic):
         pr, pz, pp = tangents.product(q[1:4, 6], temp) + tangents.product(rho, q[1:4, 7])
         density_floor = jnp.maximum(rho, 1e-12)
         field = jnp.array([br, bz, bp])
         along = tangents.advect(field, dr, dz, dp, r)
-        parallel = tangents.product(rho, along[7]) + tangents.product(temp, along[6])
-        weight = rounded(rounded(v * p.tau_ic) * p.profile.f0)
-        ar = tangents.drift_induction(ar, weight, density_floor, b2, 1.0, br, parallel)
-        az = tangents.drift_induction(az, weight, density_floor, b2, 1.0, bz, parallel)
+        parallel = tangents.product(rho, along[te]) + tangents.product(electron, along[6])
+        tau = p.tau_ic
+        if p.modular is not None and split is None:
+            tau = 0.5 * tau
+        weight = (v * tau) * p.profile.f0
+        if p.tau_ic_araz_on:
+            ar = tangents.drift_induction(ar, weight, density_floor, b2, 1.0, br, parallel)
+            az = tangents.drift_induction(az, weight, density_floor, b2, 1.0, bz, parallel)
         a3 = tangents.drift_induction(a3, weight, density_floor, b2, r, bp, parallel)
         cross = jnp.array(
             [
@@ -270,39 +483,53 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
             ]
         )
         velocity = tangents.drift_velocity(
-            p.tau_ic * p.profile.f0, jnp.array([r, r, 1.0]), density_floor, b2, cross
+            tau * p.profile.f0, jnp.array([r, r, 1.0]), density_floor, b2, cross
         )
         wr, wz, wp = velocity
         drift = tangents.advect(velocity, dr, dz, dp, r)
         cr = tangents.add_product(cr, -(drift[3] - wp * up / r), v * rho)
         cz = tangents.add_product(cz, -drift[4], v * rho)
         cp = tangents.add_product(cp, -(drift[5] + wp * ur / r), v * rho)
-        density = tangents.add_product(density, rho, rounded(wr * vr) + rounded(wz * vz))
+        density = tangents.add_product(density, rho, (wr * vr) + (wz * vz))
         # Qjac_k(rho,rho) differentiates the drift velocity alone (line 2865).
         prefactor = jax.lax.stop_gradient(rho) if p.jorek_linearization else rho
         density_k = prefactor * (wp * v / r)
     else:
         density_k = zero
 
-    if p.eta_t_dependent:
+    if variable_eta:
         # Integrating eta curl(B) by parts also differentiates eta. The JVP
         # then includes d²eta/dT² as well as the trial temperature gradients.
-        # The tangent of each product needs its own rounding as both the
-        # coefficient and the gradient depend on the temperature trial.
-        er, ez, ep = tangents.product(deta, q[1:4, 7])
-        ar += tangents.product(v, tangents.product(ez, bp) - ep * bz / r)
-        az += tangents.product(v, tangents.product(ep / r, br) - tangents.product(er, bp))
-    ar = ar + rounded(eta * (vz * bp)) + rounded(eta * v * jr)
-    az = az - rounded(eta * (vr * bp)) + rounded(eta * v * jz)
+        er, ez, ep = tangents.product(deta, q[1:4, te])
+    # In the simplified resistive term the equilibrium toroidal field and
+    # its compensating poloidal current are both omitted. The full field
+    # is still used by ideal induction, force balance and transport.
+    bp_res = dr[2] - dz[1] if p.eta_araz_simple else bp
+    if p.eta_araz_on:
+        if variable_eta:
+            ar += tangents.product(v, tangents.product(ez, bp_res) - ep * bz / r)
+            az += tangents.product(v, tangents.product(ep / r, br) - tangents.product(er, bp_res))
+        ar = ar + rounded(eta * (vz * bp_res))
+        az = az - rounded(eta * (vr * bp_res))
+        if not p.eta_araz_simple:
+            ar += rounded(eta * v * jr)
+            az += rounded(eta * v * jz)
+        ar_k, az_k = -eta * (v * bz / r), eta * (v * br / r)
+    else:
+        # The alternate constant acts only on the poloidal derivatives.
+        ar += p.eta_araz_const * (vz * bp_res)
+        az -= p.eta_araz_const * (vr * bp_res)
+        ar_k, az_k = zero, zero
+    # The equilibrium current almost cancels the two resistive terms.
+    # Keep the same product rounding on both sides of the balance.
     a3 = a3 - rounded(eta * vz * r * br) + rounded(eta * (2 * v + r * vr) * bz)
     drive = rounded(eta * v * jp)
-    if p.eta_t_dependent:
+    if variable_eta:
         # The temperature trial adds the equilibrium current before grad(eta).
         varying = rounded(r * v * (tangents.product(er, bz) - tangents.product(ez, br)))
         a3 = (a3 + drive + varying) if implicit else (a3 + varying + drive)
     else:
         a3 += drive
-    ar_k, az_k = -eta * (v * bz / r), eta * (v * br / r)
 
     # Maxwell stress in cylindrical coordinates. JOREK uses the projection
     # along B for the third momentum equation, so (J x B) drops out of it.
@@ -310,28 +537,36 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
     lorentz_z = -tangents.product(bz, bg) + rounded(vz * (0.5 * b2))
     mr = rounded(cr) + rounded(div_r * pressure) + lorentz_r
     mz = rounded(cz) + rounded(vz * pressure) + lorentz_z
-    if p.tau_ic:
+    if _is_active(p.tau_ic):
         mp = tangents.parallel_force(jnp.array([br, bz, bp]), jnp.stack((cr, cz, cp)))
     else:
         mp = tangents.product(br, cr) + tangents.product(bz, cz) + tangents.product(bp, cp)
-    # Round the ideal terms before adding viscosity. Fusing these products
-    # with the stress changes the weak harmonics on FMA-capable CPUs.
-    mr_k, mz_k, mp_k = -rounded(br * bk), -rounded(bz * bk), rounded(pressure * bk)
-    if p.viscosity:
+    mr_k, mz_k, mp_k = -(br * bk), -(bz * bk), (pressure * bk)
+    if _is_active(p.viscosity):
         # ViscType 22, div and curl form of the vector Laplacian.
         a = dr[4] - dz[3]
-        b = dp[3] - up - rounded(r * dr[5])
-        c = rounded(r * dz[5]) - dp[4]
-        sr = -rounded(div_r * div) + rounded(vz * a)
-        sz = -rounded(vz * div) - rounded(vr * a)
-        sp = -rounded(vz / r * c) + rounded(div_r / r * b)
+        b = dp[3] - up - (r * dr[5])
+        c = (r * dz[5]) - dp[4]
+        if rotation is not None:
+            # In ViscType 22 the torque relaxes the toroidal speed
+            # toward V(psi). Use the curl of U - V e_phi.
+            speed, speed_r, speed_z = rotation
+            b += speed + r * speed_r
+            c -= r * speed_z
+        sr = -(div_r * div) + (vz * a)
+        sz = -(vz * div) - (vr * a)
+        sp = -(vz / r * c) + (div_r / r * b)
         sr_k, sz_k, sp_k = -v / r**2 * b, v / r**2 * c, -v / r * div
         mu = p.viscosity
         if p.viscosity_t_dependent:
-            t_mu = _transport_temperature(temp, p) / p.profile.t0
+            mu_axis = p.profile.t0 if split is None else split.electron.t_0
+            t_mu = _transport_temperature(electron, p)
+            if p.modular is not None:
+                t_mu = jnp.clip(t_mu, p.modular.t_min, p.modular.t_max_visco)
+            t_mu = t_mu / mu_axis
             mu = mu / (t_mu * jnp.sqrt(t_mu))
-        mr, mz = mr + rounded(mu * sr), mz + rounded(mu * sz)
-        mr_k, mz_k = mr_k + rounded(mu * sr_k), mz_k + rounded(mu * sz_k)
+        mr, mz = mr + (mu * sr), mz + (mu * sz)
+        mr_k, mz_k = mr_k + (mu * sr_k), mz_k + (mu * sz_k)
         fields = jnp.array([br, bz, bp])
         stresses = jnp.stack((sr, sz, sp))
         stresses_k = jnp.stack((sr_k, sz_k, sp_k))
@@ -339,51 +574,118 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
         def add_visc(i, acc):
             mp_acc, mp_k_acc = acc
             return (
-                mp_acc + rounded(fields[i] * mu * stresses[i]),
-                mp_k_acc + rounded(fields[i] * mu * stresses_k[i]),
+                mp_acc + (fields[i] * mu * stresses[i]),
+                mp_k_acc + (fields[i] * mu * stresses_k[i]),
             )
 
         mp, mp_k = jax.lax.fori_loop(0, 3, add_visc, (mp, zero))
         mp_k += rounded(pressure * bk)
     mp += rounded(pressure * bg)
+    if p.neoclassical is not None:
+        # JOREK 710 treats the friction explicitly but differentiates its
+        # projection onto B. Freeze only the inner trial variation. A
+        # derivative of the full timestep must still see the background.
+        base = background if background is not None and p.jorek_linearization else q
+        fr, fz = _neo_force(base, r, f, p, psi_norm)
+        mr -= v * fr
+        mz -= v * fz
+        mp -= v * (br * fr + bz * fz)
     if p.has_sources:
         if psi_norm is None:
             raise ValueError("Source profiles require normalized flux")
         particles, heat = sources(psi_norm, p)
-        mr -= rounded(v * particles * ur)
-        mz -= rounded(v * particles * uz)
-        mp -= rounded(
+        mr -= v * particles * ur
+        mz -= v * particles * uz
+        mp -= (
             v
             * particles
             * (tangents.product(br, ur) + tangents.product(bz, uz) + tangents.product(bp, up))
         )
-        density = rounded(density) + rounded(v * particles)
-        energy = rounded(energy) + rounded(v * heat)
+        density = (density) + (v * particles)
+        if split is None:
+            energy = (energy) + (v * heat)
+            if p.modular is not None:
+                energy += v * (p.gamma - 1.0) * 0.5 * particles * (ur**2 + uz**2 + up**2)
 
     def diffuse(i, perp, parallel, term, term_k):
         bg_i = rounded(br * dr[i]) + rounded(bz * dz[i]) + rounded(bp * dp[i] / r)
-        grad = rounded(dr[i] * vr) + rounded(dz[i] * vz)
+        grad = (dr[i] * vr) + (dz[i] * vz)
         grad_k = (dp[i] / r) * (v / r)
         return (
-            tangents.field_diffusion(
-                rounded(term) - rounded(perp * grad), parallel - perp, bg, bg_i, b2
-            ),
-            tangents.field_diffusion(
-                rounded(term_k) - rounded(perp * grad_k), parallel - perp, bk, bg_i, b2
-            ),
+            tangents.field_diffusion((term) - (perp * grad), parallel - perp, bg, bg_i, b2),
+            tangents.field_diffusion((term_k) - (perp * grad_k), parallel - perp, bk, bg_i, b2),
         )
 
     energy_k = zero
-    if p.d_perp or p.d_parallel:
-        density, density_k = diffuse(6, p.d_perp, p.d_parallel, density, density_k)
-    if p.k_perp or p.k_parallel:
+    d, k = p.d_perp, p.k_perp
+    if p.particle_diffusivity is not None or p.heat_diffusivity is not None:
+        if psi_norm is None:
+            raise ValueError("Diffusivity profiles require normalized flux")
+        if p.particle_diffusivity is not None:
+            d = p.particle_diffusivity.evaluate(psi_norm, d)
+        if p.heat_diffusivity is not None:
+            k = p.heat_diffusivity.evaluate(psi_norm, k)
+    if _is_active(d) or _is_active(p.d_parallel):
+        density, density_k = diffuse(6, d, p.d_parallel, density, density_k)
+    if split is not None:
+
+        def heat_flux(index, settings, term):
+            perp = settings.zk_perp
+            parallel = settings.zk_par
+            if settings.diffusivity is not None:
+                if psi_norm is None:
+                    raise ValueError("Species conductivity requires normalized flux")
+                perp = settings.diffusivity.evaluate(psi_norm, perp)
+            if p.k_t_dependent:
+                # Model 750 sets dTi0_corr_dT and dTe0_corr_dT to zero.
+                # Freeze kappa in the inner solve, retaining its response
+                # to the evolved background in the outer derivative.
+                t = background[0, index] if implicit and p.jorek_linearization else u[index]
+                temperature = jnp.maximum(t, 1.0e-12) / settings.t_0
+                parallel = jnp.minimum(parallel * temperature**2.5, p.k_parallel_max)
+            if _is_active(settings.heat) or settings.gaussians:
+                if psi_norm is None:
+                    raise ValueError("Species heating requires normalized flux")
+                term += v * heat_source(
+                    psi_norm, settings.heat, p.heat_center, p.heat_width, settings.gaussians
+                )
+            return diffuse(index, perp, parallel, term, zero)
+
+        energy, energy_k = heat_flux(7, split.ion, energy)
+        electrons, electron_k = heat_flux(8, split.electron, electrons)
+    elif _is_active(k) or _is_active(p.k_parallel):
         parallel = p.k_parallel
         if p.k_t_dependent:
             t_k = _transport_temperature(temp, p) / p.profile.t0
             parallel = parallel * (t_k * t_k * jnp.sqrt(t_k))
             parallel = jnp.where(parallel > p.k_parallel_max, p.k_parallel_max, parallel)
-        energy, energy_k = diffuse(7, p.k_perp, parallel, energy, zero)
-    plain = jnp.stack((a3, ar, az, mr, mz, mp, density, energy), axis=-1)
+        energy, energy_k = diffuse(7, k, parallel, energy, zero)
+    if p.neutrals is not None:
+        # At rest, ionized particles dilute velocity. The parallel
+        # momentum test uses B dot u, just as in the inertial term.
+        base = background[0] if implicit and p.jorek_linearization else None
+        production, loss = neutral_sources(u, p, base)
+        change = v * production
+        density += change
+        mr -= change * ur
+        mz -= change * uz
+        mp -= change * (br * ur + bz * uz + bp * up)
+        if split is None:
+            energy -= v * loss
+        else:
+            electrons -= v * loss
+        n = p.neutrals
+        neutral = -change - n.d_neutral_x * dr[-1] * vr - n.d_neutral_y * dz[-1] * vz
+        neutral_k = -n.d_neutral_p * dp[-1] * v / r**2
+    terms = (a3, ar, az, mr, mz, mp, density, energy)
+    phi = (zero, ar_k, az_k, mr_k, mz_k, mp_k, density_k, energy_k)
+    if split is not None:
+        terms = (*terms, electrons)
+        phi = (*phi, electron_k)
+    if p.neutrals is not None:
+        terms = (*terms, neutral)
+        phi = (*phi, neutral_k)
+    plain = jnp.stack(terms, axis=-1)
     if p.hyperdiffusion:
         if q.shape[0] != 5 or basis.shape[1] != 4:
             raise ValueError("Fourth-order diffusion requires poloidal Laplacians")
@@ -391,54 +693,87 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
         parallel = tangents.parallel_laplacian(
             p.visco_num * basis[:, 3], jnp.array([br, bz, bp]), lap[3:6]
         )
-        nu = jnp.array([p.eta_num] * 3 + [p.visco_num] * 3 + [p.d_perp_num, p.k_perp_num])
-        plain -= rounded(basis[:, 3, None] * nu * lap)
-        plain = plain.at[:, 5].set(mp - rounded(parallel))
-    phi = jnp.stack((zero, ar_k, az_k, mr_k, mz_k, mp_k, density_k, energy_k), axis=-1)
-    return jnp.stack((plain, phi))
+        magnetic = (
+            -p.eta_num if p.modular is not None and p.modular.jorek_hyper_resistivity else p.eta_num
+        )
+        poloidal = magnetic if p.eta_araz_on else 0.0
+        thermal = (
+            [p.k_perp_num] if split is None else [p.modular.zk_i_perp_num, p.modular.zk_e_perp_num]
+        )
+        if p.neutrals is not None:
+            thermal.append(p.neutrals.dn_perp_num)
+        nu = jnp.asarray(
+            [magnetic, poloidal, poloidal] + [p.visco_num] * 3 + [p.d_perp_num] + thermal,
+            dtype=jnp.float64,
+        )
+        plain -= basis[:, 3, None] * nu * lap
+        plain = plain.at[:, 5].set(mp - (parallel))
+    return jnp.stack((plain, jnp.stack(phi, axis=-1)))
 
 
-def mass_matrix(q, r, f):
+def mass_matrix(q, r, f, *, neutrals=False):
     """Time derivative of A, velocity, density and pressure at fixed background."""
-    rho, temp = jnp.maximum(q[0, 6:], 1e-12)
-    m = jnp.diag(jnp.array([1.0, 1.0, 1.0, rho, rho, 0.0, 1.0, rho]))
+    end = q.shape[-1] - int(neutrals)
+    rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
+    m = jnp.diag(
+        jnp.array(
+            [1.0, 1.0, 1.0, rho, rho, 0.0, 1.0]
+            + [rho] * len(temperatures)
+            + ([1.0] if neutrals else [])
+        )
+    )
     m = m.at[5, 3:6].set(magnetic_field(q, r, f) * rho)
-    return m.at[7, 6].set(temp)
+    return m.at[7:end, 6].set(jnp.stack(temperatures))
 
 
-def _point(q, r, f, source, basis, physics, psi_norm=None):
+def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None):
     def residual(fields):
-        out = _weak_form(fields, r, f, source, basis, physics, psi_norm, implicit=True)
+        out = _weak_form(
+            fields,
+            r,
+            f,
+            source,
+            basis,
+            physics,
+            psi_norm,
+            implicit=True,
+            background=q,
+            rotation=rotation,
+        )
         return out, out
 
     derivative, rhs = jax.jacfwd(residual, has_aux=True)(q)
     if physics.eta_t_dependent:
-        rhs = weak_form(q, r, f, source, basis, physics, psi_norm)
-    if physics.jorek_linearization and physics.tau_ic:
+        rhs = weak_form(q, r, f, source, basis, physics, psi_norm, rotation=rotation)
+    if physics.jorek_linearization and _is_active(physics.tau_ic):
         # Qjac_n(AR,rho) uses a negative sign for d_phi rho (line 2426).
         derivative = derivative.at[0, :, 1, 3, 6].multiply(-1.0)
-    return derivative, rhs, mass_matrix(q, r, f)
+    return derivative, rhs, mass_matrix(q, r, f, neutrals=physics.neutrals is not None)
 
 
-def _trial_mass(q, r, f, basis):
+def _trial_mass(q, r, f, basis, *, neutrals=False):
     """Include the test and trial factors in the order used by model 710."""
     v = basis[:, 0, None]
     h = v.T
-    rho, temp = jnp.maximum(q[0, 6:], 1e-12)
+    end = q.shape[-1] - int(neutrals)
+    rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
     br, bz, bp = magnetic_field(q, r, f)
     unit = v * h
     weighted = v * rho * h
     diagonal = jnp.stack(
-        (unit, unit, unit, weighted, weighted, v * bp * rho * h, unit, weighted), axis=-1
+        (unit, unit, unit, weighted, weighted, v * bp * rho * h, unit)
+        + (weighted,) * len(temperatures)
+        + ((unit,) if neutrals else ()),
+        axis=-1,
     )
-    m = diagonal[..., None] * jnp.eye(8)
+    m = diagonal[..., None] * jnp.eye(q.shape[-1])
     m = m.at[:, :, 5, 3].set(v * br * rho * h)
     m = m.at[:, :, 5, 4].set(v * bz * rho * h)
-    m = m.at[:, :, 7, 6].set(unit * temp)
+    m = m.at[:, :, 7:end, 6].set(unit[..., None] * jnp.stack(temperatures))
     return m.transpose(0, 2, 1, 3)
 
 
-def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis):
+def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, rotation=None):
     """Differentiate along each trial function before summing force terms.
 
     Contracting a field Jacobian with the basis afterwards changes where
@@ -447,7 +782,18 @@ def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis):
     """
 
     def residual(fields):
-        return _weak_form(fields, r, f, source, basis, physics, psi_norm, implicit=True)
+        return _weak_form(
+            fields,
+            r,
+            f,
+            source,
+            basis,
+            physics,
+            psi_norm,
+            implicit=True,
+            background=q,
+            rotation=rotation,
+        )
 
     _, linear = jax.linearize(residual, q)
 
@@ -459,27 +805,27 @@ def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis):
             toroidal = jnp.zeros_like(q).at[3].set(h[0] * field)
             return linear(ordinary), linear(toroidal)
 
-        return jax.vmap(apply, out_axes=-1)(jnp.eye(8))
+        return jax.vmap(apply, out_axes=-1)(jnp.eye(q.shape[-1]))
 
     a, b = jax.vmap(trial, out_axes=-2)(trial_basis)
-    if physics.jorek_linearization and physics.tau_ic:
+    if physics.jorek_linearization and _is_active(physics.tau_ic):
         b = b.at[0, :, 1, :, 6].multiply(-1.0)
-    return jnp.stack((a[0], b[0], a[1], b[1])), _trial_mass(q, r, f, basis)
+    return jnp.stack((a[0], b[0], a[1], b[1])), _trial_mass(
+        q, r, f, basis, neutrals=physics.neutrals is not None
+    )
 
 
-def _history(q, r, f, basis, previous):
+def _history(q, r, f, basis, previous, *, neutrals=False):
     """Multiply the stored increment in test, density, field, increment order."""
-    rounded = jax.lax.optimization_barrier
     v = basis[:, 0]
-    rho, temp = jnp.maximum(q[0, 6:], 1e-12)
+    end = q.shape[-1] - int(neutrals)
+    rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
     br, bz, bp = magnetic_field(q, r, f)
     vrho = v * rho
-    parallel = (
-        rounded(vrho * br * previous[3])
-        + rounded(vrho * bz * previous[4])
-        + rounded(vrho * bp * previous[5])
+    parallel = (vrho * br * previous[3]) + (vrho * bz * previous[4]) + (vrho * bp * previous[5])
+    pressure = tuple(
+        (vrho * previous[i]) + (v * temp * previous[6]) for i, temp in enumerate(temperatures, 7)
     )
-    pressure = rounded(vrho * previous[7]) + rounded(v * temp * previous[6])
     return jnp.stack(
         (
             v * previous[0],
@@ -489,7 +835,8 @@ def _history(q, r, f, basis, previous):
             vrho * previous[4],
             parallel,
             v * previous[6],
-            pressure,
+            *pressure,
+            *((v * previous[-1],) if neutrals else ()),
         ),
         axis=-1,
     )
@@ -518,29 +865,38 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     """Integrate all test and trial products on the 4x4 poloidal quadrature."""
     r, jac, basis = data["r"], data["jac"], data["basis"]
 
-    def point(q, r, f, source, h, psi_norm):
-        return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False)
+    def point(q, r, f, source, h, psi_norm, rotation):
+        return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False, rotation=rotation)
 
-    def trial(q, r, f, source, h, psi_norm, trial_basis):
-        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis)
+    def trial(q, r, f, source, h, psi_norm, trial_basis, rotation):
+        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis, rotation)
 
-    per_plane = jax.vmap(point, in_axes=(0, None, None, None, None, None))
-    trial_planes = jax.vmap(trial, in_axes=(0, None, None, None, None, None, None))
+    per_plane = jax.vmap(point, in_axes=(0, None, None, None, None, None, None))
+    trial_planes = jax.vmap(trial, in_axes=(0, None, None, None, None, None, None, None))
     q, tests, trials = data["q"], basis, basis
+    n_plane = q.shape[1]
+    nf = q.shape[-1]
+    width = 16 * nf
+    te = 7 if physics.two_temperature is None else 8
     if physics.hyperdiffusion:
         lap = q[:, :, 1, :] / r[:, None, None] + data["q2"][:, :, 0, :] + data["q2"][:, :, 2, :]
         lap_trial = basis[:, :, 1] / r[:, None] + data["basis2"][:, :, 0] + data["basis2"][:, :, 2]
         q = jnp.concatenate((q, lap[:, :, None, :]), axis=2)
         trials = jnp.concatenate((basis, lap_trial[:, :, None]), axis=2)
         tests = jnp.concatenate((basis, data["test_lap"][:, :, None]), axis=2)
-    rounded = jax.lax.optimization_barrier
-    rhs = jax.vmap(per_plane)(q, r, data["f"], data["source"], tests, data["psi_norm"])
+    rotation = data.get("rotation")
+    rhs = jax.vmap(per_plane)(q, r, data["f"], data["source"], tests, data["psi_norm"], rotation)
     weights = gauss4()[1]
     w = jnp.outer(weights, weights).ravel()
-    if physics.eta_ohmic:
+    if _is_active(physics.eta_ohmic):
 
         def heat_point(q, q2, r, h, h2, grad, df, f):
-            eta, slope = _resistivity(q[0, 7], physics, physics.eta_ohmic)
+            if physics.modular is None:
+                eta, slope = _resistivity(q[0, te], physics, physics.eta_ohmic)
+            else:
+                eta, slope = full_resistivity(
+                    q[0, te], jnp.maximum(q[0, 6], 1.0e-12), physics, physics.eta_ohmic, ohmic=True
+                )
             return heating(q, q2, r, h, h2, grad, df, eta, slope, physics, f)
 
         by_plane = jax.vmap(heat_point, in_axes=(0, 0, None, None, None, None, None, None))
@@ -554,21 +910,24 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             data["fprime"],
             data["f"],
         )
-        rhs = rhs.at[:, :, 0, :, 7].add(rounded(heat))
-    term = rounded(dt * rhs)
+        rhs = rhs.at[:, :, 0, :, te].add(heat)
+    term = dt * rhs
     zeta = physics.zeta if gear is None else gear.zeta
-    if physics.zeta:
-        previous = jax.vmap(_history, in_axes=(0, None, None, None, 0))
+    if _is_active(physics.zeta):
+        previous = jax.vmap(
+            partial(_history, neutrals=physics.neutrals is not None),
+            in_axes=(0, None, None, None, 0),
+        )
         prev = jax.vmap(previous)(q, r, data["f"], basis, data["previous"])
         # Keep tstep/tstep_prev even at fixed dt. The intermediate product rounds.
         previous_dt = dt if gear is None else gear.previous
         term = term.at[:, :, 0].add(zeta * prev * dt / previous_dt)
     term = term * w[:, None, None, None, None]
-    term = rounded(term * r[:, None, None, None, None] * jac[:, None, None, None, None])
+    term = term * r[:, None, None, None, None] * jac[:, None, None, None, None]
     rp, rk = (
         jax.lax.fori_loop(1, 16, lambda i, acc: acc + term[i], term[0])
         .transpose(1, 0, 2, 3)
-        .reshape(2, 4, 128)
+        .reshape(2, n_plane, width)
     )
 
     def step(i, acc):
@@ -581,28 +940,36 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             tests[i],
             data["psi_norm"][i],
             trials[i],
+            None if rotation is None else rotation[i],
         )
-        if physics.eta_ohmic:
-            derivative = derivative.at[:, 0, :, 7, :, :3].add(rounded(hp[i, ..., :3]))
-            derivative = derivative.at[:, 0, :, 7, :, 7].add(rounded(hp[i, ..., 3]))
-            derivative = derivative.at[:, 1, :, 7, :, :3].add(rounded(hn[i]))
+        if _is_active(physics.eta_ohmic):
+            derivative = derivative.at[:, 0, :, te, :, :3].add(hp[i, ..., :3])
+            derivative = derivative.at[:, 0, :, te, :, te].add(hp[i, ..., 3])
+            derivative = derivative.at[:, 1, :, te, :, :3].add(hn[i])
+        # Round the mass and transport blocks separately before adding.
+        # Near equilibrium, their small difference drives the weak modes.
         mats = rounded((-dt * physics.theta) * derivative)
         mats = mats.at[:, 0].add(rounded((1 + zeta) * m))
-        blocks = mats.swapaxes(0, 1).reshape(4, 4, 128, 128)
+        blocks = mats.swapaxes(0, 1).reshape(4, n_plane, width, width)
         return acc + rounded(w[i] * blocks * r[i] * jac[i])
 
-    p, n, k, kn = jax.lax.fori_loop(0, 16, step, jnp.zeros((4, 4, 128, 128)))
-    if physics.eta_ohmic:
+    p, n, k, kn = jax.lax.fori_loop(0, 16, step, jnp.zeros((4, n_plane, width, width)))
+    if _is_active(physics.eta_ohmic):
         block = second_phi(hnn, dt, w, r, jac, physics)
-        nn = jnp.zeros_like(p).reshape(4, 16, 8, 16, 8)
-        nn = nn.at[:, :, 7, :, 1:3].set(block).reshape(p.shape)
+        nn = jnp.zeros_like(p).reshape(n_plane, 16, nf, 16, nf)
+        nn = nn.at[:, :, te, :, 1:3].set(block).reshape(p.shape)
         return p, n, k, kn, rp, rk, nn
     return p, n, k, kn, rp, rk
 
 
 def _element_system(element, dt, physics, cardinal, gear=None):
-    project = cardinal_sum if cardinal else combine
-    return project(*plane_integrals(element, dt, physics, gear=gear))
+    terms = plane_integrals(element, dt, physics, gear=gear)
+    modes = element.get("spectrum", Spectrum())
+    if cardinal:
+        if modes != Spectrum() or terms[0].shape[0] != 4 or len(terms) != 6:
+            raise ValueError("Cardinal projection requires n=0,1 on four planes without heating")
+        return cardinal_sum(*terms)
+    return combine(*terms, n_tor=modes.n_tor, n_period=modes.n_period)
 
 
 def _batch(data, dt, physics, cardinal, gear=None):
@@ -625,7 +992,7 @@ def batches(data, dt, physics=FullMHD(), batch_size=8, *, cardinal=False, gear=N
     """Stream FP64 full MHD element systems in global assembly order."""
     if batch_size < 1 or not math.isfinite(dt) or dt <= 0:
         raise ValueError("Expected positive batch size and timestep")
-    if cardinal and physics.eta_ohmic:
+    if cardinal and _is_active(physics.eta_ohmic):
         raise ValueError("Direct four-plane projection does not include second phi derivatives")
     count = len(data["r"])
     for start in range(0, count, batch_size):

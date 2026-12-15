@@ -8,27 +8,38 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .compensated import two_product
-from .equilibrium import _jit_circular_fluxes
-from .ordered_inputs import _interpolate_device, interpolate_planes_device
+from .bootstrap import _bootstrap_surfaces, _full_delta
+from .compensated import determinant, rounded, two_product
+from .equilibrium import limiter_edges
+from .fourier import Spectrum, validate_spectrum
+from .legacy import ArchivedDrive, archived_drive, restart_flux_width
+from .ordered_inputs import _interpolate_device, _sample_planes, interpolate_planes_device
+from .profiles import EquilibriumProfiles
+from .profiles import derivative as _derivative
 from .restart import Restart
 
-_rounded = jax.lax.optimization_barrier
+__all__ = [
+    "CircularProfile",
+    "current_source",
+    "kink_inputs",
+    "kink_inputs_device",
+    "restart_flux_width",
+]
 
 
 def _exact_rsqrt(x):
-    """Correctly rounded binary64 x**(-1/2) on both CPU and GPU."""
+    """Refine the reciprocal square root using the product residual."""
     y = 1.0 / jnp.sqrt(x)
     y2_hi, y2_lo = two_product(y, y)
     p_hi, p_lo = two_product(x, y2_hi)
-    err = (1.0 - p_hi) - p_lo - _rounded(x * y2_lo)
-    return y + _rounded(_rounded(0.5 * y) * err)
+    err = (1.0 - p_hi) - p_lo - (x * y2_lo)
+    return y + ((0.5 * y) * err)
 
 
 def _exact_tanh_neg(z):
     """High-accuracy tanh(z) for negative z (e.g. norm - 5 in [-5, -3])."""
     e = jnp.exp(2.0 * z)
-    return -1.0 + _rounded(2.0 * e) / (1.0 + e)
+    return -1.0 + (2.0 * e) / (1.0 + e)
 
 
 class CircularProfile(Enum):
@@ -45,18 +56,6 @@ class CircularProfile(Enum):
         self.f0, self.slope, self.t0, self.t1 = f0, slope, t0, t1
 
 
-def _derivative(x, y):
-    """Three-point derivProf stencil, with one-sided endpoints."""
-    i = np.arange(len(x))
-    left = np.where(i == 0, 1, i - 1)
-    right = np.where(i == 0, 2, np.where(i == len(x) - 1, i - 2, i + 1))
-    a, b = x[left] - x, x[right] - x
-    c0 = -1 / a - 1 / b
-    c1 = -b / (a**2 - a * b)
-    c2 = a / ((a - b) * b)
-    return c1 * y[left] + c0 * y + c2 * y[right]
-
-
 @lru_cache(maxsize=32)
 def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
     """Integrate (F²)' = 2FF' on normalized flux and impose F(1) = F0.
@@ -66,7 +65,15 @@ def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
     accepted sample. JOREK extrapolates to zero from the first two samples.
     """
 
+    if isinstance(profile, EquilibriumProfiles) and profile.fprofile is not None:
+        return tuple(
+            np.asarray(a)
+            for a in (profile.fprofile.x, profile.fprofile.y, profile.fprofile._tables[:, 1])
+        )
+
     def derivative(s):
+        if isinstance(profile, EquilibriumProfiles):
+            return -float(profile.ffprime.evaluate(s, 1.0, xp=np)[0])
         cosh = math.cosh(s - 10.0)
         return -(2.0 * (1.0 + profile.slope * s) + ff_coef6 / (cosh * cosh) / 2.0)
 
@@ -108,15 +115,17 @@ def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
 def _profile_device(norm, width, grid, y, dy, f0):
     j = jnp.clip(jnp.searchsorted(grid, norm), 1, grid.shape[0] - 1)
     t = (norm - grid[j - 1]) / (grid[j] - grid[j - 1])
-    fm = _rounded(y[j - 1] * (1.0 - t)) + _rounded(y[j] * t)
-    dfm = _rounded(dy[j - 1] * (1.0 - t)) + _rounded(dy[j] * t)
-    f2 = _rounded(width * (_rounded(fm * fm) - f0**2)) + f0**2
+    fm = rounded(y[j - 1] * (1.0 - t)) + rounded(y[j] * t)
+    dfm = rounded(dy[j - 1] * (1.0 - t)) + rounded(dy[j] * t)
+    f2 = rounded(width * (rounded(fm * fm) - f0**2)) + f0**2
     f = jnp.sqrt(f2)
-    df = _exact_rsqrt(f2) * _rounded(fm * dfm)
-    return f, df, fm, dfm
+    df = _exact_rsqrt(f2) * (fm * dfm)
+    # mod_F_profile preserves the sign of the imposed toroidal field.
+    sign = jnp.where(f0 < 0, -1.0, 1.0)
+    return sign * f, sign * df, fm, dfm
 
 
-def current_source_device(
+def _current_drive(
     r,
     psi,
     psi_r,
@@ -124,7 +133,7 @@ def current_source_device(
     axis,
     boundary,
     initial_width,
-    rank_one,
+    archive,
     *,
     grid,
     y,
@@ -132,34 +141,47 @@ def current_source_device(
     f0,
     t0,
     t1,
+    profiles=None,
 ):
     """Evaluate the equilibrium current in (R,Z,phi) order on device, with Jp scaled by R."""
     width = boundary - axis
     norm = (psi - axis) / width
-    f, df, numerical_f, numerical_df = _profile_device(norm, width, grid, y, dy, f0)
+    if profiles is not None and profiles.fprofile is not None:
+        if archive is not None:
+            raise ValueError("Archived two-rank normalization requires integrated FFprime")
+        # F is specified in field units on normalized flux. Unlike
+        # integrated FFprime there is no flux-width scaling of F².
+        f = profiles.fprofile.sample(norm, cubic=True)
+        df = profiles.fprofile.sample(norm, 1, cubic=True) / width
+        initial_width = width
+    else:
+        f, df, numerical_f, numerical_df = _profile_device(norm, width, grid, y, dy, f0)
     norm = jnp.clip(norm, 0.0, 2.0)
-    atten = 0.5 - _rounded(0.5 * _exact_tanh_neg(norm - 5.0))
-    datten = -1.0 / _rounded(jnp.cosh(norm - 5.0) ** 2) / 2.0 / width
+    atten = 0.5 - rounded(0.5 * _exact_tanh_neg(norm - 5.0))
+    datten = -1.0 / rounded(jnp.cosh(norm - 5.0) ** 2) / 2.0 / width
 
     def thermodynamic(core, edge, slope):
-        profile = (core - edge) * (1.0 + _rounded(slope * norm))
+        profile = (core - edge) * (1.0 + rounded(slope * norm))
         gradient = (core - edge) * slope / width
-        return _rounded(profile * atten) + edge, _rounded(gradient * atten) + _rounded(
+        return rounded(profile * atten) + edge, rounded(gradient * atten) + rounded(
             profile * datten
         )
 
-    rho, drho = thermodynamic(1.0, 0.1, -1.0)
-    temp, dtemp = thermodynamic(t0, t1, -0.8)
-    pressure_term = _rounded(r * r) * (_rounded(rho * dtemp) + _rounded(drho * temp))
-    if rank_one is not None:
-        f = jnp.where(rank_one[:, None, :], numerical_f[..., None], f[..., None])
-        df = jnp.where(rank_one[:, None, :], numerical_df[..., None], df[..., None])
+    if profiles is None:
+        rho, drho = thermodynamic(1.0, 0.1, -1.0)
+        temp, dtemp = thermodynamic(t0, t1, -0.8)
+        dp = rounded(rho * dtemp) + rounded(drho * temp)
+    else:
+        dp = profiles.pressure_gradient(norm, width)
+    pressure_term = rounded(r * r) * dp
+    if archive is not None:
+        initial_width, f, df = archive.select(initial_width, f, df, numerical_f, numerical_df)
         psi_r, psi_z, r = psi_r[..., None], psi_z[..., None], r[..., None]
         pressure_term = pressure_term[..., None]
-    jp = _rounded(f * df) + pressure_term
+    jp = rounded(f * df) + pressure_term
     jr = initial_width / width * psi_z * df / r
     jz = -initial_width / width * psi_r * df / r
-    return jnp.stack((jr, jz, jp), axis=-1)
+    return jnp.stack((jr, jz, jp), axis=-1), df, initial_width
 
 
 def current_source(
@@ -178,7 +200,7 @@ def current_source(
     """Evaluate the equilibrium current in (R,Z,phi) order, with Jp scaled by R."""
     grid, y, dy = _table(profile, ff_coef6)
     return np.asarray(
-        current_source_device(
+        _current_drive(
             jnp.asarray(r),
             jnp.asarray(psi),
             jnp.asarray(psi_r),
@@ -186,14 +208,15 @@ def current_source(
             jnp.asarray(axis),
             jnp.asarray(boundary),
             jnp.asarray(initial_width),
-            None if rank_one is None else jnp.asarray(rank_one),
+            None if rank_one is None else ArchivedDrive(jnp.asarray(rank_one), None),
             grid=jnp.asarray(grid),
             y=jnp.asarray(y),
             dy=jnp.asarray(dy),
             f0=profile.f0,
             t0=profile.t0,
             t1=profile.t1,
-        )
+            profiles=profile if isinstance(profile, EquilibriumProfiles) else None,
+        )[0]
     )
 
 
@@ -242,46 +265,18 @@ def _hessian_device(g, ds, dt, ss, st, tt, *, use_gradient):
 
 
 def _plane_fields_device(metrics, jac, value, ds, dt, dp):
-    """Transform all four planes with the same gradient arithmetic."""
+    """Transform all planes with the same gradient arithmetic."""
     xs, xt, ys, yt = (x[..., None, None] for x in metrics)
-    dr = (_rounded(yt * ds) - _rounded(ys * dt)) / jac[..., None, None]
-    dz = (_rounded(xs * dt) - _rounded(xt * ds)) / jac[..., None, None]
+    dr = determinant(ds, dt, ys, yt) / jac[..., None, None]
+    dz = determinant(xs, xt, ds, dt) / jac[..., None, None]
     return jnp.stack((value, dr, dz, dp), axis=-2)
 
 
 def _sample_device(coeff, basis):
     zero = jnp.zeros((coeff.shape[0], 16), dtype=jnp.float64)
     return jax.lax.fori_loop(
-        0, 16, lambda k, acc: acc + _rounded(coeff[:, k, None] * basis[None, :, k]), zero
+        0, 16, lambda k, acc: acc + rounded(coeff[:, k, None] * basis[None, :, k]), zero
     )
-
-
-def restart_flux_width(state: Restart) -> float | None:
-    """Return rank one's flux width for a new two-rank Model 710 process.
-
-    At index one JOREK broadcasts the live flux limits at startup.
-    After advancing the index, only rank zero restores the original
-    limits from the history. At all other restart indices the two
-    initial widths coincide. Compute once per process, not per step.
-    """
-    if state.model != 710:
-        raise ValueError("Restart flux normalization requires Model 710")
-    if state.index_now != 1:
-        return None
-    if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
-        raise ValueError("Expected three harmonics and four planes in one period")
-    axis, boundary, has_outer = _jit_circular_fluxes(
-        state.values, state.x, state.vertex, state.size, state.boundary
-    )
-    if not bool(has_outer):
-        raise ValueError("Expected a circular mesh with boundary 2 on s=1")
-    axis_val, bound_val = float(axis), float(boundary)
-    if not math.isfinite(axis_val) or not math.isfinite(bound_val) or not axis_val < bound_val:
-        raise ValueError("Expected the magnetic axis below the boundary flux")
-    width = bound_val - axis_val
-    if not math.isfinite(width) or width <= 0:
-        raise ValueError("Expected a finite, positive restart flux width")
-    return width
 
 
 def kink_inputs_device(
@@ -292,33 +287,35 @@ def kink_inputs_device(
     vertex,
     size,
     boundary,
-    index,
     initial_flux_width,
-    rank_one_flux_width,
+    archive,
     grid,
     y,
     dy,
     *,
-    two_rank,
     second,
     history,
     f0,
     t0,
     t1,
+    profiles=None,
+    bootstrap=None,
+    keep_current=True,
+    n_plane=4,
+    n_period=1,
 ):
     """Pure-JAX point values, spatial derivatives, basis functions and frozen drive."""
+    n_tor = values.shape[1]
     g, has_outer, valid_flux = interpolate_planes_device(
-        values, x, vertex, size, boundary, second=second
+        values, x, vertex, size, boundary, second=second, n_plane=n_plane, n_period=n_period
     )
     r, jac = g["x_g"], g["xjac"]
     valid_geom = jnp.all(r > 0) & jnp.all(jac > 0)
 
     def gradients(ds, dt):
         return (
-            (_rounded(g["y_t"][..., None] * ds) - _rounded(g["y_s"][..., None] * dt))
-            / jac[..., None],
-            (_rounded(g["x_s"][..., None] * dt) - _rounded(g["x_t"][..., None] * ds))
-            / jac[..., None],
+            determinant(ds, dt, g["y_s"][..., None], g["y_t"][..., None]) / jac[..., None],
+            determinant(g["x_s"][..., None], g["x_t"][..., None], ds, dt) / jac[..., None],
         )
 
     n = r.shape[0]
@@ -332,33 +329,25 @@ def kink_inputs_device(
     )
     axis, bound = g["psi_axis"], g["psi_bnd"]
     initial = jnp.where(initial_flux_width > 0.0, initial_flux_width, bound - axis)
-    rank_one = None
-    source_width = initial
-    if two_rank:
-        cut = (jnp.max(index) + 1) // 2
-        rank_one = index[vertex].reshape(n, 16) >= cut
-        source_width = jnp.where(
-            rank_one_flux_width > 0.0,
-            jnp.where(rank_one[:, None, :], rank_one_flux_width, initial),
-            initial,
-        )
-    source = current_source_device(
+    source, df, source_width = _current_drive(
         r,
         psi,
         dr[..., 0],
         dz[..., 0],
         axis,
         bound,
-        source_width,
-        rank_one,
+        initial,
+        archive,
         grid=grid,
         y=y,
         dy=dy,
         f0=f0,
         t0=t0,
         t1=t1,
+        profiles=profiles,
     )
-    if rank_one is None:
+    if archive is None:
+        df = df[..., None]
         source = jnp.broadcast_to(source[:, :, None, :], (n, 16, 16, 3))
     v, vs, vt = (g[key][None, :, :] * size_flat[:, None, :] for key in ("H", "H_s", "H_t"))
     vr, vz = gradients(vs, vt)
@@ -373,9 +362,40 @@ def kink_inputs_device(
         "q": _plane_fields_device(metrics, jac, g["eq_g"], g["eq_s"], g["eq_t"], g["eq_p"]),
         "psi_norm": (psi - axis) / (bound - axis),
     }
+    if bootstrap is not None:
+        if profiles is None:
+            raise ValueError("Bootstrap requires equilibrium profiles")
+        surfaces = _bootstrap_surfaces(
+            values[vertex, 0, :, 0] * size,
+            x[vertex] * size[..., None],
+            boundary,
+            f0,
+            bootstrap,
+            fprof_eq[vertex] * size,
+        )
+        delta = _full_delta(
+            data, dr[..., 0], dz[..., 0], axis, bound - axis, surfaces, profiles, bootstrap
+        )
+        base = source if keep_current else jnp.zeros_like(source)
+        data["source"] = base.at[..., 2].add(delta[..., None])
+    if profiles is not None and profiles.rotation is not None:
+        profile = profiles.rotation
+        if profile.table is not None or abs(profile.core) >= 1.0e-12:
+            velocity, slope = profile.evaluate(data["psi_norm"], bound - axis)
+            data["rotation"] = jnp.stack(
+                (velocity, slope * dr[..., 0], slope * dz[..., 0]), axis=-1
+            )
+    legacy = (n_tor, n_plane, n_period) == (3, 4, 1)
+    if not legacy:
+        data["spectrum"] = Spectrum(n_tor, n_period)
     if history:
-        coeff = deltas[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, 3, 8)
-        data["previous"] = _interpolate_device(coeff * size_flat[:, :, None, None], g["H"], g["HZ"])
+        coeff = deltas[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, n_tor, values.shape[-1])
+        coeff = coeff * size_flat[:, :, None, None]
+        data["previous"] = (
+            _interpolate_device(coeff, g["H"], g["HZ"])
+            if legacy
+            else _sample_planes(coeff, g["H"], n_plane, n_period)
+        )
     if second:
         keys = ("ss", "st", "tt")
         basis_2 = tuple(g["H_" + key][None, :, :] * size_flat[:, None, :] for key in keys)
@@ -383,7 +403,8 @@ def kink_inputs_device(
         data["basis2"] = jnp.stack(h2, axis=-1)
         vrr, _, vzz = _hessian_device(g, vs, vt, *basis_2, use_gradient=True)
         data["test_lap"] = vr / r[..., None] + vrr + vzz
-        use_grad = jnp.arange(4 * 8) % 8 >= 3
+        nf = values.shape[-1]
+        use_grad = jnp.arange(n_plane * nf) % nf >= 3
         q2 = _hessian_device(
             g,
             *(g["eq_" + key].reshape(n, 16, -1) for key in ("s", "t", *keys)),
@@ -392,10 +413,7 @@ def kink_inputs_device(
         qp = gradients(g["eq_sp"].reshape(n, 16, -1), g["eq_tp"].reshape(n, 16, -1))
         data["q2"] = jnp.stack([a.reshape(shape) for a in (*q2, *qp, g["eq_pp"])], axis=-2)
         width = bound - axis
-        _, df, _, tabulated = _profile_device((psi - axis) / width, width, grid, y, dy, f0)
-        df = jnp.broadcast_to(df[..., None], source.shape[:-1])
-        if rank_one is not None:
-            df = jnp.where(rank_one[:, None, :], tabulated[..., None], df)
+        df = jnp.broadcast_to(df, source.shape[:-1])
         data["fprime"] = df
         ratio = width / source_width
         data["grad_f"] = ratio[..., None] * jnp.stack((dr, dz), axis=-1) * df[..., None]
@@ -404,7 +422,18 @@ def kink_inputs_device(
 
 _jit_kink_inputs = partial(
     jax.jit,
-    static_argnames=("two_rank", "second", "history", "f0", "t0", "t1"),
+    static_argnames=(
+        "second",
+        "history",
+        "f0",
+        "t0",
+        "t1",
+        "profiles",
+        "bootstrap",
+        "keep_current",
+        "n_plane",
+        "n_period",
+    ),
 )(kink_inputs_device)
 
 
@@ -416,21 +445,18 @@ def kink_inputs(
     history=False,
     profile=CircularProfile.KINK,
     ff_coef6=1.0,
+    bootstrap=None,
+    keep_current=True,
     rank_one_flux_width: float | None = None,
 ):
     """Prepare point values, spatial derivatives, basis functions and frozen drive."""
-    if state.model != 710 or state.fprof_eq is None:
+    if not state.full_mhd or state.fprof_eq is None:
         raise ValueError("Model 710 requires Fprof_eq")
-    if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
-        raise ValueError("Expected three harmonics and four planes in one period")
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
     initial = state.initial_flux_width
     if initial is None and state.index_now != 0:
         raise ValueError("Missing initial flux width")
-    if rank_one_flux_width is not None:
-        if not two_rank or state.index_now < 1:
-            raise ValueError("A separate flux width requires a two-rank restart")
-        if not math.isfinite(rank_one_flux_width) or rank_one_flux_width <= 0:
-            raise ValueError("Expected a finite, positive rank-one flux width")
+    archive = archived_drive(state, two_rank, rank_one_flux_width)
     grid, y, dy = _table(profile, ff_coef6)
     data, init_out, has_outer, valid_flux, valid_geom = _jit_kink_inputs(
         state.values,
@@ -439,22 +465,25 @@ def kink_inputs(
         state.fprof_eq,
         state.vertex,
         state.size,
-        state.boundary,
-        state.index,
+        limiter_edges(state),
         jnp.float64(0.0 if initial is None else initial),
-        jnp.float64(0.0 if rank_one_flux_width is None else rank_one_flux_width),
+        archive,
         grid,
         y,
         dy,
-        two_rank=bool(two_rank),
         second=bool(second),
         history=bool(history),
         f0=profile.f0,
         t0=profile.t0,
         t1=profile.t1,
+        profiles=profile if isinstance(profile, EquilibriumProfiles) else None,
+        bootstrap=bootstrap,
+        keep_current=keep_current,
+        n_plane=state.n_plane,
+        n_period=state.n_period,
     )
     if not bool(has_outer):
-        raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+        raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux):
         raise ValueError("Expected the magnetic axis below the boundary flux")
     if not bool(valid_geom):

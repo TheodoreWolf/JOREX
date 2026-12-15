@@ -1,0 +1,16 @@
+&in1
+  restart = .false.
+  n_flux = 11, n_tht = 12
+  nstep_n = 6, tstep_n = 1.0
+  nout = 1
+  newton_gs_fixbnd = .true.
+  equil_accuracy = 1.0d-11
+  rho_coef(4) = 1.
+  eta = 1.e-6, visco = 1.e-7
+  eta_T_dependent = .false., visco_T_dependent = .false.
+  D_perp = 1.e-7, ZK_perp = 1.e-7
+  ZK_par = 1.e-5, ZKpar_T_dependent=.false.
+  particlesource = 0., heatsource=0.
+  gmres_tol=1.e-9
+  use_mumps = .true.
+/
