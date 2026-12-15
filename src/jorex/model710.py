@@ -21,7 +21,7 @@ from .compensated import determinant, rounded
 from .elements import gauss4
 from .fourier import Spectrum, cardinal_sum, combine
 from .kink import CircularProfile
-from .layout import FieldLayout
+from .layout import FieldLayout, flatten_active_fields, unflatten_fields
 from .layout import is_active as _is_active
 from .layout import is_jax_value as _is_jax_value
 from .modular import FullTransport, full_resistivity
@@ -185,35 +185,16 @@ class FullMHD:
         # (Ohmic heating, hyperdiffusion, Gear history, drift, sources) stay
         # compiled out unless enabled. Pass jnp.float64(0.0) to differentiate
         # w.r.t. a zero-valued parameter.
-        children = []
-        dynamic_names = []
-        static_items = []
-        for name in _FULL_DYNAMIC_FIELDS:
-            val = getattr(self, name)
-            if name.endswith("_gaussians"):
-                if val:
-                    children.append(val)
-                    dynamic_names.append(name)
-                else:
-                    static_items.append((name, val))
-            elif _is_active(val):
-                children.append(val)
-                dynamic_names.append(name)
-            else:
-                static_items.append((name, val))
-        for name in _FULL_STATIC_FIELDS:
-            static_items.append((name, getattr(self, name)))
-        return tuple(children), (tuple(dynamic_names), tuple(static_items))
+        return flatten_active_fields(
+            self,
+            _FULL_DYNAMIC_FIELDS,
+            _FULL_STATIC_FIELDS,
+            sequence_fields=("heat_gaussians", "particle_gaussians"),
+        )
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
-        dynamic_names, static_items = aux_data
-        obj = object.__new__(cls)
-        for name, value in zip(dynamic_names, children, strict=True):
-            object.__setattr__(obj, name, value)
-        for name, value in static_items:
-            object.__setattr__(obj, name, value)
-        return obj
+        return unflatten_fields(cls, aux_data, children)
 
     def __post_init__(self):
         if isinstance(self.ff_coef6, bool) or not isinstance(self.ff_coef6, (int, float)):

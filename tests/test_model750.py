@@ -122,3 +122,33 @@ def test_species_conduction_gradient_through_step():
     diff = (f(1 + h) - f(1 - h)) / (2 * h)
     assert abs(grad) > 1.0e-5
     np.testing.assert_allclose(grad, diff, rtol=2.0e-5)
+
+
+def test_optional_zero_fields_fold_statically_in_pytrees():
+    from jorex import FluidNeutrals, SpeciesHeat
+
+    # Exact Python 0.0 optional hyperdiffusion fields must stay static under jit
+    # so FullMHD.hyperdiffusion does not unexpectedly demand second derivatives.
+    seen = []
+
+    @jax.jit
+    def check_hyper(phys):
+        seen.append(phys.hyperdiffusion)
+        return jnp.float64(0.0)
+
+    base = FullMHD(two_temperature=TwoTemperature(), neutrals=FluidNeutrals())
+    check_hyper(base)
+    assert seen == [False]
+
+    # Passing jnp.float64(0.0) keeps a zero parameter dynamic for AD at zero.
+    dyn_transport = replace(base, modular=replace(base.modular, zk_i_perp_num=jnp.float64(0.0)))
+    dyn_neutral = replace(base, neutrals=replace(base.neutrals, dn_perp_num=jnp.float64(0.0)))
+    check_hyper(dyn_transport)
+    check_hyper(dyn_neutral)
+    assert seen == [False, True, True]
+
+    # SpeciesHeat also folds exact zero heat and empty gaussians statically.
+    leaves_static, treedef = jax.tree_util.tree_flatten(SpeciesHeat())
+    assert len(leaves_static) == 3  # t_0, zk_par, zk_perp
+    neg = jax.tree_util.tree_unflatten(treedef, [-1.0 for _ in leaves_static])
+    assert neg.t_0 == -1.0 and neg.heat == 0.0 and neg.gaussians == ()

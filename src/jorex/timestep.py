@@ -180,8 +180,6 @@ def _step_system(
                     row_sched,
                     plan.penalties,
                     physics=physics,
-                    second=second,
-                    history=history,
                     n_blocks=len(plan.layout.cols),
                     n_rows=len(plan.layout.indptr) - 1,
                     batch_size=int(batch_size),

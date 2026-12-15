@@ -183,8 +183,6 @@ def _assemble_710_device(
     penalties,
     *,
     physics,
-    second,
-    history,
     n_blocks,
     n_rows,
     batch_size,
@@ -192,6 +190,8 @@ def _assemble_710_device(
     n_plane,
     n_period,
 ):
+    second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
+    history = bool(_is_active(physics.zeta))
     data, init_out, has_outer, valid_flux, valid_geom = kink_inputs_device(
         values,
         deltas,
@@ -235,8 +235,6 @@ def _assemble_710_device(
 _jit_assemble_710 = partial(
     jax.jit,
     static_argnames=(
-        "second",
-        "history",
         "n_blocks",
         "n_rows",
         "batch_size",
@@ -461,8 +459,6 @@ class DeviceStepper:
                 prev_dt = jnp.asarray(previous_dt, dtype=jnp.float64)
                 zeta_eff = phys.zeta * 2.0 * dt / (dt + prev_dt)
                 gear = GearStep(zeta_eff, prev_dt)
-            second = bool(_is_active(phys.eta_ohmic) or phys.hyperdiffusion)
-            history = bool(has_zeta)
             blocks, rhs, _ve, _ho, _vf, _vg, init_out = _assemble_710_device(
                 values,
                 deltas,
@@ -482,8 +478,6 @@ class DeviceStepper:
                 self.row_sched,
                 self.penalties,
                 physics=phys,
-                second=second,
-                history=history,
                 n_blocks=self.n_blocks,
                 n_rows=self.n_rows,
                 batch_size=self.batch_size,

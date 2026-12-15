@@ -46,6 +46,39 @@ def check_real(value, name: str, *, positive: bool = False, nonnegative: bool = 
         raise ValueError(f"Expected nonnegative {name}")
 
 
+def flatten_active_fields(obj, dynamic_fields, static_fields=(), *, sequence_fields=()):
+    """Flatten a frozen dataclass keeping exact Python zero/empty optional fields static.
+
+    Pass ``jnp.float64(0.0)`` for an optional scalar to keep it dynamic and
+    differentiable at zero.
+    """
+    children = []
+    dynamic_names = []
+    static_items = []
+    for name in dynamic_fields:
+        val = getattr(obj, name)
+        active = bool(val) if name in sequence_fields else is_active(val)
+        if active:
+            children.append(val)
+            dynamic_names.append(name)
+        else:
+            static_items.append((name, val))
+    for name in static_fields:
+        static_items.append((name, getattr(obj, name)))
+    return tuple(children), (tuple(dynamic_names), tuple(static_items))
+
+
+def unflatten_fields(cls, aux_data, children):
+    """Reconstruct a frozen dataclass without running __post_init__ (AD cotangent safe)."""
+    dynamic_names, static_items = aux_data
+    obj = object.__new__(cls)
+    for name, value in zip(dynamic_names, children, strict=True):
+        object.__setattr__(obj, name, value)
+    for name, value in static_items:
+        object.__setattr__(obj, name, value)
+    return obj
+
+
 @jax.tree_util.register_static
 @dataclass(frozen=True)
 class FieldLayout:

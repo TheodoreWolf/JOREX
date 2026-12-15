@@ -11,11 +11,20 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from .layout import check_real
+from .layout import check_real, flatten_active_fields, unflatten_fields
 from .two_temperature import _AMU, _CHARGE, _MU_ZERO
 
+_NEUTRAL_FIELDS = (
+    "d_neutral_x",
+    "d_neutral_y",
+    "d_neutral_p",
+    "dn_perp_num",
+    "ksi_ion",
+    "nimp_bg",
+)
 
-@jax.tree_util.register_dataclass
+
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class FluidNeutrals:
     """Neutral transport coefficients in the units of a Model 750 namelist.
@@ -31,6 +40,13 @@ class FluidNeutrals:
     dn_perp_num: float = 0.0
     ksi_ion: float = 1.84e-24
     nimp_bg: float = 0.0
+
+    def tree_flatten(self):
+        return flatten_active_fields(self, _NEUTRAL_FIELDS)
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        return unflatten_fields(cls, aux_data, children)
 
     def validate(self):
         for item in fields(self):

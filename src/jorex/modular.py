@@ -6,7 +6,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from .layout import check_bool, check_real
+from .layout import check_bool, check_real, flatten_active_fields, unflatten_fields
 from .profiles import NumericalProfile
 from .transport import corr_neg_temp
 from .two_temperature import _CHARGE, _MU_ZERO
@@ -157,7 +157,19 @@ def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
     return coeff, point
 
 
-@jax.tree_util.register_dataclass
+_FULL_TRANSPORT_DYNAMIC = (
+    "central_density",
+    "t_min",
+    "t_max_visco",
+    "t_max_eta_ohm",
+    "zk_i_perp_num",
+    "zk_e_perp_num",
+    "central_mass",
+)
+_FULL_TRANSPORT_STATIC = ("eta_coul_log_dep", "jorek_hyper_resistivity")
+
+
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class FullTransport:
     """Transport controls for Model 750, with optional separate temperatures."""
@@ -168,12 +180,19 @@ class FullTransport:
     t_max_eta_ohm: float = 1.0e99
     zk_i_perp_num: float = 0.0
     zk_e_perp_num: float = 0.0
-    eta_coul_log_dep: bool = field(default=True, metadata={"static": True})
+    eta_coul_log_dep: bool = True
 
     # Model 750 reads a positive eta_num as a positive bilaplacian on
     # the RHS. Keep the dissipative convention in the Python API.
-    jorek_hyper_resistivity: bool = field(default=False, metadata={"static": True})
+    jorek_hyper_resistivity: bool = False
     central_mass: float = 2.01410177811
+
+    def tree_flatten(self):
+        return flatten_active_fields(self, _FULL_TRANSPORT_DYNAMIC, _FULL_TRANSPORT_STATIC)
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        return unflatten_fields(cls, aux_data, children)
 
     def validate(self):
         for key in ("eta_coul_log_dep", "jorek_hyper_resistivity"):

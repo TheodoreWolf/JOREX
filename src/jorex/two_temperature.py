@@ -7,6 +7,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from .layout import flatten_active_fields, unflatten_fields
 from .profiles import Diffusivity
 from .sources import heat_source, validate_gaussians
 from .transport import corr_neg_temp
@@ -30,7 +31,11 @@ def _validate(value, name, *, positive=False):
         raise ValueError(f"Invalid two-temperature coefficient {name}")
 
 
-@jax.tree_util.register_dataclass
+_SPECIES_DYNAMIC = ("t_0", "zk_par", "zk_perp", "heat", "gaussians")
+_SPECIES_STATIC = ("diffusivity",)
+
+
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class SpeciesHeat:
     """Conductivities, central reference temperature and heat sources for one species."""
@@ -40,7 +45,16 @@ class SpeciesHeat:
     zk_perp: float = 1.0e-5
     heat: float = 0.0
     gaussians: tuple[tuple[float, float, float], ...] = ()
-    diffusivity: Diffusivity | None = field(default=None, metadata={"static": True})
+    diffusivity: Diffusivity | None = None
+
+    def tree_flatten(self):
+        return flatten_active_fields(
+            self, _SPECIES_DYNAMIC, _SPECIES_STATIC, sequence_fields=("gaussians",)
+        )
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        return unflatten_fields(cls, aux_data, children)
 
     def validate(self):
         _validate(self.t_0, "t_0", positive=True)
