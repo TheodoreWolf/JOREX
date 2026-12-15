@@ -52,15 +52,9 @@ from .solver import (
     solve_linear_device,
     solve_linear_device_with_info,
 )
+from .stepper import AdaptiveTime, DeviceStepper, StepRejected, prepare_stepper
 from .surfaces import FluxSurfaces, flux_surfaces
-from .timestep import (
-    AdaptiveTime,
-    DeviceStepper,
-    StepRejected,
-    advance,
-    advance_adaptive,
-    prepare_stepper,
-)
+from .timestep import advance, advance_adaptive
 from .trajectory import TrajectoryComparison, compare_physics, compare_trajectory
 from .two_temperature import SpeciesHeat, TwoTemperature, electron_ion_exchange
 from .vtk import write_field_lines, write_vtk

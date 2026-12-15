@@ -7,10 +7,8 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.experimental import hijax
 
 from .krylov import bicgstab, gmres, validate_krylov
-from .loops import _bdims_at_front, _HiPrim, _instantiate_zeros, _unmap_avals, _vmap_rule
 from .radial import (
     ModeFamilies,
     _build_families,
@@ -184,6 +182,56 @@ def _scaled_krylov(mv, factors, b, *, restart, max_iter, rtol, atol, krylov="gmr
     return jnp.where(is_zero, jnp.zeros_like(b), y_scaled)
 
 
+def should_reuse_factors(
+    has_factors, last_iters, prev_iters, iter_precon, steps_since, max_steps_no_update
+):
+    """JOREK's two-step Krylov iteration and age rule for preconditioner reuse."""
+    return (
+        has_factors
+        & (last_iters + prev_iters <= 2 * iter_precon)
+        & (steps_since < max_steps_no_update)
+    )
+
+
+def _transpose_krylov_solve(
+    data_const,
+    slots,
+    vm,
+    b,
+    *,
+    rings,
+    pad,
+    ring_blocks,
+    block_width,
+    mode_families,
+    restart,
+    max_iter,
+    rtol,
+    atol,
+    krylov,
+):
+    """Solve the adjoint system A^T lam = b with the transposed mode-family preconditioner."""
+    factors_t = _build_transpose_families(
+        data_const,
+        slots,
+        rings=rings,
+        pad=pad,
+        ring_blocks=ring_blocks,
+        block_width=block_width,
+        mode_families=mode_families,
+    )
+    return _scaled_krylov(
+        vm,
+        factors_t,
+        b,
+        restart=restart,
+        max_iter=max_iter,
+        rtol=rtol,
+        atol=atol,
+        krylov=krylov,
+    )
+
+
 def solve_linear_device(
     data,
     cols,
@@ -242,19 +290,16 @@ def solve_linear_device(
 
     def transpose_solve(vm, b):
         # Scale cotangents so tiny/huge loss gradients stay in FP64's well-scaled range.
-        factors_t = _build_transpose_families(
+        return _transpose_krylov_solve(
             data_const,
             slots,
+            vm,
+            b,
             rings=rings,
             pad=pad,
             ring_blocks=ring_blocks,
             block_width=block_width,
             mode_families=mode_families,
-        )
-        return _scaled_krylov(
-            vm,
-            factors_t,
-            b,
             restart=restart,
             max_iter=max_iter,
             rtol=t_rtol,
@@ -265,44 +310,6 @@ def solve_linear_device(
     return jax.lax.custom_linear_solve(
         matvec, rhs, solve=forward_solve, transpose_solve=transpose_solve
     )
-
-
-class _LinearSolveInfoPrim(_HiPrim):
-    """HiPrim for A x = rhs returning (x, iters, status) with implicit JVP/VJP/vmap."""
-
-    def __init__(self, fwd, bwd, jvp_fn, in_avals, out_aval):
-        self.in_avals, self.out_aval = in_avals, out_aval
-        self.params = {"fwd": fwd, "bwd": bwd, "jvp_fn": jvp_fn}
-        super().__init__()
-
-    def expand(self, *args):
-        return self.fwd(*args)[0]
-
-    def vjp_fwd(self, _nzs_in, /, *args):
-        return self.fwd(*args)
-
-    def vjp_bwd_retval(self, res, g):
-        g_x, _, _ = _instantiate_zeros(g)
-        return self.bwd(res, g_x)
-
-    def jvp(self, primals, tangents):
-        data_in, rhs_in, fac_in = primals
-        d_data, d_rhs, _ = _instantiate_zeros(tangents)
-        out, dx = self.jvp_fn(data_in, rhs_in, fac_in, d_data, d_rhs)
-        return out, (dx, hijax.Zero(self.out_aval[1]), hijax.Zero(self.out_aval[2]))
-
-    def batch(self, axis_data, args, dims):
-        if not jax.tree.leaves(dims):
-            return self(*args), jax.tree.map(lambda _: None, self.out_aval)
-        args = _bdims_at_front(axis_data, args, dims)
-        in_avals = jax.tree.map(jax.typeof, args)
-        out_dims = jax.tree.map(lambda _: 0, self.out_aval)
-        out_aval = _unmap_avals(axis_data, self.out_aval, out_dims)
-        fwd = _vmap_rule(axis_data, self.fwd, 0, 0)
-        bwd = _vmap_rule(axis_data, self.bwd, 0, 0)
-        jvp_fn = _vmap_rule(axis_data, self.jvp_fn, 0, 0)
-        prim = _LinearSolveInfoPrim(fwd, bwd, jvp_fn, in_avals, out_aval)
-        return prim(*args), out_dims
 
 
 def solve_linear_device_with_info(
@@ -332,9 +339,12 @@ def solve_linear_device_with_info(
     """
     validate_krylov(krylov, mode_families)
     t_rtol = rtol if transpose_rtol is None else transpose_rtol
-    if factors is None:
-        fac = _build_families(
-            jax.lax.stop_gradient(data),
+    data_const = jax.lax.stop_gradient(data)
+    fac = (
+        jax.lax.stop_gradient(factors)
+        if factors is not None
+        else _build_families(
+            data_const,
             slots,
             rings=rings,
             pad=pad,
@@ -342,82 +352,61 @@ def solve_linear_device_with_info(
             block_width=block_width,
             mode_families=mode_families,
         )
-    else:
-        fac = jax.lax.stop_gradient(factors)
-    fac_flat, fac_tree = jax.tree.flatten(fac)
-    fac_avals = tuple(jax.typeof(leaf) for leaf in fac_flat)
-
-    def fwd(data_in, rhs_in, fac_in):
-        fac_obj = jax.tree.unflatten(fac_tree, fac_in)
-        op = (data_in, cols, gather)
-        x, iters, _init, _err, status = _krylov_mv(
-            lambda v: _matvec(op, v),
-            fac_obj,
-            rhs_in,
-            restart=restart,
-            max_iter=max_iter,
-            rtol=rtol,
-            atol=atol,
-            krylov=krylov,
-        )
-        x_safe = jnp.where(status == 0, x, jnp.nan)
-        return (x_safe, iters, status), (data_in, x_safe)
-
-    def bwd(res, g_x):
-        data_in, x_safe = res
-        data_c = jax.lax.stop_gradient(data_in)
-        factors_t = _build_transpose_families(
-            data_c,
-            slots,
-            rings=rings,
-            pad=pad,
-            ring_blocks=ring_blocks,
-            block_width=block_width,
-            mode_families=mode_families,
-        )
-        vm = lambda v: jax.linear_transpose(lambda x_: _matvec((data_c, cols, gather), x_), x_safe)(
-            v
-        )[0]
-        lam = _scaled_krylov(
-            vm,
-            factors_t,
-            g_x,
-            restart=restart,
-            max_iter=max_iter,
-            rtol=t_rtol,
-            atol=atol,
-            krylov=krylov,
-        )
-        _, vjp_mv = jax.vjp(lambda d: _matvec((d, cols, gather), x_safe), data_in)
-        (g_data,) = vjp_mv(-lam)
-        g_fac = [jnp.zeros(aval.shape, aval.dtype) for aval in fac_avals]
-        return g_data, lam, g_fac
-
-    def jvp_fn(data_in, rhs_in, fac_in, d_data, d_rhs):
-        out, _ = fwd(data_in, rhs_in, fac_in)
-        x_safe = out[0]
-        fac_obj = jax.tree.unflatten(fac_tree, fac_in)
-        t_rhs = d_rhs - _matvec((d_data, cols, gather), x_safe)
-        dx = _scaled_krylov(
-            lambda v: _matvec((data_in, cols, gather), v),
-            fac_obj,
-            t_rhs,
-            restart=restart,
-            max_iter=max_iter,
-            rtol=rtol,
-            atol=atol,
-            krylov=krylov,
-        )
-        return out, dx
-
-    args = (data, rhs, fac_flat)
-    in_avals = jax.tree.map(jax.typeof, args)
-    out_aval = (
-        in_avals[1],
-        jax.core.ShapedArray(shape=(), dtype=jnp.int32),
-        jax.core.ShapedArray(shape=(), dtype=jnp.int32),
     )
-    return _LinearSolveInfoPrim(fwd, bwd, jvp_fn, in_avals, out_aval)(*args)
+    operator = (data, cols, gather)
+
+    def residual(x):
+        return _matvec(operator, x) - rhs
+
+    def solve_root(_f, _zero):
+        x, iters, _init, _err, status = _krylov_mv(
+            lambda v: _matvec((data_const, cols, gather), v),
+            fac,
+            jax.lax.stop_gradient(rhs),
+            restart=restart,
+            max_iter=max_iter,
+            rtol=rtol,
+            atol=atol,
+            krylov=krylov,
+        )
+        return jnp.where(status == 0, x, jnp.nan), (iters, status)
+
+    def tangent_solve(matvec, b):
+        return jax.lax.custom_linear_solve(
+            matvec,
+            b,
+            solve=lambda mv, y: _scaled_krylov(
+                mv,
+                fac,
+                y,
+                restart=restart,
+                max_iter=max_iter,
+                rtol=rtol,
+                atol=atol,
+                krylov=krylov,
+            ),
+            transpose_solve=lambda vm, y: _transpose_krylov_solve(
+                data_const,
+                slots,
+                vm,
+                y,
+                rings=rings,
+                pad=pad,
+                ring_blocks=ring_blocks,
+                block_width=block_width,
+                mode_families=mode_families,
+                restart=restart,
+                max_iter=max_iter,
+                rtol=t_rtol,
+                atol=atol,
+                krylov=krylov,
+            ),
+        )
+
+    x_safe, (iters, status) = jax.lax.custom_root(
+        residual, jnp.zeros_like(rhs), solve_root, tangent_solve, has_aux=True
+    )
+    return x_safe, iters, status
 
 
 def _solve_device(
@@ -583,11 +572,17 @@ class SolverSession:
         }
 
     def _can_reuse(self):
-        return (
-            self.factorizations > 0
+        return bool(
+            self._layout is not None
             and not (self._layout.families and self._layout.families.direct)
-            and self._last + self._previous <= 2 * self.iter_precon
-            and self.steps_since_update < self.max_steps_no_update
+            and should_reuse_factors(
+                self.factorizations > 0,
+                self._last,
+                self._previous,
+                self.iter_precon,
+                self.steps_since_update,
+                self.max_steps_no_update,
+            )
         )
 
     @contextmanager

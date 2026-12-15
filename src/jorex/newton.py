@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .assembly import unpack_increment
+from .layout import is_jax_value
 from .positivity import PositivityError, positive_bounds
 from .radial import _build_families
 from .solver import (
@@ -56,19 +57,20 @@ class NewtonOptions:
             raise ValueError("Expected a boolean jorek_linear_residual")
 
 
-@jax.jit
 def _defect(operator, increment, base, weight, initial, trial):
     return base - _matvec(operator, increment) + weight * (trial - initial)
 
 
-def _time_weights(theta, model, n_fields, n_tor, n_rows):
-    if model in (710, 750):
+_jit_defect = jax.jit(_defect)
+
+
+def _time_weights(theta, full_mhd, n_fields, n_tor, n_rows):
+    if full_mhd:
         return theta
     # Current and vorticity are algebraic constraints. Their variations
     # already occur in the zero-theta operator.
-    factors = np.ones(n_fields, dtype=np.float64)
-    factors[2:4] = 0.0
-    return theta * jnp.asarray(np.tile(np.repeat(factors, n_tor), n_rows))
+    factors = jnp.ones(n_fields, dtype=jnp.float64).at[2:4].set(0.0)
+    return theta * jnp.tile(jnp.repeat(factors, n_tor), n_rows)
 
 
 def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, require_positive):
@@ -95,7 +97,11 @@ def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, r
         _, mass, first_force = assemble(base, replace(physics, theta=0.0))
         op = _operator(mass)
         weight = _time_weights(
-            physics.theta, state.model, len(state.fields), state.n_tor, int(state.index.max()) + 1
+            physics.theta,
+            state.full_mhd,
+            len(state.fields),
+            state.n_tor,
+            int(state.index.max()) + 1,
         )
 
     history = [1.0]
@@ -126,7 +132,7 @@ def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, r
                 trial = first_force
             else:
                 _, tangent, trial = assemble(replace(base, values=values), physics)
-            defect = _defect(op, candidate, rhs, weight, first_force, trial)
+            defect = _jit_defect(op, candidate, rhs, weight, first_force, trial)
             relative = float(jnp.linalg.norm(defect)) / initial
             if np.isfinite(relative) and (
                 relative <= options.rtol or relative < (1.0 - 1.0e-4 * scale) * history[-1]
@@ -181,7 +187,8 @@ def solve_newton_device(
     matrices or differentiating through convergence decisions.
     """
     options = stepper.newton
-    linear = options.jorek_linear_residual or stepper.linear_run
+    zero_theta = not is_jax_value(physics.theta) and physics.theta == 0
+    linear = options.jorek_linear_residual or stepper.linear_run or zero_theta
     zero_history = jnp.zeros_like(deltas)
 
     def assemble(v, d, phys=physics):
@@ -196,7 +203,11 @@ def solve_newton_device(
     else:
         mass, initial = assemble(values, zero_history, replace(physics, theta=0.0))
         weight = _time_weights(
-            physics.theta, stepper.model, stepper.n_fields, stepper.n_tor, stepper.n_rows
+            physics.theta,
+            stepper.model in (710, 750),
+            stepper.n_fields,
+            stepper.n_tor,
+            stepper.n_rows,
         )
 
     def evaluate(increment):

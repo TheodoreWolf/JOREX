@@ -4,8 +4,6 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-import numpy as np
-from scipy.linalg import norm
 
 from .compensated import two_product, two_sum
 
@@ -160,46 +158,3 @@ def refine_device(operator, rhs, increment, solve_correction, *, steps):
     fail_code = jnp.where((fail_code == 0) & (~after_finite), jnp.int32(5), fail_code)
     after = jnp.linalg.norm(r_after) / scale
     return x, iters, count, unchanged, before, after, fail_step, fail_code, fail_iter
-
-
-def refine(operator, rhs, increment, solve_correction, steps):
-    """Use up to steps compensated iterative-refinement corrections."""
-    x = increment
-    low = zero = np.zeros_like(x)
-    iterations = []
-    unchanged = False
-
-    def residual(vector, tail):
-        r = np.asarray(compensated_residual(operator, rhs, vector, tail))
-        if not np.isfinite(r).all():
-            raise RuntimeError("Nonfinite refinement residual")
-        return r
-
-    # For a zero RHS the exact answer and all residuals are zero.
-    scale = norm(rhs) or 1.0
-    r = residual(x, low)
-    before = norm(r) / scale
-    for k in range(steps):
-        if k:
-            r = residual(x, low)
-        peak = np.max(np.abs(r))
-        if peak == 0:
-            unchanged = True
-            break
-        # A power of two keeps tiny corrections above the absolute GMRES
-        # stopping threshold without adding a rounding error to the data.
-        shift = -int(np.frexp(peak)[1])
-        try:
-            correction = solve_correction(np.ldexp(r, shift))
-        except RuntimeError as exc:
-            raise RuntimeError(f"Refinement correction {k + 1} failed: {exc}") from exc
-        iterations.append(correction.iterations)
-        delta = np.ldexp(correction.increment, -shift)
-        x, low, unchanged = _update(x, low, delta)
-        if bool(unchanged):
-            break
-
-    # Report the residual of the returned FP64 vector, without its discarded tail.
-    x = np.asarray(x)
-    after = norm(residual(x, zero)) / scale
-    return x, Refinement(tuple(iterations), bool(unchanged), before, after)
