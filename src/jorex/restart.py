@@ -6,49 +6,25 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-FIELDS = ("psi", "u", "zj", "w", "rho", "T")
-FULL_FIELDS = ("A3", "AR", "AZ", "uR", "uZ", "up", "rho", "T")
-MODEL_FIELDS = {
-    199: FIELDS,
-    303: (*FIELDS, "vpar"),
-    401: (*FIELDS[:5], "Ti", "vpar", "Te"),
-    710: FULL_FIELDS,
-    750: (*FULL_FIELDS[:7], "Ti", "Te"),
-}
+from .layout import (
+    FIELDS,
+    FULL_FIELDS,
+    MODEL_FIELDS,
+    FieldLayout,
+    field_layout,
+    thermal_indices,
+)
 
-
-def field_layout(model, n_var, *, neutrals=None):
-    """Identify the field ordering separately from the JOREK model number.
-
-    The modular file records n_var but omits the build switches.
-    Subtract any extra species densities before inferring Ti/Te.
-    """
-    if neutrals is None:
-        neutrals = model == 750 and n_var == 10
-    if neutrals:
-        if model != 750:
-            raise ValueError("Fluid neutrals require Model 750")
-        n_var -= 1
-    if model == 600:
-        if n_var not in (7, 8):
-            raise ValueError("Model 600 requires 7 fields or 8 with separate Ti and Te")
-        return 401 if n_var == 8 else 303
-    if model == 750:
-        if n_var not in (8, 9):
-            raise ValueError("Model 750 requires 8 plasma fields or 9 with separate Ti and Te")
-        return 750 if n_var == 9 else 710
-    if model not in MODEL_FIELDS:
-        raise ValueError(f"Unsupported jorek_model={model}")
-    return model
-
-
-def thermal_indices(model, n_var=None, *, neutrals=None):
-    """Positions of rho and all temperatures. Models 401 and 710 both have eight fields."""
-    return tuple(
-        i
-        for i, name in enumerate(MODEL_FIELDS[field_layout(model, n_var, neutrals=neutrals)])
-        if name in ("rho", "T", "Ti", "Te")
-    )
+__all__ = [
+    "FIELDS",
+    "FULL_FIELDS",
+    "MODEL_FIELDS",
+    "FieldLayout",
+    "Restart",
+    "field_layout",
+    "load_restart",
+    "thermal_indices",
+]
 
 
 @dataclass(frozen=True)
@@ -77,16 +53,20 @@ class Restart:
     neutrals: bool = False
 
     @property
+    def layout(self) -> FieldLayout:
+        return FieldLayout.from_width(self.model, self.values.shape[-1], neutrals=self.neutrals)
+
+    @property
     def full_mhd(self) -> bool:
         return self.model in (710, 750)
 
     @property
     def layout_model(self) -> int:
-        return field_layout(self.model, self.values.shape[-1], neutrals=self.neutrals)
+        return self.layout.layout_model
 
     @property
     def fields(self) -> tuple[str, ...]:
-        return MODEL_FIELDS[self.layout_model] + (("rhon",) if self.neutrals else ())
+        return self.layout.fields
 
 
 def _read(file, name, shape=(), *, integer=False):
@@ -170,8 +150,8 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
             raise TypeError("neutrals must be boolean")
         elif marker is not None and bool(marker) != neutrals:
             raise ValueError("Neutral layout disagrees with checkpoint")
-        layout = field_layout(model, width, neutrals=neutrals)
-        fields = MODEL_FIELDS[layout] + (("rhon",) if neutrals else ())
+        layout = FieldLayout.from_width(model, width, neutrals=neutrals)
+        fields = layout.fields
         required = {
             "n_order": 3,
             "n_dim": 2,

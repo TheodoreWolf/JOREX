@@ -30,6 +30,10 @@ def test_profile_domain_and_sign():
         Neoclassical(-0.001)
     with pytest.raises(ValueError, match="paired"):
         Neoclassical(table=friction.table[::-1])
+    # Pytree round-trip must accept negative cotangents without failing __post_init__.
+    leaves, treedef = jax.tree_util.tree_flatten(Neoclassical(0.1, -2.0))
+    neg = jax.tree_util.tree_unflatten(treedef, [-1.5 for _ in leaves])
+    assert neg.amu == -1.5 and neg.aki == -1.5 and neg.table is None
 
 
 def test_full_friction_removes_poloidal_energy():

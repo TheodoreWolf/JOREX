@@ -5,13 +5,13 @@ This closure evolves neutral particle density without a separate momentum
 or temperature equation. It assumes singly charged background ions.
 """
 
-import math
 from dataclasses import dataclass, fields
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
+from .layout import check_real
 from .two_temperature import _AMU, _CHARGE, _MU_ZERO
 
 
@@ -34,16 +34,7 @@ class FluidNeutrals:
 
     def validate(self):
         for item in fields(self):
-            x = getattr(self, item.name)
-            if isinstance(x, (jax.Array, jax.core.Tracer)):
-                continue
-            if (
-                isinstance(x, bool)
-                or not isinstance(x, (int, float))
-                or not math.isfinite(x)
-                or x < 0
-            ):
-                raise ValueError(f"Expected finite nonnegative {item.name}")
+            check_real(getattr(self, item.name), item.name, nonnegative=True)
 
 
 class NeutralRates(NamedTuple):

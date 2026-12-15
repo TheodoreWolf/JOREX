@@ -93,14 +93,15 @@ def volume_integrals(
     def add(name, contribution):
         totals[name] = totals.get(name, 0.0) + float(np.sum(contribution))
 
+    layout = state.layout
+    full = layout.full_mhd
     for r, z, area, v, dr, dz, current in _samples(state):
-        full = state.full_mhd
         psi = v[0]
-        rho = v[6 if full else 4]
-        if "Te" in state.fields:
-            ti, te = v[state.fields.index("Ti")], v[state.fields.index("Te")]
+        rho = v[layout.rho]
+        if layout.two_temperature:
+            ti, te = v[layout.ti], v[layout.te]
         else:
-            ti = te = 0.5 * v[7 if full else 5]
+            ti = te = 0.5 * v[layout.ti]
         inside = psi.mean(axis=1, keepdims=True) <= bnd if full else psi <= bnd
         dv = 2 * np.pi * r * area / state.n_plane
         dmag = dv * (dr[0] ** 2 + dz[0] ** 2) / (2 * _MU_ZERO * r**2)
@@ -126,9 +127,9 @@ def volume_integrals(
         add("helicity_tot_t", f0 * (psi - z * dz[0]) / r**2 * dv)
         if not full:
             add("kin_perp_tot_t", dv * rho * r**2 * (dr[1] ** 2 + dz[1] ** 2) / (2 * _MU_ZERO))
-        if "vpar" in state.fields:
+        if layout.vpar is not None:
             b2 = (f0**2 + dr[0] ** 2 + dz[0] ** 2) / r**2
-            add("kin_par_tot_t", dv * rho * v[6] ** 2 * b2 / (2 * _MU_ZERO))
+            add("kin_par_tot_t", dv * rho * v[layout.vpar] ** 2 * b2 / (2 * _MU_ZERO))
     totals.update(psi_axis_t=axis, R_axis_t=ra, Z_axis_t=za, psi_bnd_t=bnd, R_bnd_t=rb, Z_bnd_t=zb)
     totals.setdefault("kin_perp_tot_t", 0.0)
     totals.setdefault("kin_par_tot_t", 0.0)

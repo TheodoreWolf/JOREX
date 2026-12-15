@@ -100,3 +100,106 @@ def test_invalid_restart(restart_file, name, bad):
         f[name] = bad
     with pytest.raises(ValueError, match=name):
         load_restart(restart_file)
+
+
+def test_field_layout_roles_and_physics_matching():
+    from jorex import (
+        FieldLayout,
+        FluidNeutrals,
+        FullMHD,
+        FullTransport,
+        ModularTransport,
+        ParallelFlow,
+        ReducedMHD,
+        TwoTemperature,
+    )
+
+    cases = [
+        (ReducedMHD(), 199, 6, False, False, False, 4, 5, 5, None, None),
+        (ReducedMHD(parallel=ParallelFlow()), 303, 7, False, False, False, 4, 5, 5, 6, None),
+        (
+            ReducedMHD(parallel=ParallelFlow(), two_temperature=TwoTemperature()),
+            401,
+            8,
+            False,
+            True,
+            False,
+            4,
+            5,
+            7,
+            6,
+            None,
+        ),
+        (
+            ReducedMHD(parallel=ParallelFlow(), modular=ModularTransport()),
+            600,
+            7,
+            False,
+            False,
+            False,
+            4,
+            5,
+            5,
+            6,
+            None,
+        ),
+        (
+            ReducedMHD(
+                parallel=ParallelFlow(),
+                modular=ModularTransport(),
+                two_temperature=TwoTemperature(),
+            ),
+            600,
+            8,
+            False,
+            True,
+            False,
+            4,
+            5,
+            7,
+            6,
+            None,
+        ),
+        (FullMHD(), 710, 8, True, False, False, 6, 7, 7, None, None),
+        (FullMHD(modular=FullTransport()), 750, 8, True, False, False, 6, 7, 7, None, None),
+        (
+            FullMHD(two_temperature=TwoTemperature()),
+            750,
+            9,
+            True,
+            True,
+            False,
+            6,
+            7,
+            8,
+            None,
+            None,
+        ),
+        (FullMHD(neutrals=FluidNeutrals()), 750, 9, True, False, True, 6, 7, 7, None, 8),
+        (
+            FullMHD(two_temperature=TwoTemperature(), neutrals=FluidNeutrals()),
+            750,
+            10,
+            True,
+            True,
+            True,
+            6,
+            7,
+            8,
+            None,
+            9,
+        ),
+    ]
+    for phys, model, n_fields, full, two_t, neutrals, rho, ti, te, vpar, rhon in cases:
+        layout = phys.layout
+        assert layout == FieldLayout.for_model(model, two_temperature=two_t, neutrals=neutrals)
+        assert layout == FieldLayout.from_width(model, n_fields, neutrals=neutrals)
+        assert (layout.model, layout.n_fields, layout.full_mhd) == (model, n_fields, full)
+        assert (layout.two_temperature, layout.neutrals) == (two_t, neutrals)
+        assert (layout.rho, layout.ti, layout.te, layout.vpar, layout.rhon) == (
+            rho,
+            ti,
+            te,
+            vpar,
+            rhon,
+        )

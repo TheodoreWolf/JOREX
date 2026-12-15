@@ -8,7 +8,7 @@ from .diagnostics import modal_energies
 from .elements import gauss4
 from .magnetic import magnetic_comparison
 from .ordered_inputs import _quadrature
-from .restart import Restart, thermal_indices
+from .restart import Restart
 
 
 def _relative(difference, scale):
@@ -35,11 +35,12 @@ def _field_errors(actual, reference):
         square = q[:, :, 0] ** 2 + 0.5 * np.sum(q[:, :, 1:] ** 2, axis=2)
         return np.sqrt(np.sum(volume[..., None] * square, axis=(0, 1)))
 
-    columns = thermal_indices(reference.model, len(reference.fields), neutrals=reference.neutrals)
-    if "vpar" in reference.fields:
-        columns = (*columns, reference.fields.index("vpar"))
-    if reference.neutrals:
-        columns = (*columns, reference.fields.index("rhon"))
+    layout = reference.layout
+    columns = layout.thermal_indices
+    if layout.vpar is not None:
+        columns = (*columns, layout.vpar)
+    if layout.rhon is not None:
+        columns = (*columns, layout.rhon)
     fields = reference.values[..., columns]
     return _relative(norm(actual.values[..., columns] - fields), norm(fields))
 
@@ -84,13 +85,12 @@ def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> Ph
         common = replace(actual, x=reference.x, size=reference.size)
     magnetic = magnetic_comparison(common, reference)
     fits = tuple(magnetic.modes.values())
+    layout = reference.layout
     fields = _field_errors(actual, reference)
-    n_thermal = len(
-        thermal_indices(reference.model, len(reference.fields), neutrals=reference.neutrals)
-    )
+    n_thermal = len(layout.thermal_indices)
     extra = iter(fields[n_thermal:])
-    parallel_error = float(next(extra)) if "vpar" in reference.fields else None
-    neutral_error = float(next(extra)) if reference.neutrals else None
+    parallel_error = float(next(extra)) if layout.vpar is not None else None
+    neutral_error = float(next(extra)) if layout.rhon is not None else None
     return PhysicsSample(
         float(actual.t_now),
         (0, *magnetic.modes),

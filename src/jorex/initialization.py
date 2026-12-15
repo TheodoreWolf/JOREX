@@ -21,6 +21,7 @@ from .eqdsk import GEQDSK, read_eqdsk
 from .equilibrium import _axis_location
 from .fourier import validate_spectrum
 from .kink import _table
+from .layout import SUPPORTED_MODELS, FieldLayout
 from .mesh import (
     CubicMesh,
     GridSpacing,
@@ -33,7 +34,7 @@ from .mesh import (
 from .namelist import _array, _group, _integer, _logical, _real, load_namelist
 from .ordered_inputs import _basis, _quadrature
 from .profiles import EquilibriumProfiles
-from .restart import MODEL_FIELDS, Restart
+from .restart import Restart
 
 _locate_axis = jax.jit(_axis_location)
 
@@ -417,22 +418,20 @@ def initial_state(
     angle, preserving the relative phase between fields in each mode.
     """
     validate_spectrum(n_tor, n_plane, n_period)
-    restart_model = model
-    if model == 600:
-        model = 303 if equilibrium.profiles.electron_temperature is None else 401
-    if model == 750 and equilibrium.profiles.electron_temperature is None:
-        model = 710
-    if model not in MODEL_FIELDS or not np.isfinite(tstep) or tstep <= 0:
+    if model not in SUPPORTED_MODELS or not np.isfinite(tstep) or tstep <= 0:
         raise ValueError(
             "Expected Model 199, 303, 401, 600, 710 or 750 and a finite positive timestep"
         )
-    if neutrals and restart_model != 750:
-        raise ValueError("Fluid neutrals require Model 750")
-    fields = MODEL_FIELDS[model] + (("rhon",) if neutrals else ())
+    electron = equilibrium.profiles.electron_temperature
+    two_temp = (electron is not None) if model in (600, 750) else None
+    layout = FieldLayout.for_model(model, two_temperature=two_temp, neutrals=neutrals)
+    if layout.two_temperature != (electron is not None):
+        raise ValueError("Field layout and separate ion and electron temperature profiles disagree")
+    fields = layout.fields
     if seeds is None:
         if amplitudes is None:
-            amplitudes = 1.0e-10 if model == 199 else 1.0e-12
-        seeds = {"A3" if model in (710, 750) else "w": amplitudes}
+            amplitudes = 1.0e-10 if layout.model == 199 else 1.0e-12
+        seeds = {"A3" if layout.full_mhd else "w": amplitudes}
     elif amplitudes is not None:
         raise ValueError("Choose either amplitudes or field-specific seeds")
     if random_seed is not None:
@@ -442,7 +441,7 @@ def initial_state(
     slots = {}
     for name, spectrum in seeds.items():
         if name not in fields:
-            raise ValueError(f"Unknown Model {model} seed field {name}")
+            raise ValueError(f"Unknown Model {layout.model} seed field {name}")
         a = np.broadcast_to(np.asarray(spectrum, dtype=float), (n_tor - 1,))
         if not np.isfinite(a).all():
             raise ValueError("Expected finite perturbation amplitudes")
@@ -452,30 +451,24 @@ def initial_state(
         slots[name] = a
     mesh = equilibrium.mesh
     fe = _Elements(mesh)
-    values = np.zeros((len(mesh.x), n_tor, 4, len(fields)))
+    values = np.zeros((len(mesh.x), n_tor, 4, layout.n_fields))
     values[:, 0, :, 0] = equilibrium.psi
-    electron = equilibrium.profiles.electron_temperature
-    if (model in (401, 750)) != (electron is not None):
-        raise ValueError("Field layout and separate ion and electron temperature profiles disagree")
     if electron is not None:
-        values[:, 0, :, MODEL_FIELDS[model].index("Te")] = _profile_field(equilibrium, electron)
-    if model in (303, 401) and equilibrium.profiles.rotation is not None:
-        values[:, 0, :, 6] = _rotation_field(equilibrium, normalized_velocity_profile)
-    first_thermal = MODEL_FIELDS[model].index("rho")
-    values[:, 0, :, first_thermal] = _profile_field(equilibrium, equilibrium.profiles.density)
-    values[:, 0, :, first_thermal + 1] = _profile_field(
-        equilibrium, equilibrium.profiles.temperature
-    )
+        values[:, 0, :, layout.te] = _profile_field(equilibrium, electron)
+    if layout.vpar is not None and equilibrium.profiles.rotation is not None:
+        values[:, 0, :, layout.vpar] = _rotation_field(equilibrium, normalized_velocity_profile)
+    values[:, 0, :, layout.rho] = _profile_field(equilibrium, equilibrium.profiles.density)
+    values[:, 0, :, layout.ti] = _profile_field(equilibrium, equilibrium.profiles.temperature)
     width = equilibrium.width
     s = (equilibrium.psi[:, 0] - equilibrium.axis_flux) / width
     seed = equilibrium.psi * ((1 - 2 * s) / width)[:, None]
     seed[:, 0] = s * (1 - s)
     for name, amplitude in slots.items():
         values[:, 1:, :, fields.index(name)] = seed[:, None] * amplitude[None, :, None]
-    if model in (199, 303, 401):
+    if not layout.full_mhd:
         values[:, 0, :, 2] = equilibrium.current
         fprof = None
-        if model == 199 and "u" not in slots and np.any(slots.get("w", 0.0)):
+        if layout.model == 199 and "u" not in slots and np.any(slots.get("w", 0.0)):
             # JOREK solves the scalar Poisson problem ∇²u = w with the
             # cylindrical volume factor R. All slots share the seed shape.
             weight = fe.r * fe.area
@@ -500,8 +493,8 @@ def initial_state(
         t_now=0.0,
         tstep=tstep,
         index_now=0,
-        model=restart_model,
-        neutrals=neutrals,
+        model=layout.model,
+        neutrals=layout.neutrals,
         fprof_eq=fprof,
     )
 

@@ -1,0 +1,199 @@
+"""Explicit JOREK model field layouts and shared configuration helpers."""
+
+import math
+from dataclasses import dataclass
+
+import jax
+
+FIELDS = ("psi", "u", "zj", "w", "rho", "T")
+FULL_FIELDS = ("A3", "AR", "AZ", "uR", "uZ", "up", "rho", "T")
+MODEL_FIELDS = {
+    199: FIELDS,
+    303: (*FIELDS, "vpar"),
+    401: (*FIELDS[:5], "Ti", "vpar", "Te"),
+    710: FULL_FIELDS,
+    750: (*FULL_FIELDS[:7], "Ti", "Te"),
+}
+SUPPORTED_MODELS = (199, 303, 401, 600, 710, 750)
+VALID_FIELD_COUNTS = (6, 7, 8, 9, 10)
+
+
+def is_jax_value(value) -> bool:
+    """Return True for a JAX array or tracer."""
+    return isinstance(value, (jax.Array, jax.core.Tracer))
+
+
+def is_active(value) -> bool:
+    """True when value is a JAX array/tracer (may vary dynamically) or nonzero scalar."""
+    if is_jax_value(value):
+        return True
+    return bool(value)
+
+
+def check_bool(value, name: str) -> None:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be boolean")
+
+
+def check_real(value, name: str, *, positive: bool = False, nonnegative: bool = False) -> None:
+    if is_jax_value(value):
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"Expected a finite {name}")
+    if positive and value <= 0:
+        raise ValueError(f"Expected a positive {name}")
+    if nonnegative and value < 0:
+        raise ValueError(f"Expected nonnegative {name}")
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True)
+class FieldLayout:
+    """Explicit field ordering and role indices for a JOREK model build."""
+
+    model: int
+    fields: tuple[str, ...]
+    full_mhd: bool
+    two_temperature: bool
+    neutrals: bool
+
+    @property
+    def n_fields(self) -> int:
+        return len(self.fields)
+
+    @property
+    def modular(self) -> bool:
+        return self.model in (600, 750)
+
+    @property
+    def has_parallel(self) -> bool:
+        return "vpar" in self.fields
+
+    @property
+    def layout_model(self) -> int:
+        """Canonical base layout ID without extra species (199, 303, 401, 710, 750)."""
+        if self.full_mhd:
+            return 750 if self.two_temperature else 710
+        if self.two_temperature:
+            return 401
+        return 303 if self.has_parallel else 199
+
+    @property
+    def rho(self) -> int:
+        return self.fields.index("rho")
+
+    @property
+    def ti(self) -> int:
+        return self.fields.index("Ti" if self.two_temperature else "T")
+
+    @property
+    def te(self) -> int:
+        return self.fields.index("Te" if self.two_temperature else "T")
+
+    @property
+    def vpar(self) -> int | None:
+        return self.fields.index("vpar") if "vpar" in self.fields else None
+
+    @property
+    def rhon(self) -> int | None:
+        return self.fields.index("rhon") if "rhon" in self.fields else None
+
+    @property
+    def thermal_indices(self) -> tuple[int, ...]:
+        return tuple(i for i, name in enumerate(self.fields) if name in ("rho", "T", "Ti", "Te"))
+
+    @property
+    def supported_profiles(self) -> frozenset[str]:
+        """Normalized-flux profile table keys supported by this model build."""
+        keys = {"rho", "ffprime", "d_perp", "neo", "rot"}
+        keys.update(
+            {"ti", "te", "zk_i_perp", "zk_e_perp"} if self.two_temperature else {"t", "zk_perp"}
+        )
+        if self.full_mhd:
+            keys.add("fprofile")
+        if self.model == 600:
+            keys.add("v_pinch")
+        return frozenset(keys)
+
+    @classmethod
+    def for_model(
+        cls, model: int, *, two_temperature: bool | None = None, neutrals: bool = False
+    ) -> "FieldLayout":
+        """Construct the field layout from a JOREK model ID and build switches."""
+        if model not in SUPPORTED_MODELS:
+            raise ValueError(f"Unsupported jorek_model={model}")
+        if not isinstance(neutrals, bool):
+            raise TypeError("neutrals must be boolean")
+        if neutrals and model != 750:
+            raise ValueError("Fluid neutrals require Model 750")
+        modular = model in (600, 750)
+        if two_temperature is None:
+            two_temperature = model in (401, 750)
+        elif not isinstance(two_temperature, bool):
+            raise TypeError("two_temperature must be boolean")
+        elif not modular and two_temperature != (model == 401):
+            raise ValueError("two_temperature selects the Model 600 or 750 build only")
+        full_mhd = model in (710, 750)
+        if full_mhd:
+            base = MODEL_FIELDS[750 if two_temperature else 710]
+        elif two_temperature:
+            base = MODEL_FIELDS[401]
+        elif model in (303, 600):
+            base = MODEL_FIELDS[303]
+        else:
+            base = MODEL_FIELDS[199]
+        fields = base + (("rhon",) if neutrals else ())
+        return cls(
+            model=model,
+            fields=fields,
+            full_mhd=full_mhd,
+            two_temperature=two_temperature,
+            neutrals=neutrals,
+        )
+
+    @classmethod
+    def from_width(cls, model: int, n_var: int | None, *, neutrals: bool | None = None):
+        """Infer a layout from JOREK's recorded model number and variable count.
+
+        Modular restarts omit build switches. When neutrals is None, a ten-field
+        Model 750 state unambiguously selects Ti, Te and rhon.
+        """
+        if neutrals is None:
+            neutrals = model == 750 and n_var == 10
+        elif not isinstance(neutrals, bool):
+            raise TypeError("neutrals must be boolean")
+        if neutrals and model != 750:
+            raise ValueError("Fluid neutrals require Model 750")
+        plasma_vars = None if n_var is None else n_var - int(neutrals)
+        if model == 600:
+            if plasma_vars not in (7, 8):
+                raise ValueError("Model 600 requires 7 fields or 8 with separate Ti and Te")
+            return cls.for_model(600, two_temperature=plasma_vars == 8, neutrals=False)
+        if model == 750:
+            if plasma_vars not in (8, 9):
+                raise ValueError("Model 750 requires 8 plasma fields or 9 with separate Ti and Te")
+            return cls.for_model(750, two_temperature=plasma_vars == 9, neutrals=neutrals)
+        if model not in MODEL_FIELDS:
+            raise ValueError(f"Unsupported jorek_model={model}")
+        return cls.for_model(model, two_temperature=model == 401, neutrals=False)
+
+    @classmethod
+    def from_physics(cls, physics) -> "FieldLayout":
+        """Derive the exact layout from a ReducedMHD or FullMHD configuration."""
+        return cls.for_model(
+            physics.model,
+            two_temperature=physics.two_temperature is not None,
+            neutrals=getattr(physics, "neutrals", None) is not None,
+        )
+
+
+def field_layout(model: int, n_var: int | None, *, neutrals: bool | None = None) -> int:
+    """Return the canonical base layout model ID (199, 303, 401, 710, 750)."""
+    return FieldLayout.from_width(model, n_var, neutrals=neutrals).layout_model
+
+
+def thermal_indices(
+    model: int, n_var: int | None = None, *, neutrals: bool | None = None
+) -> tuple[int, ...]:
+    """Positions of rho and all temperatures. Models 401 and 710 both have eight fields."""
+    return FieldLayout.from_width(model, n_var, neutrals=neutrals).thermal_indices

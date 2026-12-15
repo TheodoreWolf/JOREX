@@ -18,6 +18,8 @@ from .bootstrap import Bootstrap, _bootstrap_delta
 from .elements import cubic_basis, fourier_basis, gauss4
 from .fourier import combine, synthesize, validate_spectrum
 from .interpolation import interpolate
+from .layout import FieldLayout
+from .layout import is_jax_value as _is_jax_value
 from .modular import ModularPoint, ModularTransport, modular_coefficients
 from .profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from .sources import sources, validate_gaussians
@@ -72,10 +74,6 @@ _REDUCED_STATIC_FIELDS = (
     "heat_diffusivity",
     "bootstrap",
 )
-
-
-def _is_jax_value(value) -> bool:
-    return isinstance(value, (jax.Array, jax.core.Tracer))
 
 
 @jax.tree_util.register_dataclass
@@ -205,8 +203,12 @@ class ReducedMHD:
     modular: ModularTransport | None = None
 
     @property
+    def layout(self) -> FieldLayout:
+        return FieldLayout.from_physics(self)
+
+    @property
     def n_fields(self):
-        return 6 + int(self.parallel is not None) + int(self.two_temperature is not None)
+        return self.layout.n_fields
 
     @property
     def model(self):

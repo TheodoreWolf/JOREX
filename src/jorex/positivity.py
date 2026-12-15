@@ -5,7 +5,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .restart import Restart, thermal_indices
+from .restart import Restart
 
 
 @dataclass(frozen=True)
@@ -181,7 +181,7 @@ def positive_bounds(state: Restart) -> PositiveBounds:
         or state.values.shape[-1] != len(state.fields)
     ):
         raise ValueError("Positivity requires a mean and matching complete cosine/sine pairs")
-    indices = thermal_indices(state.model, len(state.fields), neutrals=state.neutrals)
+    indices = state.layout.thermal_indices
     values = state.values[..., indices]
     if (
         values.dtype != np.float64

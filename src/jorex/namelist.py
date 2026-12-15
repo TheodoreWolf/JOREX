@@ -10,6 +10,7 @@ import numpy as np
 
 from .bootstrap import Bootstrap
 from .eqdsk import GEQDSK, read_eqdsk
+from .layout import SUPPORTED_MODELS, FieldLayout
 from .model199 import ParallelFlow, ReducedMHD
 from .model710 import FullMHD
 from .modular import FullTransport, ModularTransport
@@ -265,7 +266,7 @@ def read_profile_files(path):
     return _tables(_group(path), Path(path).parent)
 
 
-def _equilibrium(nml, tables, model):
+def _equilibrium(nml, tables, layout: FieldLayout):
     def profile(name, core, edge, slope):
         core = _real(nml.pop(name + "_0", core), name + "_0")
         edge = _real(nml.pop(name + "_1", edge), name + "_1")
@@ -283,7 +284,7 @@ def _equilibrium(nml, tables, model):
     edge = _real(nml.pop("v_1", 0.0), "V_1")
     coef = _array(nml, "v_coef", (0.0, 0.0, 0.0, 0.1, 1.0))
     if "rot" in tables or abs(core) >= 1.0e-19:
-        if model == 199:
+        if layout.model == 199:
             raise ValueError("Model 199 has no parallel or toroidal velocity")
         rotation = FluxProfile(core, edge, coef, table=tables.get("rot"))
     fprofile = tables.get("fprofile")
@@ -297,22 +298,24 @@ def _equilibrium(nml, tables, model):
     return EquilibriumProfiles(
         _real(nml.pop("f0", default_field), "F0"),
         profile("rho", 1.0, 1.0, 0.0),
-        profile("ti", 5e-7, 5e-9, -1.0) if model in (401, 750) else profile("t", 1e-6, 1e-8, -1.0),
+        profile("ti", 5e-7, 5e-9, -1.0)
+        if layout.two_temperature
+        else profile("t", 1e-6, 1e-8, -1.0),
         profile("ff", 1.0, 0.0, -1.0),
-        profile("te", 5e-7, 5e-9, -1.0) if model in (401, 750) else None,
+        profile("te", 5e-7, 5e-9, -1.0) if layout.two_temperature else None,
         rotation,
         fprofile,
     )
 
 
-def _diffusivity(nml, tables, name, model):
+def _diffusivity(nml, tables, name, layout: FieldLayout):
     vals = _array(nml, name, (1.0e-5, 0.0, 0.0, 99.0, 99.0, 0.0))
     table = tables.get(name)
     if table is not None:
         return vals[0], Diffusivity(table=table)
     if not vals[1]:
         return vals[0], None
-    return vals[0], Diffusivity(*vals[1:5], vals[5] if model in (710, 750) else 0.0)
+    return vals[0], Diffusivity(*vals[1:5], vals[5] if layout.full_mhd else 0.0)
 
 
 def _gaussians(nml, name):
@@ -324,16 +327,13 @@ def _gaussians(nml, name):
 
 def _physics(
     nml,
-    model,
+    layout: FieldLayout,
     tables,
     central_density,
     central_mass,
     eqdsk,
     eqdsk_edge,
     ion_fraction,
-    *,
-    modular=False,
-    neutrals=False,
 ):
     def real(name, default):
         return _real(nml.pop(name, default), name)
@@ -348,35 +348,37 @@ def _physics(
     if scheme not in schemes:
         raise ValueError(f"Unsupported time_evol_scheme {scheme!r}")
     theta, zeta = schemes[scheme]
-    p = _equilibrium(nml, tables, model)
+    p = _equilibrium(nml, tables, layout)
     bootstrap = None
     if _logical(nml, "bootstrap"):
-        if model not in (303, 401, 710):
-            raise ValueError(f"Unsupported bootstrap in Model {model}")
+        if layout.layout_model not in (303, 401, 710):
+            raise ValueError(f"Unsupported bootstrap in Model {layout.model}")
         bootstrap = Bootstrap(central_density, real("bootstrap_psin_cutoff", 0.9995), jorek=True)
     if eqdsk is not None:
         if p.fprofile is not None:
             raise ValueError("Choose either an EQDSK or Fprofile_file for the magnetic field")
         if not isinstance(eqdsk, GEQDSK):
             eqdsk = read_eqdsk(eqdsk)
-        if ion_fraction is not None and model not in (401, 750):
+        if ion_fraction is not None and not layout.two_temperature:
             raise ValueError("An ion fraction applies only to a two-temperature model")
-        if model in (401, 750) and ion_fraction is None:
+        if layout.two_temperature and ion_fraction is None:
             ion_fraction = 0.5
         p = eqdsk.closed_profiles(
             edge=eqdsk_edge, density=p.density, ion_fraction=ion_fraction, rotation=p.rotation
         )
     elif ion_fraction is not None or eqdsk_edge != 0.98:
         raise ValueError("Choose an EQDSK file before setting its flux edge or ion fraction")
-    d, d_shape = _diffusivity(nml, tables, "d_perp", model)
-    k, k_shape = (0.0, None) if model in (401, 750) else _diffusivity(nml, tables, "zk_perp", model)
+    d, d_shape = _diffusivity(nml, tables, "d_perp", layout)
+    k, k_shape = (
+        (0.0, None) if layout.two_temperature else _diffusivity(nml, tables, "zk_perp", layout)
+    )
     split = None
-    if model in (401, 750):
+    if layout.two_temperature:
         centers = _array(nml, "heatsource_gauss_psin", (0.9,) * 5)
         widths = _array(nml, "heatsource_gauss_sig", (0.1,) * 5)
 
         def species(label, profile):
-            base, shape = _diffusivity(nml, tables, f"zk_{label}_perp", model)
+            base, shape = _diffusivity(nml, tables, f"zk_{label}_perp", layout)
             amps = _array(nml, f"heatsource_gauss_{label}", (0.0,) * 5)
             peaks = tuple(v for v in zip(amps, centers, widths, strict=True) if v[0])
             return SpeciesHeat(
@@ -399,12 +401,12 @@ def _physics(
     visc_temp = _logical(nml, "visco_t_dependent", True)
     k_temp = _logical(nml, "zkpar_t_dependent", True)
     k_max = real("zk_par_max", 1.0e20)
-    k_parallel = 0.0 if model in (401, 750) else real("zk_par", 1.0)
+    k_parallel = 0.0 if layout.two_temperature else real("zk_par", 1.0)
     d_parallel = real("d_par", 0.0)
     linear = _logical(nml, "linear_run") | _logical(nml, "keep_n0_const")
     neo = None
     if _logical(nml, "neo"):
-        if model == 199:
+        if layout.model == 199:
             raise ValueError("Model 199 does not include neoclassical friction")
         neo = Neoclassical(
             real("amu_neo_const", 0.0), real("aki_neo_const", 0.0), tables.get("neo")
@@ -428,21 +430,21 @@ def _physics(
         "linear_run": linear,
         "fix_axis_nodes": _logical(nml, "fix_axis_nodes"),
         "particles": real("particlesource", 1.0e-5),
-        "heat": 0.0 if model in (401, 750) else real("heatsource", 1.0e-7),
+        "heat": 0.0 if layout.two_temperature else real("heatsource", 1.0e-7),
         "edge_particles": real("edgeparticlesource", 0.0),
-        "particle_center": real("particlesource_psin", 100.0 if model in (199, 303, 401) else 1.0),
+        "particle_center": real("particlesource_psin", 100.0 if not layout.full_mhd else 1.0),
         "particle_width": real("particlesource_sig", 0.1),
         "heat_center": real("heatsource_psin", 1.0),
         "heat_width": real("heatsource_sig", 0.1),
         "edge_center": real("edgeparticlesource_psin", 0.98),
         "edge_width": real("edgeparticlesource_sig", 0.01),
         "particle_gaussians": _gaussians(nml, "particlesource_gauss"),
-        "heat_gaussians": () if model in (401, 750) else _gaussians(nml, "heatsource_gauss"),
+        "heat_gaussians": () if layout.two_temperature else _gaussians(nml, "heatsource_gauss"),
     }
-    if model in (199, 303, 401):
+    if not layout.full_mhd:
         parallel = None
-        if model in (303, 401):
-            tg = _array(nml, "tgnum", (0.0,) * (7 if model == 303 else 8))
+        if layout.has_parallel:
+            tg = _array(nml, "tgnum", (0.0,) * layout.n_fields)
             parallel = ParallelFlow(
                 tgnum=tg if any(tg) else None,
                 visco_par=real("visco_par", 1.0e-5),
@@ -459,7 +461,7 @@ def _physics(
                 corr_neg_dens_coef=_array(nml, "corr_neg_dens_coef", (0.5, 0.5)),
             )
         extra = None
-        if modular:
+        if layout.modular:
             extra = ModularTransport(
                 central_density=central_density,
                 v_pinch_gauss=real("v_pinch_gauss", 0.0),
@@ -495,7 +497,7 @@ def _physics(
             corr_neg_temp_coef=_array(nml, "corr_neg_temp_coef", (0.5, 0.5)),
         )
     settings = None
-    if modular:
+    if layout.modular:
         # In the pinned 750 source the sign is reversed in both the
         # force and the matrix. The Python coefficient is a magnitude.
         growing = common["eta_num"] > 0.0
@@ -519,7 +521,7 @@ def _physics(
             zk_e_perp_num=real("zk_e_perp_num", 0.0),
         )
     gas = None
-    if neutrals:
+    if layout.neutrals:
         gas = FluidNeutrals(
             d_neutral_x=real("d_neutral_x", 1.0e-5),
             d_neutral_y=real("d_neutral_y", 1.0e-5),
@@ -534,7 +536,7 @@ def _physics(
         modular=settings,
         two_temperature=split,
         # Avoid the single-temperature 750 radial-advection matrix error.
-        jorek_linearization=not (modular and split is None),
+        jorek_linearization=not (layout.modular and not layout.two_temperature),
         bootstrap=bootstrap,
         profile=p,
         viscosity=visc,
@@ -553,6 +555,41 @@ def _physics(
         d_perp_num=real("d_perp_num", 0.0),
         k_perp_num=real("zk_perp_num", 0.0),
     )
+
+
+def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout:
+    if model not in SUPPORTED_MODELS or nml.pop("jorek_model", model) != model:
+        raise ValueError("Expected matching Model 199, 303, 401, 600, 710 or 750")
+    modular = model in (600, 750)
+    selected = _logical(nml, "with_neutrals") if "with_neutrals" in nml else None
+    if neutrals is None:
+        neutrals = selected if selected is not None else (state.neutrals if state else False)
+    if not isinstance(neutrals, bool):
+        raise TypeError("neutrals must be boolean")
+    if selected is not None and selected != neutrals:
+        raise ValueError("Conflicting neutral settings")
+    if neutrals and model != 750:
+        raise ValueError(f"Unsupported Model {model} build option with_neutrals")
+    if state and state.neutrals != neutrals:
+        raise ValueError("Neutral layout disagrees with restart")
+    if modular:
+        for key in ("with_impurities", "with_runaways", "with_refluid", "with_re"):
+            if _logical(nml, key):
+                raise ValueError(f"Unsupported Model {model} build option {key}")
+        species_keys = any(k.startswith(("ti_", "te_", "zk_i_", "zk_e_")) for k in nml)
+        if two_temperature is None:
+            two_temperature = state.layout.two_temperature if state else species_keys
+        if not isinstance(two_temperature, bool):
+            raise TypeError("two_temperature must be boolean")
+        if state and two_temperature != state.layout.two_temperature:
+            raise ValueError("Modular temperature layout disagrees with restart")
+        if (species_keys and not two_temperature) or (
+            two_temperature and "t_0" in nml and not species_keys
+        ):
+            raise ValueError("Modular temperature profiles disagree with the field layout")
+    elif two_temperature is not None:
+        raise ValueError("two_temperature selects the Model 600 or 750 build only")
+    return FieldLayout.for_model(model, two_temperature=two_temperature, neutrals=neutrals)
 
 
 def load_namelist(
@@ -577,45 +614,7 @@ def load_namelist(
     """
     nml = _group(path)
     state = model if isinstance(model, Restart) else None
-    model = state.model if state else model
-    if model not in (199, 303, 401, 600, 710, 750) or nml.pop("jorek_model", model) != model:
-        raise ValueError("Expected matching Model 199, 303, 401, 600, 710 or 750")
-    modular = model in (600, 750)
-    reduced_modular = model == 600
-    selected = _logical(nml, "with_neutrals") if "with_neutrals" in nml else None
-    if neutrals is None:
-        neutrals = selected if selected is not None else (state.neutrals if state else False)
-    if not isinstance(neutrals, bool):
-        raise TypeError("neutrals must be boolean")
-    if selected is not None and selected != neutrals:
-        raise ValueError("Conflicting neutral settings")
-    if neutrals and model != 750:
-        raise ValueError(f"Unsupported Model {model} build option with_neutrals")
-    if state and state.neutrals != neutrals:
-        raise ValueError("Neutral layout disagrees with restart")
-    if modular:
-        # Ti/Te is a JOREK build choice. Check both the restart width and
-        # input profiles before using the matching reduced field layout.
-        for key in ("with_impurities", "with_runaways", "with_refluid", "with_re"):
-            if _logical(nml, key):
-                raise ValueError(f"Unsupported Model {model} build option {key}")
-        species_keys = any(k.startswith(("ti_", "te_", "zk_i_", "zk_e_")) for k in nml)
-        if two_temperature is None:
-            two_temperature = state.layout_model in (401, 750) if state else species_keys
-        if not isinstance(two_temperature, bool):
-            raise TypeError("two_temperature must be boolean")
-        if reduced_modular:
-            model = 401 if two_temperature else 303
-        else:
-            model = 750 if two_temperature else 710
-        if state and model != state.layout_model:
-            raise ValueError("Modular temperature layout disagrees with restart")
-        if (species_keys and not two_temperature) or (
-            two_temperature and "t_0" in nml and not species_keys
-        ):
-            raise ValueError("Modular temperature profiles disagree with the field layout")
-    elif two_temperature is not None:
-        raise ValueError("two_temperature selects the Model 600 or 750 build only")
+    layout = _resolve_layout(nml, state.model if state else model, state, two_temperature, neutrals)
     specified = nml.get("n_tor", state.n_tor if state else None)
     if n_tor is not None and specified is not None and n_tor != specified:
         raise ValueError("n_tor disagrees with the requested spectrum")
@@ -646,14 +645,14 @@ def load_namelist(
         if _logical(nml, name):
             raise ValueError(f"Unsupported enabled JOREK option {name}")
     for name in (
-        *(("visco_heating", "visco_par_heating", "v_pinch_gauss") if not reduced_modular else ()),
-        *(("tgnum",) if model not in (303, 401) else ()),
+        *(("visco_heating", "visco_par_heating", "v_pinch_gauss") if layout.model != 600 else ()),
+        *(("tgnum",) if layout.full_mhd or not layout.has_parallel else ()),
         "v_pinch",
-        *(("d_perp_num", "zk_perp_num") if model == 199 else ()),
-        *(("tauic",) if model == 199 else ()),
+        *(("d_perp_num", "zk_perp_num") if layout.model == 199 else ()),
+        *(("tauic",) if layout.model == 199 else ()),
     ):
         if any(_real(v, name) for v in _numbers(nml.pop(name, 0))):
-            raise ValueError(f"Unsupported nonzero {name} in Model {model}")
+            raise ValueError(f"Unsupported nonzero {name} in Model {layout.model}")
     blocks = _schedule(nml)
     families = _families(nml, n_tor)
     rmp = _rmp(nml, Path(path).parent, n_tor, state)
@@ -662,19 +661,11 @@ def load_namelist(
             raise ValueError("Pass a restart or n_tor for a coupled mode solve")
         families = ModeFamilies.coupled(n_tor)
     tables = _tables(nml, Path(path).parent)
-    supported = {"rho", "ffprime", "d_perp", "neo", "rot"}
-    supported.update(
-        {"ti", "te", "zk_i_perp", "zk_e_perp"} if model in (401, 750) else {"t", "zk_perp"}
-    )
-    if model in (710, 750):
-        supported.add("fprofile")
-    if reduced_modular:
-        supported.add("v_pinch")
-    unsupported = tables.keys() - supported
+    unsupported = tables.keys() - layout.supported_profiles
     if unsupported:
         names = ", ".join(sorted(k + "_file" for k in unsupported))
         raise ValueError(
-            f"Model {model} cannot evolve {names}. Use read_profile_files to inspect them"
+            f"Model {layout.model} cannot evolve {names}. Use read_profile_files to inspect them"
         )
     central_density = _real(nml.pop("central_density", 1.0), "central_density")
     central_mass = _real(nml.pop("central_mass", 2.01410177811), "central_mass")
@@ -685,15 +676,13 @@ def load_namelist(
         raise ValueError("central_density and central_mass must be positive")
     physics = _physics(
         nml,
-        model,
+        layout,
         tables,
         central_density,
         central_mass,
         eqdsk,
         eqdsk_edge,
         ion_fraction,
-        modular=modular,
-        neutrals=neutrals,
     )
     rtol = _real(nml.pop("gmres_tol", 1.0e-8), "gmres_tol")
     if not 0 < rtol < 1:

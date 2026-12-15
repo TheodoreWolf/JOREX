@@ -13,6 +13,7 @@ import numpy as np
 from scipy.sparse import bsr_matrix
 
 from .assembly import _batches, _layout
+from .layout import FieldLayout
 
 
 @dataclass(frozen=True)
@@ -283,7 +284,7 @@ def assemble_chunked(
 
 @dataclass(frozen=True)
 class _DevicePlan:
-    fields: tuple[str, ...]
+    layout_spec: FieldLayout
     n_tor: int
     linear_run: bool
     fix_axis_nodes: bool
@@ -309,7 +310,7 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
     axis_zeros = state.size[:, :, 2:] == 0
     for idx, plan in enumerate(_PLAN_CACHE):
         if (
-            plan.fields == state.fields
+            plan.layout_spec == state.layout
             and plan.n_tor == state.n_tor
             and plan.linear_run == linear_run
             and plan.fix_axis_nodes == fix_axis_nodes
@@ -323,7 +324,7 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
                 bg = _groups(plan.layout.slots)
                 rg = _groups(plan.layout.ids)
                 plan = _DevicePlan(
-                    plan.fields,
+                    plan.layout_spec,
                     plan.n_tor,
                     plan.linear_run,
                     plan.fix_axis_nodes,
@@ -349,7 +350,7 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
         bg = jax.device_put(_groups(layout.slots))
         rg = jax.device_put(_groups(layout.ids))
     plan = _DevicePlan(
-        state.fields,
+        state.layout,
         state.n_tor,
         linear_run,
         fix_axis_nodes,

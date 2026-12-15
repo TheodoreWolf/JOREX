@@ -140,8 +140,8 @@ def _sample(state, cells, uv, phi, f0, flux_range=None):
             velocity = np.stack(
                 (-radius * fz[:, 1], radius * fr[:, 1], np.zeros_like(radius)), axis=1
             )
-            if "vpar" in state.fields:
-                velocity += value[:, 6, None] * b
+            if state.layout.vpar is not None:
+                velocity += value[:, state.layout.vpar, None] * b
         result.append((p, value, b, velocity))
     rz, values, magnetic, velocity = (np.concatenate(a) for a in zip(*result, strict=True))
     norm = (values[:, 0] - axis) / (bound - axis)

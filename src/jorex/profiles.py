@@ -6,7 +6,7 @@ drive. Keep those two operations distinct, including on nonuniform meshes.
 """
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -280,7 +280,7 @@ class Diffusivity:
         return base * (1 - self.fraction + self.fraction * a) + self.outer * self.fraction * b
 
 
-@jax.tree_util.register_dataclass
+@jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class Neoclassical:
     """Poloidal friction coefficient and target-flow coefficient on closed surfaces.
@@ -292,9 +292,18 @@ class Neoclassical:
 
     amu: float = 0.0
     aki: float = 0.0
-    table: tuple[NumericalProfile, NumericalProfile] | None = field(
-        default=None, metadata={"static": True}
-    )
+    table: tuple[NumericalProfile, NumericalProfile] | None = None
+
+    def tree_flatten(self):
+        return (self.amu, self.aki), self.table
+
+    @classmethod
+    def tree_unflatten(cls, aux_data, children):
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "amu", children[0])
+        object.__setattr__(obj, "aki", children[1])
+        object.__setattr__(obj, "table", aux_data)
+        return obj
 
     def __post_init__(self):
         for name in ("amu", "aki"):

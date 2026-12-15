@@ -1,12 +1,12 @@
 """Pure-plasma transport for the modular JOREK models."""
 
-import math
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
+from .layout import check_bool, check_real
 from .profiles import NumericalProfile
 from .transport import corr_neg_temp
 from .two_temperature import _CHARGE, _MU_ZERO
@@ -36,29 +36,15 @@ class ModularTransport:
 
     def validate(self):
         for k in ("eta_coul_log_dep", "visco_old_setup"):
-            if not isinstance(getattr(self, k), bool):
-                raise TypeError(f"{k} must be boolean")
+            check_bool(getattr(self, k), k)
         if self.pinch_table is not None and not isinstance(self.pinch_table, NumericalProfile):
             raise TypeError("Expected a normalized-flux profile for the pinch")
-        for k in (
-            "central_density",
-            "v_pinch_gauss",
-            "v_pinch_psin",
-            "v_pinch_sig",
-            "visco_heating",
-            "visco_par_heating",
-            "t_min",
-            "t_max_visco",
-        ):
-            x = getattr(self, k)
-            if isinstance(x, (jax.Array, jax.core.Tracer)):
-                continue
-            if not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x):
-                raise ValueError(f"Expected a finite {k}")
-            if k in ("central_density", "v_pinch_sig", "t_min", "t_max_visco") and x <= 0:
-                raise ValueError(f"Expected a positive {k}")
-            if k in ("visco_heating", "visco_par_heating") and x < 0:
-                raise ValueError(f"Expected nonnegative {k}")
+        for k in ("central_density", "v_pinch_sig", "t_min", "t_max_visco"):
+            check_real(getattr(self, k), k, positive=True)
+        for k in ("visco_heating", "visco_par_heating"):
+            check_real(getattr(self, k), k, nonnegative=True)
+        for k in ("v_pinch_gauss", "v_pinch_psin"):
+            check_real(getattr(self, k), k)
 
     def pinch(self, normalized, width):
         if self.pinch_table is None:
@@ -191,24 +177,11 @@ class FullTransport:
 
     def validate(self):
         for key in ("eta_coul_log_dep", "jorek_hyper_resistivity"):
-            if not isinstance(getattr(self, key), bool):
-                raise TypeError(f"{key} must be boolean")
-        for k in (
-            "central_density",
-            "central_mass",
-            "t_min",
-            "t_max_visco",
-            "t_max_eta_ohm",
-            "zk_i_perp_num",
-            "zk_e_perp_num",
-        ):
-            x = getattr(self, k)
-            if isinstance(x, (jax.Array, jax.core.Tracer)):
-                continue
-            if not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x):
-                raise ValueError(f"Expected a finite {k}")
-            if x < 0.0 or (x == 0.0 and not k.endswith("_num")):
-                raise ValueError(f"Invalid {k}")
+            check_bool(getattr(self, key), key)
+        for k in ("central_density", "central_mass", "t_min", "t_max_visco", "t_max_eta_ohm"):
+            check_real(getattr(self, k), k, positive=True)
+        for k in ("zk_i_perp_num", "zk_e_perp_num"):
+            check_real(getattr(self, k), k, nonnegative=True)
 
 
 def full_resistivity(temp, density, physics, coefficient, *, ohmic=False, background=None):

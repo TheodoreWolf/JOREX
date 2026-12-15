@@ -169,11 +169,7 @@ def _parameters(state, physics, config):
         else:
             raise ValueError("Supply the physics or RunConfiguration for JOREK output")
     full = isinstance(physics, FullMHD)
-    if (
-        physics.model != state.model
-        or physics.n_fields != len(state.fields)
-        or (full and (physics.neutrals is not None) != state.neutrals)
-    ):
+    if physics.layout != state.layout:
         raise ValueError("Output physics must match the restart model")
     split = physics.two_temperature
     norm = config if config is not None else split

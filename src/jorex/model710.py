@@ -21,6 +21,9 @@ from .compensated import determinant, rounded
 from .elements import gauss4
 from .fourier import Spectrum, cardinal_sum, combine
 from .kink import CircularProfile
+from .layout import FieldLayout
+from .layout import is_active as _is_active
+from .layout import is_jax_value as _is_jax_value
 from .modular import FullTransport, full_resistivity
 from .neutrals import FluidNeutrals, neutral_sources
 from .ohmic import heating, second_phi
@@ -81,17 +84,6 @@ _FULL_STATIC_FIELDS = (
     "heat_diffusivity",
     "bootstrap",
 )
-
-
-def _is_jax_value(value) -> bool:
-    return isinstance(value, (jax.Array, jax.core.Tracer))
-
-
-def _is_active(value) -> bool:
-    """True when value is a JAX array/tracer (may vary dynamically) or nonzero Python scalar."""
-    if _is_jax_value(value):
-        return True
-    return bool(value)
 
 
 @jax.tree_util.register_pytree_node_class
@@ -168,8 +160,12 @@ class FullMHD:
         return 750 if self.modular is not None else 710
 
     @property
+    def layout(self) -> FieldLayout:
+        return FieldLayout.from_physics(self)
+
+    @property
     def n_fields(self):
-        return 8 + int(self.two_temperature is not None) + int(self.neutrals is not None)
+        return self.layout.n_fields
 
     @classmethod
     def tearing(cls, **overrides):
@@ -185,6 +181,10 @@ class FullMHD:
         return cls(profile=CircularProfile.TEAR, **(settings | overrides))
 
     def tree_flatten(self):
+        # Keep exact Python zero scalars in aux_data so optional terms
+        # (Ohmic heating, hyperdiffusion, Gear history, drift, sources) stay
+        # compiled out unless enabled. Pass jnp.float64(0.0) to differentiate
+        # w.r.t. a zero-valued parameter.
         children = []
         dynamic_names = []
         static_items = []
@@ -976,7 +976,7 @@ def _batch(data, dt, physics, cardinal, gear=None):
     return jax.vmap(lambda element: _element_system(element, dt, physics, cardinal, gear))(data)
 
 
-_jit_batch = partial(jax.jit, static_argnames=("physics", "cardinal"))(_batch)
+_jit_batch = partial(jax.jit, static_argnames=("cardinal",))(_batch)
 
 
 def element_systems(data, dt, physics=FullMHD(), *, batch_size=8, cardinal=False, gear=None):

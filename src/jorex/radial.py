@@ -13,11 +13,12 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 
 from . import dissection
+from .layout import VALID_FIELD_COUNTS
 
 
 def harmonic_counts(width):
     """Possible numbers of real Fourier slots for a field-block width."""
-    counts = tuple(width // n for n in (6, 7, 8, 9, 10) if width % n == 0 and (width // n) % 2)
+    counts = tuple(width // n for n in VALID_FIELD_COUNTS if width % n == 0 and (width // n) % 2)
     if not counts:
         raise ValueError("Expected six to ten fields times an odd number of harmonics")
     return counts

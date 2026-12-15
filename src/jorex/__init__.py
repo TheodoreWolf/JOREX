@@ -22,6 +22,7 @@ from .initialization import (
 )
 from .integrals import volume_integrals
 from .kink import CircularProfile
+from .layout import FieldLayout
 from .loops import while_loop_bounded, whilei_loop
 from .magnetic import magnetic_comparison
 from .mesh import CubicMesh, GridSpacing, polar_mesh, rectangular_mesh, square_polar_mesh
@@ -77,6 +78,7 @@ __all__ = [
     "Equilibrium",
     "EquilibriumProfiles",
     "EquilibriumSolution",
+    "FieldLayout",
     "FieldLines",
     "FieldSample",
     "FluidNeutrals",
