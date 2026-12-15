@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .elements import gauss4
-from .ordered_inputs import _coordinates, _quadrature
+from .ordered_inputs import _quadrature
 from .restart import Restart
 
 _rounded = jax.lax.optimization_barrier
@@ -21,12 +21,18 @@ def _sample(coeff, h):
     return jax.lax.fori_loop(0, 16, add, zero)
 
 
+def _coords(rz, h):
+    zero = jnp.zeros((rz.shape[0], 16, 2), dtype=jnp.float64)
+    return jax.lax.fori_loop(
+        0, 16, lambda i, acc: acc + _rounded(rz[:, i, None, :] * h[None, :, i, None]), zero
+    )
+
+
 def _dot(a, b):
     products = _rounded(a * b)
     return products[..., 0] + products[..., 1] + products[..., 2]
 
 
-@jax.jit
 def _terms(coeff, f, basis, r, xs, xt, ys, yt, jac, w):
     h, hs, ht = basis
     full = coeff.shape[-1] == 8
@@ -63,12 +69,49 @@ def _terms(coeff, f, basis, r, xs, xt, ys, yt, jac, w):
     return mag, kin, extra.at[:, :, 0].set(0.0)
 
 
-def _total(terms):
-    # Pairwise reductions change the low bits. Accumulate on the host in
-    # element, s, t, term order, keeping the three modes independent.
-    result = np.add.accumulate(terms.reshape(-1, 3), axis=0)[-1].copy()
-    result[1:] *= 0.5
-    return result
+def _total_device(terms):
+    result = jnp.sum(terms.reshape(-1, 3), axis=0)
+    return result.at[1:].multiply(0.5)
+
+
+def _harmonic_energies_device(values, x, vertex, size, fprof_eq, basis):
+    n = vertex.shape[0]
+    size_flat = size.reshape(n, 16)
+    rz = x[vertex].reshape(n, 16, 2) * size_flat[..., None]
+    geom = jax.vmap(_coords, in_axes=(None, 0))(rz, basis)
+    r = geom[0, :, :, :1]
+    xs, ys = geom[1, :, :, 0], geom[1, :, :, 1]
+    xt, yt = geom[2, :, :, 0], geom[2, :, :, 1]
+    jac = xs * yt - xt * ys
+    valid_geom = jnp.all(r > 0) & jnp.all(jac > 0)
+    f = (
+        None
+        if fprof_eq is None
+        else (fprof_eq[vertex].reshape(n, 16) * size_flat)[:, :, None, None]
+    )
+    vals = values[vertex].transpose(0, 1, 3, 2, 4)
+    coeff = vals.reshape(n, 16, 3, -1) * size_flat[:, :, None, None]
+    weights = gauss4()[1]
+    w = jnp.outer(weights, weights).reshape(16, 1)
+    mag, kin, extra = _terms(
+        coeff,
+        f,
+        basis,
+        r,
+        xs[:, :, None, None],
+        xt[:, :, None, None],
+        ys[:, :, None, None],
+        yt[:, :, None, None],
+        jac[:, :, None, None],
+        w,
+    )
+    if extra is not None:
+        kin = jnp.stack((kin, extra), axis=-2)
+    energy = jnp.stack((_total_device(mag), _total_device(kin)))
+    return energy, valid_geom
+
+
+_jit_harmonic_energies = jax.jit(_harmonic_energies_device)
 
 
 def harmonic_energies(state: Restart) -> np.ndarray:
@@ -81,30 +124,17 @@ def harmonic_energies(state: Restart) -> np.ndarray:
     """
     if state.model not in (199, 710) or (state.n_tor, state.n_period) != (3, 1):
         raise ValueError("Expected circular Model 199 or 710 with harmonics n=0,1")
-    n = len(state.vertex)
-    size = state.size.reshape(n, 16)
-    rz = state.x[state.vertex].reshape(n, 16, 2) * size[..., None]
-    basis = _quadrature()[1][:3]
-    r = _coordinates(rz, basis[0])[..., :1]
-    xs, ys = _coordinates(rz, basis[1]).transpose(2, 0, 1)
-    xt, yt = _coordinates(rz, basis[2]).transpose(2, 0, 1)
-    jac = xs * yt - xt * ys
-    if np.any(r <= 0) or np.any(jac <= 0):
-        raise ValueError("Expected positive R and element Jacobians")
-    f = None
+    fprof = None
     if state.model == 710:
         if state.fprof_eq is None:
             raise ValueError("Model 710 requires Fprof_eq")
-        f = (state.fprof_eq[state.vertex].reshape(n, 16) * size)[:, :, None, None]
-    values = state.values[state.vertex].transpose(0, 1, 3, 2, 4)
-    coeff = values.reshape(n, 16, 3, -1) * size[:, :, None, None]
-    weights = gauss4()[1]
-    w = jnp.outer(weights, weights).reshape(16, 1)
-    metric = (t[:, :, None, None] for t in (xs, xt, ys, yt, jac))
-    mag, kin, extra = jax.device_get(_terms(coeff, f, basis, r, *metric, w))
-    if extra is not None:
-        kin = np.stack((kin, extra), axis=-2)
-    energy = np.stack((_total(mag), _total(kin)))
+        fprof = state.fprof_eq
+    basis = _quadrature()[1][:3]
+    energy, valid_geom = jax.device_get(
+        _jit_harmonic_energies(state.values, state.x, state.vertex, state.size, fprof, basis)
+    )
+    if not bool(valid_geom):
+        raise ValueError("Expected positive R and element Jacobians")
     if not np.isfinite(energy).all():
         raise ValueError("Nonfinite harmonic energy")
     return energy

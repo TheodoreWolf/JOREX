@@ -1,19 +1,24 @@
 """Advance circular JOREK Model 199 and Model 710 cases in JAX."""
 
 import argparse
+import math
 import tomllib
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from .assembly import assemble, unpack_increment
 from .checkpoint import compare_step, write_checkpoint
-from .kink import CircularProfile, kink_inputs, restart_flux_width
-from .model710 import FullMHD, GearStep, batches
-from .planes import ordered_batches
+from .device_assembly import DeviceBSR, _get_chunk_schedules, _get_plan, assemble_chunked
+from .kink import CircularProfile, _table, kink_inputs, kink_inputs_device, restart_flux_width
+from .model710 import FullMHD, GearStep, _element_system, batches
+from .ordered_inputs import ordered_inputs_device
+from .planes import _ORDERED_KEYS, ordered_batches, ordered_element
 from .restart import Restart, load_restart
 from .solver import (
     Solve,
@@ -22,6 +27,124 @@ from .solver import (
     measure_linear_residual,
     solve,
 )
+
+
+def _assemble_199_device(
+    values,
+    x,
+    vertex,
+    size,
+    boundary,
+    tstep,
+    block_schedule,
+    row_schedule,
+    penalties,
+    *,
+    n_blocks,
+    n_rows,
+    batch_size,
+):
+    data, has_outer, valid_flux = ordered_inputs_device(values, x, vertex, size, boundary)
+    constants = {"H": data["H"], "H_s": data["H_s"], "H_t": data["H_t"], "tstep": tstep}
+    per_element = {key: data[key] for key in _ORDERED_KEYS}
+    blocks, rhs, valid_elem, _ = assemble_chunked(
+        lambda elem: ordered_element({**constants, **elem}),
+        per_element,
+        block_schedule,
+        row_schedule,
+        penalties,
+        ne=vertex.shape[0],
+        n_blocks=n_blocks,
+        n_rows=n_rows,
+        width=18,
+        batch_size=batch_size,
+        linear_stride=0,
+    )
+    return blocks, rhs, valid_elem, has_outer, valid_flux
+
+
+_jit_assemble_199 = partial(jax.jit, static_argnames=("n_blocks", "n_rows", "batch_size"))(
+    _assemble_199_device
+)
+
+
+def _assemble_710_device(
+    values,
+    deltas,
+    x,
+    fprof_eq,
+    vertex,
+    size,
+    boundary,
+    index,
+    initial_flux_width,
+    rank_one_flux_width,
+    grid,
+    y,
+    dy,
+    dt,
+    gear,
+    block_schedule,
+    row_schedule,
+    penalties,
+    *,
+    physics,
+    second,
+    history,
+    n_blocks,
+    n_rows,
+    batch_size,
+    linear_stride,
+):
+    data, init_out, has_outer, valid_flux, valid_geom = kink_inputs_device(
+        values,
+        deltas,
+        x,
+        fprof_eq,
+        vertex,
+        size,
+        boundary,
+        index,
+        initial_flux_width,
+        rank_one_flux_width,
+        grid,
+        y,
+        dy,
+        two_rank=physics.two_rank,
+        second=second,
+        history=history,
+        f0=physics.profile.f0,
+        t0=physics.profile.t0,
+        t1=physics.profile.t1,
+    )
+    blocks, rhs, valid_elem, _ = assemble_chunked(
+        lambda elem: _element_system(elem, dt, physics, False, gear),
+        data,
+        block_schedule,
+        row_schedule,
+        penalties,
+        ne=vertex.shape[0],
+        n_blocks=n_blocks,
+        n_rows=n_rows,
+        width=24,
+        batch_size=batch_size,
+        linear_stride=linear_stride,
+    )
+    return blocks, rhs, valid_elem, has_outer, valid_flux, valid_geom, init_out
+
+
+_jit_assemble_710 = partial(
+    jax.jit,
+    static_argnames=(
+        "physics",
+        "second",
+        "history",
+        "n_blocks",
+        "n_rows",
+        "batch_size",
+        "linear_stride",
+    ),
+)(_assemble_710_device)
 
 
 def advance(
@@ -83,9 +206,14 @@ def advance(
     ):
         raise ValueError("Expected a circular mesh with a single outer ring marked 2")
 
+    linear_run = physics is not None and physics.linear_run
+    fix_axis = physics is not None and physics.fix_axis_nodes
+
     if state.model == 710:
         if not isinstance(physics, FullMHD):
             raise ValueError("Model 710 requires explicit FullMHD parameters")
+        if batch_size < 1 or not np.isfinite(state.tstep) or state.tstep <= 0:
+            raise ValueError("Expected positive batch size and timestep")
         gear = None
         if previous_dt != state.tstep and state.index_now and physics.zeta:
             gear = GearStep.from_steps(physics.zeta, state.tstep, previous_dt)
@@ -97,30 +225,110 @@ def advance(
                         f"Restart wall F is near {candidate.f0}, inconsistent with "
                         f"the selected {physics.profile.name.lower()} profile"
                     )
-        data, width = kink_inputs(
-            state,
-            profile=physics.profile,
-            ff_coef6=physics.ff_coef6,
-            two_rank=physics.two_rank,
-            second=bool(physics.eta_ohmic or physics.hyperdiffusion),
-            history=bool(physics.zeta),
-            rank_one_flux_width=rank_one_flux_width,
-        )
-        state = replace(state, initial_flux_width=width)
-        local = batches(data, state.tstep, physics, batch_size, gear=gear)
+        second = bool(physics.eta_ohmic or physics.hyperdiffusion)
+        history = bool(physics.zeta)
+        if device_assembly:
+            if state.fprof_eq is None:
+                raise ValueError("Model 710 requires Fprof_eq")
+            if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
+                raise ValueError("Expected three harmonics and four planes in one period")
+            initial = state.initial_flux_width
+            if initial is None and state.index_now != 0:
+                raise ValueError("Missing initial flux width")
+            if rank_one_flux_width is not None:
+                if not physics.two_rank or state.index_now < 1:
+                    raise ValueError("A separate flux width requires a two-rank restart")
+                if not math.isfinite(rank_one_flux_width) or rank_one_flux_width <= 0:
+                    raise ValueError("Expected a finite, positive rank-one flux width")
+            plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis)
+            block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
+            grid, y, dy = _table(physics.profile, physics.ff_coef6)
+            blocks, rhs, valid_elem, has_outer, valid_flux, valid_geom, init_out = (
+                _jit_assemble_710(
+                    state.values,
+                    state.deltas,
+                    state.x,
+                    state.fprof_eq,
+                    state.vertex,
+                    state.size,
+                    state.boundary,
+                    state.index,
+                    jnp.float64(0.0 if initial is None else initial),
+                    jnp.float64(0.0 if rank_one_flux_width is None else rank_one_flux_width),
+                    grid,
+                    y,
+                    dy,
+                    jnp.float64(state.tstep),
+                    gear,
+                    block_sched,
+                    row_sched,
+                    plan.penalties,
+                    physics=physics,
+                    second=second,
+                    history=history,
+                    n_blocks=len(plan.layout.cols),
+                    n_rows=len(plan.layout.indptr) - 1,
+                    batch_size=int(batch_size),
+                    linear_stride=state.n_tor if linear_run else 0,
+                )
+            )
+            if not bool(has_outer):
+                raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+            if not bool(valid_flux):
+                raise ValueError("Expected the magnetic axis below the boundary flux")
+            if not bool(valid_geom):
+                raise ValueError("Model 710 requires positive R and element Jacobians")
+            if not bool(valid_elem):
+                raise ValueError("Non-finite element contribution")
+            state = replace(state, initial_flux_width=float(init_out))
+            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr)
+        else:
+            data, width = kink_inputs(
+                state,
+                profile=physics.profile,
+                ff_coef6=physics.ff_coef6,
+                two_rank=physics.two_rank,
+                second=second,
+                history=history,
+                rank_one_flux_width=rank_one_flux_width,
+            )
+            state = replace(state, initial_flux_width=width)
+            local = batches(data, state.tstep, physics, batch_size, gear=gear)
+            matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
     elif state.model == 199 and physics is None:
-        local = ordered_batches(state, batch_size)
+        if batch_size < 1 or not np.isfinite(state.tstep) or state.tstep <= 0:
+            raise ValueError("Expected a positive timestep and batch size")
+        if device_assembly:
+            if (state.n_tor, state.n_period, state.n_plane) != (3, 1, 4):
+                raise ValueError("Expected three harmonics and four planes in one period")
+            plan = _get_plan(state, linear_run=False, fix_axis_nodes=False)
+            block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
+            blocks, rhs, valid_elem, has_outer, valid_flux = _jit_assemble_199(
+                state.values,
+                state.x,
+                state.vertex,
+                state.size,
+                state.boundary,
+                jnp.float64(state.tstep),
+                block_sched,
+                row_sched,
+                plan.penalties,
+                n_blocks=len(plan.layout.cols),
+                n_rows=len(plan.layout.indptr) - 1,
+                batch_size=int(batch_size),
+            )
+            if not bool(has_outer):
+                raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+            if not bool(valid_flux):
+                raise ValueError("Expected the magnetic axis below the boundary flux")
+            if not bool(valid_elem):
+                raise ValueError("Non-finite element contribution")
+            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr)
+        else:
+            local = ordered_batches(state, batch_size)
+            matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
     else:
         raise ValueError(f"Incompatible physics for model {state.model}")
-
-    linear_run = physics is not None and physics.linear_run
-    fix_axis = physics is not None and physics.fix_axis_nodes
-    if device_assembly:
-        from .device_assembly import assemble as device_assemble
-
-        matrix, rhs = device_assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
-    else:
-        matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
 
     extra = {}
     if gmres_rtol != 1e-8:

@@ -21,8 +21,9 @@ def _parallel_laplacian_jvp(primals, tangents):
     scale, field, lap = primals
     ds, db, dh = tangents
     tangent = parallel_laplacian(ds, field, lap) + parallel_laplacian(scale, db, lap)
-    for i in range(3):
-        tangent += jax.lax.optimization_barrier(scale * field[i] * dh[i])
+    tangent = jax.lax.fori_loop(
+        0, 3, lambda i, acc: acc + jax.lax.optimization_barrier(scale * field[i] * dh[i]), tangent
+    )
     return parallel_laplacian(*primals), tangent
 
 
@@ -175,6 +176,7 @@ def _parallel_force_jvp(primals, tangents):
     b, force = primals
     db, df = tangents
     result = parallel_force(db, force)
-    for i in range(3):
-        result += jax.lax.optimization_barrier(b[i] * df[i])
+    result = jax.lax.fori_loop(
+        0, 3, lambda i, acc: acc + jax.lax.optimization_barrier(b[i] * df[i]), result
+    )
     return parallel_force(*primals), result

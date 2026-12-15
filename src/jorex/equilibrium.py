@@ -28,7 +28,6 @@ def _stationary_point(psi, start):
     return jnp.sum(cubic_basis(*point)[0] * psi), converged
 
 
-@jax.jit
 def _axis_flux(psi, rz):
     # diagnostics/find_axis.f90 ranks elements by the smallest physical
     # gradient at a Gauss point. The search radius covers this entire mesh.
@@ -47,24 +46,49 @@ def _axis_flux(psi, rz):
     return jnp.where(jnp.isfinite(scores.min()), flux[jnp.argmin(scores)], jnp.nan)
 
 
+def _boundary_flux_device(psi, boundary):
+    """Vectorized minimum of the cubic on outer edges (s=1), including extrema between nodes."""
+    is_outer = (boundary[:, 1] == 2) & (boundary[:, 2] == 2)
+    # The two tangent coefficients are offsets *into* the edge.
+    left, right = psi[:, 1, 0], psi[:, 2, 0]
+    u, v = psi[:, 1, 2], psi[:, 2, 2]
+    a = 2.0 * (left - right) + 3.0 * (u - v)
+    b = 3.0 * (right - left + v - 2.0 * u)
+    c = 3.0 * u
+    a3 = 3.0 * a
+    disc = b * b - a3 * c
+    sqrt_d = jnp.sqrt(jnp.maximum(disc, 0.0))
+    q = -(b + jnp.where(b >= 0.0, sqrt_d, -sqrt_d))
+    t1 = q / jnp.where(a3 == 0.0, 1.0, a3)
+    t2 = c / jnp.where(q == 0.0, 1.0, q)
+    p1 = ((a * t1 + b) * t1 + c) * t1 + left
+    p2 = ((a * t2 + b) * t2 + c) * t2 + left
+    ok = is_outer & (disc >= 0.0)
+    cand0 = jnp.where(is_outer, jnp.minimum(left, right), jnp.inf)
+    cand1 = jnp.where(ok & (a3 != 0.0) & (t1 > 0.0) & (t1 < 1.0), p1, jnp.inf)
+    cand2 = jnp.where(ok & (q != 0.0) & (t2 > 0.0) & (t2 < 1.0), p2, jnp.inf)
+    minimum = jnp.min(jnp.minimum(cand0, jnp.minimum(cand1, cand2)))
+    return minimum, jnp.any(is_outer)
+
+
 def _boundary_flux(psi, boundary):
     """Minimize the cubic on outer edges (s=1), including extrema between nodes."""
-    edges = psi[(boundary[:, 1] == 2) & (boundary[:, 2] == 2)]
-    if len(edges) == 0:
+    minimum, has_outer = _jit_boundary_flux(jnp.asarray(psi), jnp.asarray(boundary))
+    if not bool(has_outer):
         raise ValueError("Expected a circular mesh with boundary 2 on s=1")
-    minimum = edges[:, 1:3, 0].min()
-    for edge in edges:
-        # The two tangent coefficients are offsets *into* the edge.
-        left, right = edge[1:3, 0]
-        u, v = edge[1:3, 2]
-        a = 2 * (left - right) + 3 * (u - v)
-        b = 3 * (right - left + v - 2 * u)
-        c = 3 * u
-        for root in np.roots([3 * a, 2 * b, c]):
-            if root.imag == 0 and 0 < root.real < 1:
-                t = root.real
-                minimum = min(minimum, ((a * t + b) * t + c) * t + left)
-    return minimum
+    return float(minimum)
+
+
+def _circular_fluxes_device(values, x, vertex, size, boundary):
+    psi = values[vertex, 0, :, 0] * size
+    rz = x[vertex] * size[..., None]
+    bound, has_outer = _boundary_flux_device(psi, boundary[vertex])
+    axis = _axis_flux(psi, rz)
+    return axis, bound, has_outer
+
+
+_jit_boundary_flux = jax.jit(_boundary_flux_device)
+_jit_circular_fluxes = jax.jit(_circular_fluxes_device)
 
 
 def circular_fluxes(state: Restart) -> tuple[float, float]:
@@ -74,10 +98,12 @@ def circular_fluxes(state: Restart) -> tuple[float, float]:
     X-points or private flux regions. The stored diagnostic histories lag the
     restart by one step and cannot supply the fluxes for the next assembly.
     """
-    psi = state.values[state.vertex, 0, :, 0] * state.size
-    rz = state.x[state.vertex] * state.size[..., None]
-    boundary = _boundary_flux(psi, state.boundary[state.vertex])
-    axis = float(_axis_flux(psi, rz))
-    if not np.isfinite(axis) or not axis < boundary:
+    axis, boundary, has_outer = _jit_circular_fluxes(
+        state.values, state.x, state.vertex, state.size, state.boundary
+    )
+    if not bool(has_outer):
+        raise ValueError("Expected a circular mesh with boundary 2 on s=1")
+    axis_val, bound_val = float(axis), float(boundary)
+    if not np.isfinite(axis_val) or not axis_val < bound_val:
         raise ValueError("Could not locate a magnetic axis below the boundary flux")
-    return axis, float(boundary)
+    return axis_val, bound_val

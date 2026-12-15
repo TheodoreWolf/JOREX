@@ -47,12 +47,24 @@ class DeviceBSR:
         return bsr_matrix((np.asarray(self.data), self.indices, self.indptr), shape=self.shape)
 
 
-def _groups(index):
-    """Partition the output rows by their number of contributions.
+def _bucket(order, start, sizes, mask):
+    dest = np.flatnonzero(mask).astype(np.int32)
+    if not len(dest):
+        return None
+    counts = sizes[dest].astype(np.int32)
+    cap = int(counts.max())
+    offsets = np.arange(cap, dtype=np.int32)[:, None]
+    pos = np.minimum(offsets, counts[None, :] - 1)
+    table = order[start[dest][None, :] + pos]
+    return dest, table, counts
 
-    Most rows have just one, two or four contributors. A few at the
-    magnetic axis can have hundreds. Separate groups avoid padding the
-    entire operator out to that maximum.
+
+def _groups(index):
+    """Partition outputs into bulk (<=4 contributors) and high-valence buckets.
+
+    Separating low-valence interior/wall blocks from high-valence magnetic
+    axis blocks avoids padding the bulk out to the axis count while keeping
+    a fixed two-bucket structure with no Python loop over unique sizes.
     """
     labels = index.ravel()
     if labels.size > np.iinfo(np.int32).max:
@@ -60,53 +72,56 @@ def _groups(index):
     sizes = np.bincount(labels)
     order = np.argsort(labels, kind="stable").astype(np.int32)
     start = sizes.cumsum() - sizes
-    groups = []
-    for n in np.unique(sizes):
-        out = np.flatnonzero(sizes == n).astype(np.int32)
-        sources = order[start[out, None] + np.arange(n)]
-        groups.append((out, sources.T.copy()))
-    return tuple(groups)
+    bulk = _bucket(order, start, sizes, (sizes > 0) & (sizes <= 4))
+    high = _bucket(order, start, sizes, sizes > 4)
+    return bulk, high
 
 
-def _reduce(local, groups, linear_stride):
+def _reduce_bucket(local, bucket, vector, width, shape, linear_stride):
+    dest, table, counts = bucket
+
+    def add(i, total):
+        index = table[i]
+        if vector:
+            x = local[index]
+            active = (i < counts)[:, None]
+        else:
+            test, trial = (index // 16) % 16, index % 16
+            x = local[index // 256, test, :, trial, :]
+            if linear_stride:
+                # The linear freeze is per element diagonal, before
+                # coincident axis rows have been identified.
+                field = jnp.arange(width)
+                frozen = (field[:, None] == field) & (field % linear_stride == 0)
+                x = jnp.where((test == trial)[:, None, None] & frozen, 1e15, x)
+            active = (i < counts)[:, None, None]
+        return jnp.where(active, jax.lax.optimization_barrier(total + x), total)
+
+    initial = jnp.zeros((len(dest), *shape), dtype=local.dtype)
+    accumulated = jax.lax.fori_loop(0, table.shape[0], add, initial)
+    return dest, jnp.where(accumulated == 0, 0.0, accumulated)
+
+
+def _reduce(local, buckets, linear_stride):
     vector = local.ndim == 2
     width = local.shape[-1] // 16
     if not vector:
         local = local.reshape(-1, 16, width, 16, width)
     else:
         local = local.reshape(-1, width)
-    count = sum(len(out) for out, _ in groups)
+    bulk, high = buckets
+    count = (0 if bulk is None else bulk[0].shape[0]) + (0 if high is None else high[0].shape[0])
     shape = (width,) if vector else (width, width)
-    result = jnp.empty((count, *shape), dtype=local.dtype)
-    for dest, table in groups:
-
-        def add(i, total, table=table):
-            index = table[i]
-            if vector:
-                x = local[index]
-            else:
-                test, trial = (index // 16) % 16, index % 16
-                x = local[index // 256, test, :, trial, :]
-                if linear_stride:
-                    # The linear freeze is per element diagonal, before
-                    # coincident axis rows have been identified.
-                    field = jnp.arange(width)
-                    frozen = (field[:, None] == field) & (field % linear_stride == 0)
-                    x = jnp.where((test == trial)[:, None, None] & frozen, 1e15, x)
-            return jax.lax.optimization_barrier(total + x)
-
-        initial = jnp.zeros((len(dest), *shape), dtype=local.dtype)
-        accumulated = jax.lax.fori_loop(0, len(table), add, initial)
-        # The serial assembly always starts from a positive zero.
-        result = result.at[dest].set(
-            jnp.where(accumulated == 0, 0.0, accumulated),
-            indices_are_sorted=True,
-            unique_indices=True,
-        )
+    result = jnp.zeros((count, *shape), dtype=local.dtype)
+    if bulk is not None:
+        dest, values = _reduce_bucket(local, bulk, vector, width, shape, linear_stride)
+        result = result.at[dest].set(values, indices_are_sorted=True, unique_indices=True)
+    if high is not None:
+        dest, values = _reduce_bucket(local, high, vector, width, shape, linear_stride)
+        result = result.at[dest].set(values, indices_are_sorted=True, unique_indices=True)
     return result
 
 
-@partial(jax.jit, static_argnames=("linear_stride",))
 def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stride):
     valid = jnp.isfinite(elements).all() & jnp.isfinite(loads).all()
     a = _reduce(elements, blocks, linear_stride)
@@ -119,19 +134,254 @@ def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stri
     return a, b.ravel(), valid, raw
 
 
-def assemble(state, batches, *, linear_run=False, fix_axis_nodes=False, keep_diagonal=False):
+_jit_assemble = partial(jax.jit, static_argnames=("linear_stride",))(_assemble)
+
+
+def _chunk_schedule(index_array, batch_size, n_out):
+    """Build deterministic conflict-free bulk/high scatter schedules per chunk."""
+    ne = len(index_array)
+    batch = min(batch_size, ne)
+    n_chunks = (ne + batch - 1) // batch
+    bulk_list = []
+    high_list = []
+    for c in range(n_chunks):
+        sl = index_array[c * batch : min((c + 1) * batch, ne)].ravel()
+        order = np.argsort(sl, kind="stable").astype(np.int32)
+        sorted_sl = sl[order]
+        uniq, first_idx, cnts = np.unique(sorted_sl, return_index=True, return_counts=True)
+        for sel, target in ((cnts <= 4, bulk_list), (cnts > 4, high_list)):
+            dest = uniq[sel].astype(np.int32)
+            counts = cnts[sel].astype(np.int32)
+            starts = first_idx[sel].astype(np.int32)
+            target.append((dest, starts, counts, order))
+
+    def pack(items, cap_fixed=None):
+        u_max = max((len(d) for d, _, _, _ in items), default=0)
+        if u_max == 0:
+            return None
+        l_max = (
+            cap_fixed
+            if cap_fixed is not None
+            else max(int(c.max()) for _, _, c, _ in items if len(c))
+        )
+        dests = np.full((n_chunks, u_max), n_out, dtype=np.int32)
+        tables = np.zeros((n_chunks, l_max, u_max), dtype=np.int32)
+        counts_arr = np.zeros((n_chunks, u_max), dtype=np.int32)
+        offsets = np.arange(l_max, dtype=np.int32)[:, None]
+        for c, (d, s, cnt, order) in enumerate(items):
+            m = len(d)
+            if not m:
+                continue
+            dests[c, :m] = d
+            counts_arr[c, :m] = cnt
+            pos = np.minimum(offsets, cnt[None, :] - 1)
+            tables[c, :, :m] = order[s[None, :] + pos]
+        return dests, tables, counts_arr
+
+    return pack(bulk_list, cap_fixed=4), pack(high_list)
+
+
+def _update_chunk_bucket(arr, flat_local, dest_c, table_c, counts_c, *, is_matrix):
+    cur = arr.at[dest_c].get(mode="fill", fill_value=0.0)
+
+    def add(i, total):
+        x = flat_local[table_c[i]]
+        active = (i < counts_c)[:, None, None] if is_matrix else (i < counts_c)[:, None]
+        return jnp.where(active, jax.lax.optimization_barrier(total + x), total)
+
+    updated = jax.lax.fori_loop(0, table_c.shape[0], add, cur)
+    return arr.at[dest_c].set(updated, mode="drop", unique_indices=True)
+
+
+def _apply_chunk_schedule(arr, flat_local, schedule, c, *, is_matrix):
+    bulk, high = schedule
+    if bulk is not None:
+        arr = _update_chunk_bucket(
+            arr, flat_local, bulk[0][c], bulk[1][c], bulk[2][c], is_matrix=is_matrix
+        )
+    if high is not None:
+        counts_c = high[2][c]
+        arr = jax.lax.cond(
+            jnp.any(counts_c > 0),
+            lambda a: _update_chunk_bucket(
+                a, flat_local, high[0][c], high[1][c], counts_c, is_matrix=is_matrix
+            ),
+            lambda a: a,
+            arr,
+        )
+    return arr
+
+
+def assemble_chunked(
+    element_fn,
+    per_element,
+    block_schedule,
+    row_schedule,
+    penalties,
+    diagonal=None,
+    *,
+    ne,
+    n_blocks,
+    n_rows,
+    width,
+    batch_size,
+    linear_stride=0,
+):
+    """Evaluate elements in chunks via lax.fori_loop with deterministic conflict-free BSR scatter."""
+    batch = min(batch_size, ne)
+    n_chunks = (ne + batch - 1) // batch
+    padded = n_chunks * batch
+    idx = jnp.minimum(jnp.arange(padded, dtype=jnp.int32), ne - 1)
+    chunked_data = jax.tree.map(
+        lambda a: a[idx].reshape(n_chunks, batch, *a.shape[1:]), per_element
+    )
+    mask_chunks = (jnp.arange(padded, dtype=jnp.int32) < ne).reshape(n_chunks, batch)
+    zero_diag = jnp.arange(0, 16 * width, linear_stride) if linear_stride else None
+
+    def body(c, carry):
+        blocks, rhs, valid = carry
+        chunk = jax.tree.map(lambda a: a[c], chunked_data)
+        mask = mask_chunks[c]
+        mat, vec = jax.vmap(element_fn)(chunk)
+        valid = (
+            valid
+            & jnp.all(jnp.where(mask[:, None, None], jnp.isfinite(mat), True))
+            & jnp.all(jnp.where(mask[:, None], jnp.isfinite(vec), True))
+        )
+        if zero_diag is not None:
+            mat = mat.at[:, zero_diag, zero_diag].set(1e15)
+        local = mat.reshape(batch, 16, width, 16, width).swapaxes(2, 3).reshape(-1, width, width)
+        load = vec.reshape(-1, width)
+        blocks = _apply_chunk_schedule(blocks, local, block_schedule, c, is_matrix=True)
+        rhs = _apply_chunk_schedule(rhs, load, row_schedule, c, is_matrix=False)
+        return blocks, rhs, valid
+
+    init_blocks = jnp.zeros((n_blocks, width, width), dtype=jnp.float64)
+    init_rhs = jnp.zeros((n_rows, width), dtype=jnp.float64)
+    blocks, rhs, valid = jax.lax.fori_loop(
+        0, n_chunks, body, (init_blocks, init_rhs, jnp.bool_(True))
+    )
+    blocks = jnp.where(blocks == 0, 0.0, blocks)
+    rhs = jnp.where(rhs == 0, 0.0, rhs)
+    raw = None if diagonal is None else jnp.diagonal(blocks, axis1=1, axis2=2)[diagonal]
+    diag, field, values = penalties
+    blocks = blocks.at[diag, field, field].set(values, unique_indices=True)
+    return blocks, rhs.ravel(), valid, raw
+
+
+@dataclass(frozen=True)
+class _DevicePlan:
+    model: int
+    n_tor: int
+    linear_run: bool
+    fix_axis_nodes: bool
+    vertex: np.ndarray
+    index: np.ndarray
+    boundary: np.ndarray
+    axis_zeros: np.ndarray
+    layout: object
+    slots: jax.Array
+    ids: jax.Array
+    penalties: tuple[jax.Array, jax.Array, jax.Array]
+    diagonal: jax.Array
+    chunk_schedules: dict
+    block_groups: tuple | None = None
+    row_groups: tuple | None = None
+
+
+_PLAN_CACHE: list[_DevicePlan] = []
+
+
+def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=False):
+    axis_zeros = state.size[:, :, 2:] == 0
+    for idx, plan in enumerate(_PLAN_CACHE):
+        if (
+            plan.model == state.model
+            and plan.n_tor == state.n_tor
+            and plan.linear_run == linear_run
+            and plan.fix_axis_nodes == fix_axis_nodes
+            and np.array_equal(plan.vertex, state.vertex)
+            and np.array_equal(plan.index, state.index)
+            and np.array_equal(plan.boundary, state.boundary)
+            and np.array_equal(plan.axis_zeros, axis_zeros)
+        ):
+            if need_groups and plan.block_groups is None:
+                bg = _groups(plan.layout.slots)
+                rg = _groups(plan.layout.ids)
+                plan = _DevicePlan(
+                    plan.model,
+                    plan.n_tor,
+                    plan.linear_run,
+                    plan.fix_axis_nodes,
+                    plan.vertex,
+                    plan.index,
+                    plan.boundary,
+                    plan.axis_zeros,
+                    plan.layout,
+                    plan.slots,
+                    plan.ids,
+                    plan.penalties,
+                    plan.diagonal,
+                    plan.chunk_schedules,
+                    jax.device_put(bg),
+                    jax.device_put(rg),
+                )
+                _PLAN_CACHE[idx] = plan
+            return plan
     layout = _layout(state, linear_run, fix_axis_nodes)
+    bg = rg = None
+    if need_groups:
+        bg = jax.device_put(_groups(layout.slots))
+        rg = jax.device_put(_groups(layout.ids))
+    plan = _DevicePlan(
+        state.model,
+        state.n_tor,
+        linear_run,
+        fix_axis_nodes,
+        state.vertex.copy(),
+        state.index.copy(),
+        state.boundary.copy(),
+        axis_zeros.copy(),
+        layout,
+        jax.device_put(layout.slots.astype(np.int32)),
+        jax.device_put(layout.ids.astype(np.int32)),
+        jax.device_put(layout.penalties),
+        jax.device_put(layout.diagonal.astype(np.int32)),
+        {},
+        bg,
+        rg,
+    )
+    _PLAN_CACHE.append(plan)
+    if len(_PLAN_CACHE) > 8:
+        _PLAN_CACHE.pop(0)
+    return plan
+
+
+def _get_chunk_schedules(plan, batch_size):
+    key = min(int(batch_size), len(plan.layout.ids))
+    if key not in plan.chunk_schedules:
+        n_blocks = len(plan.layout.cols)
+        n_rows = len(plan.layout.indptr) - 1
+        bs = jax.device_put(_chunk_schedule(plan.layout.slots, key, n_blocks))
+        rs = jax.device_put(_chunk_schedule(plan.layout.ids, key, n_rows))
+        plan.chunk_schedules[key] = (bs, rs)
+    return plan.chunk_schedules[key]
+
+
+def assemble(state, batches, *, linear_run=False, fix_axis_nodes=False, keep_diagonal=False):
+    plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis_nodes, need_groups=True)
+    layout = plan.layout
     elements, loads = [], []
     for _, _, matrix, vector in _batches(batches, layout, jnp.asarray):
         elements.append(matrix)
         loads.append(vector)
-    a, b, valid, raw = _assemble(
+    a, b, valid, raw = _jit_assemble(
         jnp.concatenate(elements),
         jnp.concatenate(loads),
-        _groups(layout.slots),
-        _groups(layout.ids),
-        layout.penalties,
-        layout.diagonal if keep_diagonal else None,
+        plan.block_groups,
+        plan.row_groups,
+        plan.penalties,
+        plan.diagonal if keep_diagonal else None,
         linear_stride=state.n_tor if linear_run else 0,
     )
     if not bool(valid):

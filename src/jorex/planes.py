@@ -177,29 +177,87 @@ def plane_integrals(inputs, *, xp=jnp):
     transport(5, temp, cx, cy, temp_s, temp_t, temp_p, 1.0, 5.0 / 3.0 - 1.0)
 
     weights = xp.asarray(gauss4()[1])
-    wst = xp.outer(weights, weights).reshape(16, 1, 1, 1)
+    wst = xp.outer(weights, weights).reshape(16, 1, 1, 1, 1)
+    groups = (p, n, k, kn)
+    mat_stack = xp.stack(
+        [xp.broadcast_to(a, (16, 4, 16, 16)) for group in groups for a in group.values()],
+        axis=1,
+    )
+    vec_stack = xp.stack(
+        [xp.broadcast_to(a, (16, 4, 16, 1)) for a in (*rhs, *rhs_k)],
+        axis=1,
+    )
+    mat_terms = separate(mat_stack * wst)
+    vec_terms = separate(vec_stack * wst)
+    if xp is np:
+        mat_int = np.add.accumulate(mat_terms, axis=0)[-1]
+        vec_int = np.add.accumulate(vec_terms, axis=0)[-1]
+    else:
+        mat_int, vec_int = jax.lax.fori_loop(
+            1,
+            16,
+            lambda q, total: (total[0] + mat_terms[q], total[1] + vec_terms[q]),
+            (mat_terms[0], vec_terms[0]),
+        )
 
-    def integrate(values):
-        terms = separate(values * wst)
-        if xp is np:
-            return np.add.accumulate(terms, axis=0)[-1]
-        return jax.lax.fori_loop(1, 16, lambda q, total: total + terms[q], terms[0])
+    def unpack_matrix(group, offset):
+        count = len(group)
+        grid = xp.zeros((6, 6, 4, 16, 16), dtype=xp.float64)
+        if count:
+            rows_idx = np.array([i for i, _ in group], dtype=np.int32)
+            cols_idx = np.array([j for _, j in group], dtype=np.int32)
+            values = mat_int[offset : offset + count]
+            if xp is jnp:
+                grid = grid.at[rows_idx, cols_idx].set(values)
+            else:
+                grid[rows_idx, cols_idx] = values
+        return grid.transpose(2, 3, 0, 4, 1).reshape(4, 96, 96), offset + count
 
-    def matrix(entries):
-        zero = xp.zeros((4, 16, 16), dtype=xp.float64)
-        blocks = {ij: xp.broadcast_to(integrate(a), zero.shape) for ij, a in entries.items()}
-        rows = [xp.stack([blocks.get((i, j), zero) for j in range(6)], axis=-1) for i in range(6)]
-        return xp.stack(rows, axis=2).reshape(4, 96, 96)
-
-    def vector(entries):
-        fields = [xp.broadcast_to(integrate(a), (4, 16, 1)) for a in entries]
-        return xp.concatenate(fields, axis=2).reshape(4, 96)
-
-    return matrix(p), matrix(n), matrix(k), matrix(kn), vector(rhs), vector(rhs_k)
+    mat_p, off = unpack_matrix(p, 0)
+    mat_n, off = unpack_matrix(n, off)
+    mat_k, off = unpack_matrix(k, off)
+    mat_kn, _ = unpack_matrix(kn, off)
+    vec_rhs = vec_int[:6, :, :, 0].transpose(1, 2, 0).reshape(4, 96)
+    vec_rhs_k = vec_int[6:, :, :, 0].transpose(1, 2, 0).reshape(4, 96)
+    return mat_p, mat_n, mat_k, mat_kn, vec_rhs, vec_rhs_k
 
 
 def ordered_element(inputs):
     return combine(*plane_integrals(inputs))
+
+
+_ORDERED_KEYS = (
+    "size",
+    "x_g",
+    "x_s",
+    "x_t",
+    "y_s",
+    "y_t",
+    "xjac",
+    "current_source",
+    "eq_g",
+    "eq_s",
+    "eq_t",
+    "eq_p",
+    "eta_T",
+    "visco_T",
+    "deta_dT",
+    "dvisco_dT",
+)
+
+
+def _batch(constants, batch):
+    return jax.vmap(lambda x: ordered_element({**constants, **x}))(batch)
+
+
+_jit_ordered_batch = jax.jit(_batch)
+
+
+def ordered_elements(constants, per_element, *, batch_size=32):
+    """Evaluate all Model 199 elements in pure JAX using jax.lax.map."""
+    return jax.lax.map(
+        lambda x: ordered_element({**constants, **x}), per_element, batch_size=batch_size
+    )
 
 
 def ordered_batches(state, batch_size=32):
@@ -212,32 +270,9 @@ def ordered_batches(state, batch_size=32):
     constants = {k: data[k] for k in ("H", "H_s", "H_t")}
     if state.tstep != 3000.0:
         constants["tstep"] = state.tstep
-    keys = (
-        "size",
-        "x_g",
-        "x_s",
-        "x_t",
-        "y_s",
-        "y_t",
-        "xjac",
-        "current_source",
-        "eq_g",
-        "eq_s",
-        "eq_t",
-        "eq_p",
-        "eta_T",
-        "visco_T",
-        "deta_dT",
-        "dvisco_dT",
-    )
     ne = len(state.vertex)
     for start in range(0, ne, batch_size):
         idx = np.minimum(start + np.arange(batch_size), ne - 1)
-        a, b = _batch(constants, {key: data[key][idx] for key in keys})
+        a, b = _jit_ordered_batch(constants, {key: data[key][idx] for key in _ORDERED_KEYS})
         count = min(batch_size, ne - start)
         yield start, a[:count], b[:count]
-
-
-@jax.jit
-def _batch(constants, batch):
-    return jax.vmap(lambda x: ordered_element({**constants, **x}))(batch)

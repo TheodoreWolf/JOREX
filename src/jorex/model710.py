@@ -20,7 +20,6 @@ from .elements import gauss4
 from .fourier import cardinal_sum, combine
 from .kink import CircularProfile
 from .ohmic import heating, second_phi
-from .ordered_inputs import _scalar_map
 
 
 @dataclass(frozen=True)
@@ -160,67 +159,26 @@ def sources(psi_norm, physics):
     return _sources(psi_norm, physics, jnp.tanh, jnp.exp)
 
 
+def _gaussian_sum(psi_norm, peaks, exp, xp):
+    if not peaks:
+        return 0.0
+    params = xp.asarray(peaks, dtype=xp.float64)
+    amp, center, width = params[:, 0], params[:, 1], params[:, 2]
+    x = xp.asarray(psi_norm, dtype=xp.float64)[..., None]
+    return xp.sum(amp * exp(-((x - center) ** 2) / (width**2)), axis=-1)
+
+
 def _sources(psi_norm, physics, tanh, exp):
+    xp = jnp if exp is jnp.exp else np
     core = 0.5 - 0.5 * tanh((psi_norm - 1.0) / 0.1)
     edge = 0.5 + 0.5 * tanh((psi_norm - 0.98) / 0.01)
-    particles = physics.particles * core + physics.edge_particles * edge
-    heat = physics.heat * core
-    for amplitude, center, width in physics.particle_gaussians:
-        particles += amplitude * exp(-((psi_norm - center) ** 2) / (width**2))
-    for amplitude, center, width in physics.heat_gaussians:
-        heat += amplitude * exp(-((psi_norm - center) ** 2) / (width**2))
+    particles = (
+        physics.particles * core
+        + physics.edge_particles * edge
+        + _gaussian_sum(psi_norm, physics.particle_gaussians, exp, xp)
+    )
+    heat = physics.heat * core + _gaussian_sum(psi_norm, physics.heat_gaussians, exp, xp)
     return particles, heat
-
-
-def _coefficients(data, p):
-    """Evaluate scalar libm profiles on the host alongside the equilibrium.
-
-    Keep the slopes as well as the values, since the implicit matrix
-    differentiates the transport coefficients at each plane and point.
-    """
-    if not (p.eta_t_dependent or p.viscosity_t_dependent or p.k_t_dependent or p.has_sources):
-        return {}
-    out = {}
-    temp = np.maximum(data["q"][..., 0, 7], 1e-12)
-
-    def power(x, n):
-        return _scalar_map(lambda value: math.pow(value, n), x)
-
-    if p.eta_t_dependent:
-        capped = temp > p.t_max_eta
-        scale = power(np.minimum(temp, p.t_max_eta) / p.profile.t0, -1.5)
-        first = power(temp, -2.5)
-        second = power(temp, -3.5)
-        for name, coefficient in (("eta", p.eta), ("ohmic", p.eta_ohmic)):
-            out[name] = coefficient * scale
-            slope = -coefficient * 1.5 * first * math.pow(p.profile.t0, 1.5)
-            out["d" + name] = np.where(capped, 0, slope)
-        out["d2eta"] = np.where(capped, 0, p.eta * 3.75 * second * math.pow(p.profile.t0, 1.5))
-    if p.viscosity_t_dependent:
-        out["mu"] = p.viscosity * power(temp / p.profile.t0, -1.5)
-        out["dmu"] = -p.viscosity * 1.5 * power(temp, -2.5) * math.pow(p.profile.t0, 1.5)
-    if p.k_t_dependent:
-        parallel = p.k_parallel * power(temp / p.profile.t0, 2.5)
-        slope = p.k_parallel * 2.5 * power(temp, 1.5) * math.pow(p.profile.t0, -2.5)
-        capped = parallel > p.k_parallel_max
-        out["k"] = np.where(capped, p.k_parallel_max, parallel)
-        out["dk"] = np.where(capped, 0, slope)
-    if p.has_sources:
-        particles, heat = _sources(
-            data["psi_norm"],
-            p,
-            lambda x: _scalar_map(math.tanh, x),
-            lambda x: _scalar_map(math.exp, x),
-        )
-        out["particles"] = np.broadcast_to(particles[..., None], temp.shape)
-        out["heat"] = np.broadcast_to(heat[..., None], temp.shape)
-    return out
-
-
-def _local_coefficient(temp, value, slope, p):
-    """Attach a local slope to the precomputed value for the implicit JVP."""
-    t = _transport_temperature(temp, p)
-    return value + (t - jax.lax.stop_gradient(t)) * slope
 
 
 def _transport_temperature(temp, p):
@@ -238,8 +196,9 @@ def _resistivity(temp, p, coefficient):
         return coefficient, 0.0
     t = _transport_temperature(temp, p)
     capped = t > p.t_max_eta
-    eta = coefficient * (jnp.where(capped, p.t_max_eta, t) / p.profile.t0) ** -1.5
-    slope = -coefficient * 1.5 * t**-2.5 * p.profile.t0**1.5
+    t_eff = jnp.where(capped, p.t_max_eta, t) / p.profile.t0
+    eta = coefficient / (t_eff * jnp.sqrt(t_eff))
+    slope = -coefficient * 1.5 / (t * t * jnp.sqrt(t)) * (p.profile.t0 * math.sqrt(p.profile.t0))
     return eta, jnp.where(capped, 0.0, slope)
 
 
@@ -261,7 +220,7 @@ def weak_form(q, r, f, source, basis, physics=FullMHD(), psi_norm=None):
     return _weak_form(q, r, f, source, basis, physics, psi_norm, implicit=False)
 
 
-def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, coeff=None):
+def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit):
     q = jnp.asarray(q)
     u, dr, dz, dp = q[:4]
     ur, uz, up, rho, temp = u[3:]
@@ -281,11 +240,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, coeff=None):
 
     # Resistive induction, with the current integrated by parts. In the
     # toroidal equation the extra R in A3 gives the 2v + R v_R term.
-    if coeff and p.eta_t_dependent:
-        eta = _local_coefficient(temp, coeff["eta"], coeff["deta"], p)
-        deta = _local_coefficient(temp, coeff["deta"], coeff["d2eta"], p)
-    else:
-        eta, deta = _resistivity(temp, p, p.eta)
+    eta, deta = _resistivity(temp, p, p.eta)
     ar = rounded(v * (rounded(uz * bp) - rounded(up * bz)))
     az = rounded(v * (rounded(up * br) - rounded(ur * bp)))
     a3 = rounded(r * v * (rounded(ur * bz) - rounded(uz * br)))
@@ -372,22 +327,29 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, coeff=None):
         sp = -rounded(vz / r * c) + rounded(div_r / r * b)
         sr_k, sz_k, sp_k = -v / r**2 * b, v / r**2 * c, -v / r * div
         mu = p.viscosity
-        if coeff and p.viscosity_t_dependent:
-            mu = _local_coefficient(temp, coeff["mu"], coeff["dmu"], p)
-        elif p.viscosity_t_dependent:
-            mu *= (_transport_temperature(temp, p) / p.profile.t0) ** -1.5
+        if p.viscosity_t_dependent:
+            t_mu = _transport_temperature(temp, p) / p.profile.t0
+            mu = mu / (t_mu * jnp.sqrt(t_mu))
         mr, mz = mr + rounded(mu * sr), mz + rounded(mu * sz)
         mr_k, mz_k = mr_k + rounded(mu * sr_k), mz_k + rounded(mu * sz_k)
-        mp_k = zero
-        for field, stress, stress_k in ((br, sr, sr_k), (bz, sz, sz_k), (bp, sp, sp_k)):
-            mp += rounded(field * mu * stress)
-            mp_k += rounded(field * mu * stress_k)
+        fields = jnp.array([br, bz, bp])
+        stresses = jnp.stack((sr, sz, sp))
+        stresses_k = jnp.stack((sr_k, sz_k, sp_k))
+
+        def add_visc(i, acc):
+            mp_acc, mp_k_acc = acc
+            return (
+                mp_acc + rounded(fields[i] * mu * stresses[i]),
+                mp_k_acc + rounded(fields[i] * mu * stresses_k[i]),
+            )
+
+        mp, mp_k = jax.lax.fori_loop(0, 3, add_visc, (mp, zero))
         mp_k += rounded(pressure * bk)
     mp += rounded(pressure * bg)
     if p.has_sources:
         if psi_norm is None:
             raise ValueError("Source profiles require normalized flux")
-        particles, heat = (coeff["particles"], coeff["heat"]) if coeff else sources(psi_norm, p)
+        particles, heat = sources(psi_norm, p)
         mr -= rounded(v * particles * ur)
         mz -= rounded(v * particles * uz)
         mp -= rounded(
@@ -416,10 +378,9 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, coeff=None):
         density, density_k = diffuse(6, p.d_perp, p.d_parallel, density, density_k)
     if p.k_perp or p.k_parallel:
         parallel = p.k_parallel
-        if coeff and p.k_t_dependent:
-            parallel = _local_coefficient(temp, coeff["k"], coeff["dk"], p)
-        elif p.k_t_dependent:
-            parallel *= (_transport_temperature(temp, p) / p.profile.t0) ** 2.5
+        if p.k_t_dependent:
+            t_k = _transport_temperature(temp, p) / p.profile.t0
+            parallel = parallel * (t_k * t_k * jnp.sqrt(t_k))
             parallel = jnp.where(parallel > p.k_parallel_max, p.k_parallel_max, parallel)
         energy, energy_k = diffuse(7, p.k_perp, parallel, energy, zero)
     plain = jnp.stack((a3, ar, az, mr, mz, mp, density, energy), axis=-1)
@@ -477,7 +438,7 @@ def _trial_mass(q, r, f, basis):
     return m.transpose(0, 2, 1, 3)
 
 
-def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, coeff):
+def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis):
     """Differentiate along each trial function before summing force terms.
 
     Contracting a field Jacobian with the basis afterwards changes where
@@ -486,9 +447,7 @@ def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, coeff):
     """
 
     def residual(fields):
-        return _weak_form(
-            fields, r, f, source, basis, physics, psi_norm, implicit=True, coeff=coeff
-        )
+        return _weak_form(fields, r, f, source, basis, physics, psi_norm, implicit=True)
 
     _, linear = jax.linearize(residual, q)
 
@@ -559,14 +518,14 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     """Integrate all test and trial products on the 4x4 poloidal quadrature."""
     r, jac, basis = data["r"], data["jac"], data["basis"]
 
-    def point(q, r, f, source, h, psi_norm, coeff):
-        return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False, coeff=coeff)
+    def point(q, r, f, source, h, psi_norm):
+        return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False)
 
-    def trial(q, r, f, source, h, psi_norm, trial_basis, coeff):
-        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis, coeff)
+    def trial(q, r, f, source, h, psi_norm, trial_basis):
+        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis)
 
-    per_plane = jax.vmap(point, in_axes=(0, None, None, None, None, None, 0))
-    trial_planes = jax.vmap(trial, in_axes=(0, None, None, None, None, None, None, 0))
+    per_plane = jax.vmap(point, in_axes=(0, None, None, None, None, None))
+    trial_planes = jax.vmap(trial, in_axes=(0, None, None, None, None, None, None))
     q, tests, trials = data["q"], basis, basis
     if physics.hyperdiffusion:
         lap = q[:, :, 1, :] / r[:, None, None] + data["q2"][:, :, 0, :] + data["q2"][:, :, 2, :]
@@ -574,21 +533,17 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
         q = jnp.concatenate((q, lap[:, :, None, :]), axis=2)
         trials = jnp.concatenate((basis, lap_trial[:, :, None]), axis=2)
         tests = jnp.concatenate((basis, data["test_lap"][:, :, None]), axis=2)
-    coeff = data.get("coeff", {})
     rounded = jax.lax.optimization_barrier
-    rhs = jax.vmap(per_plane)(q, r, data["f"], data["source"], tests, data["psi_norm"], coeff)
+    rhs = jax.vmap(per_plane)(q, r, data["f"], data["source"], tests, data["psi_norm"])
     weights = gauss4()[1]
     w = jnp.outer(weights, weights).ravel()
     if physics.eta_ohmic:
 
-        def heat_point(q, q2, r, h, h2, grad, df, c, f):
-            if c and physics.eta_t_dependent:
-                eta, slope = c["ohmic"], c["dohmic"]
-            else:
-                eta, slope = _resistivity(q[0, 7], physics, physics.eta_ohmic)
+        def heat_point(q, q2, r, h, h2, grad, df, f):
+            eta, slope = _resistivity(q[0, 7], physics, physics.eta_ohmic)
             return heating(q, q2, r, h, h2, grad, df, eta, slope, physics, f)
 
-        by_plane = jax.vmap(heat_point, in_axes=(0, 0, None, None, None, None, None, 0, None))
+        by_plane = jax.vmap(heat_point, in_axes=(0, 0, None, None, None, None, None, None))
         heat, hp, hn, hnn = jax.vmap(by_plane)(
             data["q"],
             data["q2"],
@@ -597,7 +552,6 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             data["basis2"],
             data["grad_f"],
             data["fprime"],
-            coeff,
             data["f"],
         )
         rhs = rhs.at[:, :, 0, :, 7].add(rounded(heat))
@@ -627,7 +581,6 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             tests[i],
             data["psi_norm"][i],
             trials[i],
-            {k: arr[i] for k, arr in coeff.items()},
         )
         if physics.eta_ohmic:
             derivative = derivative.at[:, 0, :, 7, :, :3].add(rounded(hp[i, ..., :3]))
@@ -647,11 +600,24 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     return p, n, k, kn, rp, rk
 
 
-@partial(jax.jit, static_argnames=("physics", "cardinal"))
-def _batch(data, dt, physics, cardinal, gear=None):
+def _element_system(element, dt, physics, cardinal, gear=None):
     project = cardinal_sum if cardinal else combine
-    return jax.vmap(lambda element: project(*plane_integrals(element, dt, physics, gear=gear)))(
-        data
+    return project(*plane_integrals(element, dt, physics, gear=gear))
+
+
+def _batch(data, dt, physics, cardinal, gear=None):
+    return jax.vmap(lambda element: _element_system(element, dt, physics, cardinal, gear))(data)
+
+
+_jit_batch = partial(jax.jit, static_argnames=("physics", "cardinal"))(_batch)
+
+
+def element_systems(data, dt, physics=FullMHD(), *, batch_size=8, cardinal=False, gear=None):
+    """Evaluate all Model 710 elements in pure JAX using jax.lax.map."""
+    return jax.lax.map(
+        lambda element: _element_system(element, dt, physics, cardinal, gear),
+        data,
+        batch_size=batch_size,
     )
 
 
@@ -662,11 +628,8 @@ def batches(data, dt, physics=FullMHD(), batch_size=8, *, cardinal=False, gear=N
     if cardinal and physics.eta_ohmic:
         raise ValueError("Direct four-plane projection does not include second phi derivatives")
     count = len(data["r"])
-    coeff = _coefficients(data, physics)
-    if coeff:
-        data = dict(data, coeff=coeff)
     for start in range(0, count, batch_size):
         ids = np.minimum(start + np.arange(batch_size), count - 1)
-        a, b = _batch(jax.tree.map(itemgetter(ids), data), dt, physics, cardinal, gear)
+        a, b = _jit_batch(jax.tree.map(itemgetter(ids), data), dt, physics, cardinal, gear)
         size = min(batch_size, count - start)
         yield start, a[:size], b[:size]

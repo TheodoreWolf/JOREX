@@ -131,33 +131,39 @@ def _rule():
     return _parts(h), _parts(np.outer(w, w).ravel())
 
 
-def _integrate(a):
+def _integrate(a, axes=(0, 1, 3)):
     def add(x, y):
         return tuple(_Twofold(*x) + _Twofold(*y))
 
     # Keep the columns for reference, trial and difference separate.
-    return _Twofold(*jax.lax.reduce(tuple(a), (0.0, 0.0), add, (0, 1, 3)))
+    return _Twofold(*jax.lax.reduce(tuple(a), (0.0, 0.0), add, axes))
 
 
-def _alignment(components, weight, ref_square):
+def _alignment(comp, weight, ref_square):
     # Fit the complex multiple of the reference to the trial and to
     # trial - reference. The latter retains even a sub-ulp change in
     # phase. Orthogonalize pointwise to avoid subtracting two energies.
-    def split(component):
-        x = component.map(lambda a: a[:, :, :1])
-        ix = x.map(lambda a: jnp.stack((a[..., 1], -a[..., 0]), axis=-1))
-        return x, ix, component.map(lambda a: a[:, :, 1:])
-
-    arrays = [split(v) for v in components]
-    real = _integrate(weight * sum(x * y for x, _, y in arrays))
-    imag = _integrate(weight * sum(ix * y for _, ix, y in arrays))
+    x = comp.map(lambda a: a[:, :, :, :1])
+    ix = x.map(lambda a: jnp.stack((a[..., 1], -a[..., 0]), axis=-1))
+    y = comp.map(lambda a: a[:, :, :, 1:])
+    w = weight.map(lambda a: a[None])
+    axes = (0, 1, 2, 4)
+    real = _integrate(w * (x * y), axes=axes)
+    imag = _integrate(w * (ix * y), axes=axes)
     safe = _Twofold(jnp.where(ref_square.high == 0, 1.0, ref_square.high), ref_square.low)
-    u, v = ((p / safe).map(lambda a: a[None, None, :, None]) for p in (real, imag))
-    residual = [y - (x * u + ix * v) for x, ix, y in arrays]
-    return real, imag, _integrate(weight * sum(z * z for z in residual))
+    u = (real / safe).map(lambda a: a[None, None, None, :, None])
+    v = (imag / safe).map(lambda a: a[None, None, None, :, None])
+    residual = y - (x * u + ix * v)
+    return real, imag, _integrate(w * (residual * residual), axes=axes)
 
 
-@partial(jax.jit, static_argnames=("fit", "mean"))
+def _stack_twofold(parts):
+    return _Twofold(
+        jnp.stack(tuple(p.high for p in parts), axis=0),
+        jnp.stack(tuple(p.low for p in parts), axis=0),
+    )
+
+
 def _energy(coeff, size, basis, weights, *, fit, mean):
     # Reconstruct geometry and all three sets of magnetic coefficients in
     # the same loop. Coefficients are exact high/low input differences.
@@ -204,14 +210,17 @@ def _energy(coeff, size, basis, weights, *, fit, mean):
             bz = (dp(1) - dr(0)) / r
             bp = dr(2) - dz(1)
         value = factor * r * (br * br + bz * bz + bp * bp)
-        components, weight = (br, bz, bp), factor * r
+        components, weight = _stack_twofold((br, bz, bp)), factor * r
     else:
         a, b = dr(0), dz(0)
         value = factor * (a * a + b * b) / r
-        components, weight = (a, b), factor / r
+        components, weight = _stack_twofold((a, b)), factor / r
     square = _integrate(value)
     aligned = _alignment(components, weight, square.at(0)) if fit else None
     return square, jnp.all((jac.high > 0) & (r.high > 0)), aligned
+
+
+_jit_energy = partial(jax.jit, static_argnames=("fit", "mean"))(_energy)
 
 
 def _normalized(x):
@@ -292,7 +301,7 @@ def magnetic_comparison(actual: Restart, expected: Restart) -> MagneticCompariso
 def _squares(actual, expected, *, fit, mean):
     c, powers = _pack(actual, expected, mean=mean)
     size = expected.size.reshape(-1, 16)
-    energy, valid, aligned = jax.device_get(_energy(c, size, *_rule(), fit=fit, mean=mean))
+    energy, valid, aligned = jax.device_get(_jit_energy(c, size, *_rule(), fit=fit, mean=mean))
     if not valid or not np.isfinite(energy).all() or (energy.high < 0).any():
         raise ValueError("Invalid magnetic quadrature")
     factor = _PI if expected.model == 710 else Decimal(1)

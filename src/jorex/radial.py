@@ -1,5 +1,7 @@
 """JAX block-tridiagonal solves for a circular mesh ordered by radial ring."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as la
@@ -32,7 +34,6 @@ def family_bands(data, slots, rings, pad, width, family):
     return bands.at[1, 0, first, first].set(1.0)
 
 
-@jax.jit
 def factor(bands):
     """Equilibrate and eliminate one radial ring at a time, reusing LU in GMRES."""
 
@@ -97,19 +98,32 @@ def apply_family(bands, factored, vector):
     return (x + _solve(factored, residual)).ravel()[pad:]
 
 
-def build_preconditioner(matrix, ring_blocks, data):
-    rings, pad, slots = partition(matrix, ring_blocks)
-
-    families = []
-    for constant in (True, False):
-        ids = np.flatnonzero((np.arange(matrix.blocksize[0]) % 3 == 0) == constant)
-        bands = family_bands(data, slots, rings, pad, ring_blocks, ids)
-        factors = factor(bands)
-        families.append((bands, factors))
-    return tuple(families)
+def _build_families(data, slots, *, rings, pad, ring_blocks, block_width):
+    """Extract and factor both principal mode families without nested JIT."""
+    ids_const = np.flatnonzero(np.arange(block_width) % 3 == 0)
+    ids_harm = np.flatnonzero(np.arange(block_width) % 3 != 0)
+    bands_const = family_bands(data, slots, rings, pad, ring_blocks, ids_const)
+    bands_harm = family_bands(data, slots, rings, pad, ring_blocks, ids_harm)
+    return ((bands_const, factor(bands_const)), (bands_harm, factor(bands_harm)))
 
 
-@jax.jit
+_jit_build_families = partial(
+    jax.jit, static_argnames=("rings", "pad", "ring_blocks", "block_width")
+)(_build_families)
+
+
+def build_preconditioner(matrix, ring_blocks, data, *, partitioned=None):
+    rings, pad, slots = partition(matrix, ring_blocks) if partitioned is None else partitioned
+    return _jit_build_families(
+        data,
+        slots,
+        rings=rings,
+        pad=pad,
+        ring_blocks=ring_blocks,
+        block_width=matrix.blocksize[0],
+    )
+
+
 def apply(families, vector):
     v = vector.reshape(-1, 3)
     a = apply_family(*families[0], v[:, 0])

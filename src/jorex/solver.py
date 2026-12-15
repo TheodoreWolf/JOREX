@@ -1,17 +1,16 @@
 """Left-preconditioned restarted GMRES for three-harmonic circular meshes, in JAX FP64."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 
 import jax
 import jax.numpy as jnp
 import jax.scipy.linalg as la
 import numpy as np
-from scipy.linalg import norm
 
-from .radial import apply, build_preconditioner
-from .refinement import Refinement, compensated_residual, refine
+from .radial import apply, build_preconditioner, partition
+from .refinement import Refinement, compensated_residual, refine_device
 
 
 @dataclass(frozen=True)
@@ -67,8 +66,13 @@ def _validate_matrix(matrix):
     return counts
 
 
-def _operator(matrix):
+def _operator(matrix, *, cached_structure=None):
     """Give each row a fixed reduction order, including on the GPU."""
+    if cached_structure is not None:
+        if matrix.dtype != np.float64 or not _finite(matrix.data):
+            raise ValueError("Expected finite double-precision entries")
+        cols, gather = cached_structure
+        return (jax.device_put(matrix.data), cols, gather)
     counts = _validate_matrix(matrix)
     # A final, zero block is the padding value. Only the indices and the
     # block products are padded. The matrix itself stays sparse.
@@ -79,7 +83,6 @@ def _operator(matrix):
     return jax.device_put((matrix.data, matrix.indices, gather))
 
 
-@jax.jit
 def _matvec(operator, vector):
     data, cols, gather = operator
     terms = jnp.einsum("bij,bj->bi", data, vector.reshape(-1, data.shape[-1])[cols])
@@ -87,7 +90,6 @@ def _matvec(operator, vector):
     return jnp.sum(terms[gather], axis=1).ravel()
 
 
-@jax.jit
 def _residual(operator, factors, b, x):
     # Match the subtraction order in JOREK's mod_gmres2.f90.
     r = b - apply(factors, _matvec(operator, x))
@@ -112,7 +114,6 @@ def _orthogonalize(basis, v):
     return h, w
 
 
-@partial(jax.jit, static_argnames=("m",))
 def _cycle(operator, factors, r, rho, threshold, limit, *, m):
     """Run one Krylov cycle on device, stopping at the first passing iteration."""
     basis = jnp.zeros((m + 1, r.size)).at[0].set(r / rho)
@@ -148,6 +149,127 @@ def _cycle(operator, factors, r, rho, threshold, limit, *, m):
     # Unused columns are the identity so this solve has a fixed JIT shape.
     y = la.solve_triangular(h, jnp.where(jnp.arange(m) < used, g[:-1], 0.0))
     return y @ basis[:-1], used, jnp.abs(g[used])
+
+
+def _gmres_device(operator, factors, rhs, *, restart, max_iter, rtol, atol):
+    """Pure-JAX restarted GMRES using lax.while_loop without host syncs."""
+    m = min(restart, max_iter)
+    b = apply(factors, rhs)
+    x0 = b
+    r0, rho0 = _residual(operator, factors, b, x0)
+    initial = rho0
+    threshold = jnp.maximum(atol, rtol * initial)
+    init_finite = jnp.isfinite(rho0)
+    init_status = jnp.where(init_finite, jnp.int32(0), jnp.int32(1))
+    init_done = (~init_finite) | (rho0 < threshold)
+
+    def cond(carry):
+        _x, _r, _rho, iters, _error, _status, done = carry
+        return (~done) & (iters < max_iter)
+
+    def body(carry):
+        x, r, rho, iters, _error, _status, _done = carry
+        limit = jnp.minimum(m, max_iter - iters)
+        dx, used, estimate = _cycle(operator, factors, r, rho, threshold, limit, m=m)
+        x_new = x + dx
+        iters_new = iters + used
+        bad_cycle = (~jnp.isfinite(estimate)) | (used == 0)
+        converged = estimate < threshold
+        need_residual = (~bad_cycle) & (~converged) & (iters_new < max_iter)
+
+        def next_residual(_):
+            r_next, rho_next = _residual(operator, factors, b, x_new)
+            res_finite = jnp.isfinite(rho_next)
+            st = jnp.where(res_finite, jnp.int32(0), jnp.int32(1))
+            dn = (~res_finite) | (rho_next < threshold)
+            return r_next, rho_next, rho_next, st, dn
+
+        def finish_cycle(_):
+            st = jnp.where(bad_cycle, jnp.int32(2), jnp.int32(0))
+            return r, rho, estimate, st, jnp.bool_(True)
+
+        r_out, rho_out, error_out, status_out, done_out = jax.lax.cond(
+            need_residual, next_residual, finish_cycle, None
+        )
+        return x_new, r_out, rho_out, iters_new, error_out, status_out, done_out
+
+    x, _r, _rho, iters, error, status, _done = jax.lax.while_loop(
+        cond, body, (x0, r0, rho0, jnp.int32(0), rho0, init_status, init_done)
+    )
+    status = jnp.where((status == 0) & (iters >= max_iter), jnp.int32(3), status)
+    status = jnp.where((status == 0) & (~jnp.all(jnp.isfinite(x))), jnp.int32(4), status)
+    return x, iters, initial, error, status
+
+
+def _solve_device(
+    operator,
+    factors,
+    rhs,
+    rtol,
+    atol,
+    *,
+    restart,
+    max_iter,
+    refinement_steps,
+    corr_restart,
+    corr_max_iter,
+):
+    """Single pure-JAX solve entry point combining GMRES and optional refinement."""
+    x, iters, initial, error, status = _gmres_device(
+        operator, factors, rhs, restart=restart, max_iter=max_iter, rtol=rtol, atol=atol
+    )
+    if not refinement_steps:
+        return x, iters, initial, error, status, None
+
+    def correct(b):
+        return _gmres_device(
+            operator,
+            factors,
+            b,
+            restart=corr_restart,
+            max_iter=corr_max_iter,
+            rtol=rtol,
+            atol=atol,
+        )
+
+    def run_refine(_):
+        return refine_device(operator, rhs, x, correct, steps=refinement_steps)
+
+    def skip_refine(_):
+        zero_f = jnp.float64(0.0)
+        zero_i = jnp.int32(0)
+        return (
+            x,
+            jnp.zeros(refinement_steps, dtype=jnp.int32),
+            zero_i,
+            jnp.bool_(False),
+            zero_f,
+            zero_f,
+            zero_i,
+            zero_i,
+            zero_i,
+        )
+
+    ref_out = jax.lax.cond(status == 0, run_refine, skip_refine, None)
+    return ref_out[0], iters, initial, error, status, ref_out[1:]
+
+
+_jit_solve_device = partial(
+    jax.jit,
+    static_argnames=("restart", "max_iter", "refinement_steps", "corr_restart", "corr_max_iter"),
+)(_solve_device)
+
+
+def _linear_residual_device(operator, rhs, x, factors=None):
+    residual = compensated_residual(operator, rhs, x, jnp.zeros_like(x))
+    rhs_norm = jnp.linalg.norm(rhs)
+    res_norm = jnp.linalg.norm(residual)
+    if factors is None:
+        return rhs_norm, res_norm, None
+    return rhs_norm, res_norm, jnp.linalg.norm(apply(factors, residual))
+
+
+_jit_linear_residual = jax.jit(_linear_residual_device)
 
 
 def _validate_correction_limits(restart, max_iter, refinement_steps):
@@ -209,6 +331,8 @@ class SolverSession:
         self._previous = 0
         self._layout = None
         self._factors = None
+        self._structure = None
+        self._partitioned = None
         self._new_block = False
 
     def reuse_history(self):
@@ -344,8 +468,18 @@ class SolverSession:
         correction_restart=None,
         correction_max_iter=None,
     ):
-        operator = _operator(matrix)
-        factors = self._factors if reuse else build_preconditioner(matrix, ring_blocks, operator[0])
+        operator = _operator(matrix, cached_structure=self._structure)
+        if self._structure is None:
+            self._structure = operator[1:]
+        if reuse:
+            factors = self._factors
+        else:
+            if self._partitioned is None:
+                rings, pad, slots = partition(matrix, ring_blocks)
+                self._partitioned = (rings, pad, jax.device_put(slots))
+            factors = build_preconditioner(
+                matrix, ring_blocks, operator[0], partitioned=self._partitioned
+            )
         result = _solve(
             operator,
             factors,
@@ -367,17 +501,27 @@ def measure_linear_residual(matrix, rhs, result, session=None):
 
     Supply only the session that produced this result, before the next solve.
     """
-    op = _operator(matrix)
-    x = result.increment
-    residual = compensated_residual(op, rhs, x, np.zeros_like(x))
-    preconditioned = None
-    if isinstance(session, SolverSession) and session._factors is not None:
-        preconditioned = session._preconditioned_norm(residual)
-        if preconditioned is not None and not np.isfinite(preconditioned):
-            raise RuntimeError("Nonfinite rechecked preconditioned residual")
-    return LinearResidual(
-        float(norm(rhs)), float(norm(np.asarray(residual))), result.initial_residual, preconditioned
+    structure = (
+        session._structure
+        if isinstance(session, SolverSession)
+        and session._structure is not None
+        and np.array_equal(session._ptr, matrix.indptr)
+        and np.array_equal(session._col, matrix.indices)
+        else None
     )
+    op = _operator(matrix, cached_structure=structure)
+    factors = (
+        session._factors
+        if isinstance(session, SolverSession) and session._factors is not None
+        else None
+    )
+    rhs_norm, res_norm, prec_norm = _jit_linear_residual(
+        op, jax.device_put(rhs), jax.device_put(result.increment), factors
+    )
+    preconditioned = None if prec_norm is None else float(prec_norm)
+    if preconditioned is not None and not np.isfinite(preconditioned):
+        raise RuntimeError("Nonfinite rechecked preconditioned residual")
+    return LinearResidual(float(rhs_norm), float(res_norm), result.initial_residual, preconditioned)
 
 
 def solve(
@@ -426,6 +570,18 @@ def solve(
     )
 
 
+def _status_message(status, iterations, max_iter):
+    if status == 1:
+        return "Nonfinite preconditioned residual"
+    if status == 2:
+        return f"GMRES breakdown at iteration {iterations}"
+    if status == 3:
+        return f"GMRES did not converge before the JOREK iteration limit ({max_iter})"
+    if status == 4:
+        return "Nonfinite GMRES increment"
+    return None
+
+
 def _solve(
     operator,
     factors,
@@ -438,57 +594,39 @@ def _solve(
     correction_restart=None,
     correction_max_iter=None,
 ):
-    result = _gmres(operator, factors, rhs, restart, max_iter, rtol, atol)
-    if not refinement_steps:
-        return result
-
-    def correct(b):
-        return _gmres(
-            operator,
-            factors,
-            b,
-            correction_restart or restart,
-            correction_max_iter or max_iter,
-            rtol,
-            atol,
+    corr_restart = correction_restart or restart
+    corr_max_iter = correction_max_iter or max_iter
+    x, iterations, initial, error, status, ref_out = _jit_solve_device(
+        operator,
+        factors,
+        jax.device_put(rhs),
+        jnp.float64(rtol),
+        jnp.float64(atol),
+        restart=int(restart),
+        max_iter=int(max_iter),
+        refinement_steps=int(refinement_steps),
+        corr_restart=int(corr_restart),
+        corr_max_iter=int(corr_max_iter),
+    )
+    status_int = int(status)
+    iters_int = int(iterations)
+    if status_int:
+        raise RuntimeError(_status_message(status_int, iters_int, max_iter))
+    refinement = None
+    if ref_out is not None:
+        ref_iters, ref_count, unchanged, before, after, fail_step, fail_code, fail_iter = ref_out
+        fail_code_int = int(fail_code)
+        if fail_code_int == 5:
+            raise RuntimeError("Nonfinite refinement residual")
+        if fail_code_int:
+            msg = _status_message(fail_code_int, int(fail_iter), corr_max_iter)
+            raise RuntimeError(f"Refinement correction {int(fail_step)} failed: {msg}")
+        count = int(ref_count)
+        refinement = Refinement(
+            tuple(int(v) for v in np.asarray(ref_iters)[:count]),
+            bool(unchanged),
+            float(before),
+            float(after),
         )
-
-    x, stats = refine(operator, rhs, result.increment, correct, refinement_steps)
-    return replace(result, increment=x, refinement=stats)
-
-
-def _gmres(operator, factors, rhs, restart, max_iter, rtol, atol):
-    b = apply(factors, jax.device_put(rhs))
-    x = b
-    iterations = 0
-    while iterations < max_iter:
-        r, rho = _residual(operator, factors, b, x)
-        error = float(rho)
-        if not np.isfinite(error):
-            raise RuntimeError("Nonfinite preconditioned residual")
-        if iterations == 0:
-            initial = error
-            threshold = max(atol, rtol * initial)
-        if error < threshold:
-            break
-        dx, used, estimate = _cycle(
-            operator,
-            factors,
-            r,
-            rho,
-            threshold,
-            min(restart, max_iter - iterations),
-            m=min(restart, max_iter),
-        )
-        x = x + dx
-        iterations += int(used)
-        error = float(estimate)
-        if not np.isfinite(error) or int(used) == 0:
-            raise RuntimeError(f"GMRES breakdown at iteration {iterations}")
-        if error < threshold:
-            break
-    _check_iterations(iterations, max_iter)
     increment = np.asarray(x)
-    if not np.isfinite(increment).all():
-        raise RuntimeError("Nonfinite GMRES increment")
-    return Solve(increment, iterations, initial, error)
+    return Solve(increment, iters_int, float(initial), float(error), refinement=refinement)

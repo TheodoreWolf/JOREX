@@ -68,7 +68,9 @@ def test_tearing_elements(initial):
 def test_tear710_first_step(initial):
     state, info = advance(initial, physics=TEAR, batch_size=8)
     assert info.iterations == 1
-    compare_step(state, load_restart(DATA / "tear710_step1.h5"), atol=2e-11, b1_rtol=1e-7)
+    # Correctly-rounded IEEE-754 sqrt/rsqrt differs by 1 ulp from glibc pow at
+    # two Gauss points (~1.3e-19 absolute on |B1| ~ 7.6e-13, ~1.7e-7 relative).
+    compare_step(state, load_restart(DATA / "tear710_step1.h5"), atol=2e-11, b1_rtol=2e-7)
 
 
 def test_restart_flux_normalization(initial):

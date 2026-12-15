@@ -31,7 +31,6 @@ def _accumulate(a, b):
     return high, middle, (a[2] + b[2]) + (tail + carry)
 
 
-@jax.jit
 def compensated_residual(operator, rhs, x, low):
     """Compute b - A (x + low) before rounding the residual to FP64.
 
@@ -66,11 +65,101 @@ def compensated_residual(operator, rhs, x, low):
     return (value + (carry + tail)).ravel()
 
 
-@jax.jit
 def _update(x, low, delta):
     high, error = two_sum(x, delta)
     value, tail = two_sum(high, error + low)
     return value, tail, jnp.all(x == value)
+
+
+def refine_device(operator, rhs, increment, solve_correction, *, steps):
+    """Run up to steps compensated refinement passes on device via lax.while_loop."""
+    zero = jnp.zeros_like(increment)
+    rhs_norm = jnp.linalg.norm(rhs)
+    scale = jnp.where(rhs_norm == 0, 1.0, rhs_norm)
+    r0 = compensated_residual(operator, rhs, increment, zero)
+    r0_finite = jnp.all(jnp.isfinite(r0))
+    before = jnp.linalg.norm(r0) / scale
+
+    init_carry = (
+        jnp.int32(0),
+        increment,
+        zero,
+        r0,
+        jnp.zeros(steps, dtype=jnp.int32),
+        jnp.int32(0),
+        jnp.bool_(False),
+        jnp.int32(0),
+        jnp.where(r0_finite, jnp.int32(0), jnp.int32(5)),
+        jnp.int32(0),
+        ~r0_finite,
+    )
+
+    def cond(carry):
+        k, *_rest, done = carry
+        return (~done) & (k < steps)
+
+    def body(carry):
+        k, x, low, r_prev, iters, count, _unchanged, _fstep, _fcode, _fiter, _done = carry
+        r_cur = jax.lax.cond(
+            k > 0,
+            lambda _: compensated_residual(operator, rhs, x, low),
+            lambda _: r_prev,
+            None,
+        )
+        r_finite = jnp.all(jnp.isfinite(r_cur))
+        peak = jnp.max(jnp.abs(r_cur))
+        should_solve = r_finite & (peak > 0)
+
+        def do_solve(operand):
+            k_i, x_i, low_i, r_i, iters_i, count_i, peak_i = operand
+            _, exp = jnp.frexp(peak_i)
+            shift = -exp
+            corr_x, corr_iter, _, _, corr_status = solve_correction(jnp.ldexp(r_i, shift))
+            corr_ok = corr_status == 0
+            delta = jnp.ldexp(corr_x, -shift)
+            x_upd, low_upd, is_unchanged = _update(x_i, low_i, delta)
+            return (
+                jnp.where(corr_ok, x_upd, x_i),
+                jnp.where(corr_ok, low_upd, low_i),
+                jnp.where(corr_ok, iters_i.at[k_i].set(corr_iter), iters_i),
+                jnp.where(corr_ok, k_i + 1, count_i),
+                jnp.where(corr_ok, is_unchanged, jnp.bool_(False)),
+                jnp.where(corr_ok, jnp.int32(0), k_i + 1),
+                jnp.where(corr_ok, jnp.int32(0), corr_status),
+                jnp.where(corr_ok, jnp.int32(0), corr_iter),
+                (~corr_ok) | is_unchanged,
+            )
+
+        def do_stop(operand):
+            _k_i, x_i, low_i, _r_i, iters_i, count_i, _peak_i = operand
+            return (
+                x_i,
+                low_i,
+                iters_i,
+                count_i,
+                r_finite,
+                jnp.int32(0),
+                jnp.where(r_finite, jnp.int32(0), jnp.int32(5)),
+                jnp.int32(0),
+                jnp.bool_(True),
+            )
+
+        res = jax.lax.cond(should_solve, do_solve, do_stop, (k, x, low, r_cur, iters, count, peak))
+        return (k + 1, res[0], res[1], r_cur, *res[2:])
+
+    _, x, _, r_last, iters, count, unchanged, fail_step, fail_code, fail_iter, _ = (
+        jax.lax.while_loop(cond, body, init_carry)
+    )
+    r_after = jax.lax.cond(
+        fail_code == 0,
+        lambda _: compensated_residual(operator, rhs, x, zero),
+        lambda _: r_last,
+        None,
+    )
+    after_finite = jnp.all(jnp.isfinite(r_after))
+    fail_code = jnp.where((fail_code == 0) & (~after_finite), jnp.int32(5), fail_code)
+    after = jnp.linalg.norm(r_after) / scale
+    return x, iters, count, unchanged, before, after, fail_step, fail_code, fail_iter
 
 
 def refine(operator, rhs, increment, solve_correction, steps):

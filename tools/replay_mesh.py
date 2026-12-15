@@ -10,6 +10,15 @@ from jorex.restart import load_restart
 from jorex.tearing import tearing_element
 
 
+def _evaluate_batch(values, deltas, x, vertices, size, psi_axis, psi_bnd):
+    return jax.vmap(tearing_element, in_axes=(0, 0, 0, 0, None, None))(
+        values[vertices], deltas[vertices], x[vertices], size, psi_axis, psi_bnd
+    )
+
+
+_jit_evaluate_batch = jax.jit(_evaluate_batch)
+
+
 def replay(state, psi_axis, psi_bnd, batch_size):
     """Yield (start index, local matrices, RHS vectors) without storing a whole mesh of matrices."""
     if (state.n_tor, state.n_plane, state.n_period, state.tstep) != (3, 4, 1, 3000.0):
@@ -21,19 +30,16 @@ def replay(state, psi_axis, psi_bnd, batch_size):
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     values, deltas, x = jax.device_put((state.values, state.deltas, state.x))
-
-    @jax.jit
-    def evaluate(values, deltas, x, vertices, size):
-        return jax.vmap(tearing_element, in_axes=(0, 0, 0, 0, None, None))(
-            values[vertices], deltas[vertices], x[vertices], size, psi_axis, psi_bnd
-        )
+    psi_axis, psi_bnd = jax.device_put((float(psi_axis), float(psi_bnd)))
 
     n = len(state.vertex)
     batch_size = min(batch_size, n)
     for start in range(0, n, batch_size):
         # Pad the final tile with valid elements so it reuses the compiled executable.
         indices = np.minimum(start + np.arange(batch_size), n - 1)
-        matrix, rhs = evaluate(values, deltas, x, state.vertex[indices], state.size[indices])
+        matrix, rhs = _jit_evaluate_batch(
+            values, deltas, x, state.vertex[indices], state.size[indices], psi_axis, psi_bnd
+        )
         count = min(n - start, batch_size)
         yield start, matrix[:count], rhs[:count]
 
