@@ -11,9 +11,9 @@ import numpy as np
 from . import positivity
 from .assembly import assemble, unpack_increment
 from .bootstrap import bootstrap_surfaces
-from .device_assembly import DeviceBSR, _get_chunk_schedules, _get_plan
+from .device_assembly import DeviceBSR, _get_chunk_schedules, _get_device_mesh, _get_plan
 from .equilibrium import fixed_boundary_fluxes
-from .kink import CircularProfile, _table, kink_inputs
+from .kink import CircularProfile, _table_device, kink_inputs
 from .krylov import validate_krylov
 from .legacy import archived_drive
 from .model199 import ReducedMHD, reduced_element_system
@@ -158,16 +158,17 @@ def _step_system(
                 state, linear_run=linear_run, fix_axis_nodes=fix_axis, driven_slots=driven_slots
             )
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
-            grid, y, dy = _table(physics.profile, physics.ff_coef6)
+            x_dev, vertex_dev, size_dev, edges_dev, fprof_dev = _get_device_mesh(state, edges)
+            grid, y, dy = _table_device(physics.profile, physics.ff_coef6)
             blocks, rhs, valid_elem, has_outer, valid_flux, valid_geom, init_out = (
                 _jit_assemble_710(
                     state.values,
                     state.deltas,
-                    state.x,
-                    state.fprof_eq,
-                    state.vertex,
-                    state.size,
-                    edges,
+                    x_dev,
+                    fprof_dev,
+                    vertex_dev,
+                    size_dev,
+                    edges_dev,
                     jnp.float64(0.0 if initial is None else initial),
                     archive,
                     grid,
@@ -189,16 +190,19 @@ def _step_system(
                     n_period=state.n_period,
                 )
             )
-            if not bool(has_outer):
+            has_outer_v, valid_flux_v, valid_geom_v, valid_elem_v, init_val = jax.device_get(
+                (has_outer, valid_flux, valid_geom, valid_elem, init_out)
+            )
+            if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
-            if not bool(valid_flux):
+            if not bool(valid_flux_v):
                 raise ValueError("Expected the magnetic axis below the boundary flux")
-            if not bool(valid_geom):
+            if not bool(valid_geom_v):
                 raise ValueError("Model 710 requires positive R and element Jacobians")
-            if not bool(valid_elem):
+            if not bool(valid_elem_v):
                 raise ValueError("Non-finite element contribution")
-            state = replace(state, initial_flux_width=float(init_out))
-            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr)
+            state = replace(state, initial_flux_width=float(init_val))
+            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             data, width = kink_inputs(
                 state,
@@ -227,13 +231,14 @@ def _step_system(
         if device_assembly:
             plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis)
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
+            x_dev, vertex_dev, size_dev, edges_dev, _ = _get_device_mesh(state, edges)
             blocks, rhs, valid_elem, has_outer, valid_flux = _jit_assemble_199_general(
                 state.values,
                 state.deltas,
-                state.x,
-                state.vertex,
-                state.size,
-                edges,
+                x_dev,
+                vertex_dev,
+                size_dev,
+                edges_dev,
                 jnp.float64(state.tstep),
                 jnp.float64(dt_prev),
                 physics,
@@ -247,13 +252,16 @@ def _step_system(
                 n_period=state.n_period,
                 batch_size=int(batch_size),
             )
-            if not bool(has_outer):
+            has_outer_v, valid_flux_v, valid_elem_v = jax.device_get(
+                (has_outer, valid_flux, valid_elem)
+            )
+            if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
-            if not bool(valid_flux):
+            if not bool(valid_flux_v):
                 raise ValueError("Expected the magnetic axis below the boundary flux")
-            if not bool(valid_elem):
+            if not bool(valid_elem_v):
                 raise ValueError("Non-finite element contribution")
-            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr)
+            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             local = _reduced_batches(state, physics, dt_prev, batch_size)
             matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
@@ -263,12 +271,13 @@ def _step_system(
         if device_assembly:
             plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis)
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
+            x_dev, vertex_dev, size_dev, edges_dev, _ = _get_device_mesh(state, edges)
             blocks, rhs, valid_elem, has_outer, valid_flux = _jit_assemble_199(
                 state.values,
-                state.x,
-                state.vertex,
-                state.size,
-                edges,
+                x_dev,
+                vertex_dev,
+                size_dev,
+                edges_dev,
                 jnp.float64(state.tstep),
                 block_sched,
                 row_sched,
@@ -277,13 +286,16 @@ def _step_system(
                 n_rows=len(plan.layout.indptr) - 1,
                 batch_size=int(batch_size),
             )
-            if not bool(has_outer):
+            has_outer_v, valid_flux_v, valid_elem_v = jax.device_get(
+                (has_outer, valid_flux, valid_elem)
+            )
+            if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
-            if not bool(valid_flux):
+            if not bool(valid_flux_v):
                 raise ValueError("Expected the magnetic axis below the boundary flux")
-            if not bool(valid_elem):
+            if not bool(valid_elem_v):
                 raise ValueError("Non-finite element contribution")
-            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr)
+            matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             local = ordered_batches(state, batch_size)
             matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)

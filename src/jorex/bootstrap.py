@@ -1,7 +1,7 @@
 """Sauter bootstrap current on nested, fixed-boundary magnetic surfaces."""
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from numbers import Integral, Real
 from typing import NamedTuple
 
@@ -328,8 +328,7 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
     ft = jnp.concatenate([jnp.zeros(1), ft])
     data = jnp.stack([q, ft, average], axis=-1)
     # The knots are uniform, so this matrix is independent of the state.
-    matrix = 4.0 * np.eye(count - 2) + np.eye(count - 2, k=1) + np.eye(count - 2, k=-1)
-    curvature = jnp.asarray(np.linalg.inv(matrix)) @ (
+    curvature = jnp.asarray(_spline_inverse(count)) @ (
         6.0 / spacing**2 * jnp.diff(data, n=2, axis=0)
     )
     return BootstrapSurfaces(
@@ -338,6 +337,22 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
 
 
 _jit_bootstrap_surfaces = partial(jax.jit, static_argnames=("options",))(_bootstrap_surfaces)
+
+
+@lru_cache(maxsize=8)
+def _spline_inverse(count):
+    matrix = 4.0 * np.eye(count - 2) + np.eye(count - 2, k=1) + np.eye(count - 2, k=-1)
+    return np.linalg.inv(matrix)
+
+
+def _bootstrap_valid(table):
+    finite = jnp.bool_(True)
+    for value in table:
+        finite = finite & jnp.all(jnp.isfinite(value))
+    return finite & (table.minor_radius > 0.0)
+
+
+_jit_bootstrap_valid = jax.jit(_bootstrap_valid)
 
 
 def bootstrap_surfaces(state, *, f0, options=Bootstrap()):
@@ -354,7 +369,7 @@ def bootstrap_surfaces(state, *, f0, options=Bootstrap()):
         options,
         None if not state.full_mhd else state.fprof_eq[state.vertex] * state.size,
     )
-    if not all(np.isfinite(v).all() for v in table) or table.minor_radius <= 0:
+    if not bool(_jit_bootstrap_valid(table)):
         raise ValueError("Could not find nested bootstrap surfaces")
     return table
 

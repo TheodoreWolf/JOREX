@@ -372,9 +372,10 @@ def interpolate_planes(state: Restart, *, second=False) -> dict[str, np.ndarray]
         n_plane=state.n_plane,
         n_period=state.n_period,
     )
-    if not bool(has_outer):
+    has_outer_val, valid_flux_val = jax.device_get((has_outer, valid_flux))
+    if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
-    if not bool(valid_flux):
+    if not bool(valid_flux_val):
         raise ValueError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)
 
@@ -393,8 +394,9 @@ def ordered_inputs(state: Restart) -> dict[str, np.ndarray]:
         n_plane=state.n_plane,
         n_period=state.n_period,
     )
-    if not bool(has_outer):
+    has_outer_val, valid_flux_val = jax.device_get((has_outer, valid_flux))
+    if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
-    if not bool(valid_flux):
+    if not bool(valid_flux_val):
         raise ValueError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)

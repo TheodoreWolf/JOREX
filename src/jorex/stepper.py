@@ -9,10 +9,16 @@ import jax.numpy as jnp
 import numpy as np
 
 from .bootstrap import _bootstrap_surfaces
-from .device_assembly import DeviceBSR, _get_chunk_schedules, _get_plan, assemble_chunked
+from .device_assembly import (
+    DeviceBSR,
+    _get_chunk_schedules,
+    _get_device_mesh,
+    _get_plan,
+    assemble_chunked,
+)
 from .equilibrium import _circular_fluxes_device, limiter_edges
 from .fourier import synthesize, validate_spectrum
-from .kink import _table, kink_inputs_device
+from .kink import _table_device, kink_inputs_device
 from .krylov import validate_krylov
 from .layout import FieldLayout
 from .legacy import ArchivedDrive, archived_drive
@@ -1024,15 +1030,14 @@ def prepare_stepper(
     )
     linear_run = isinstance(physics, (FullMHD, ReducedMHD)) and physics.linear_run
     fix_axis = isinstance(physics, (FullMHD, ReducedMHD)) and physics.fix_axis_nodes
+    x_dev, vertex_dev, size_dev, edges_dev, fprof_dev = _get_device_mesh(state, edges)
     if state.full_mhd:
         if state.fprof_eq is None:
             raise ValueError("Model 710 requires Fprof_eq")
         if state.initial_flux_width is None and state.index_now != 0:
             raise ValueError("Missing initial flux width")
         archive = archived_drive(state, physics.two_rank, rank_one_flux_width)
-        grid, y, dy = _table(physics.profile, physics.ff_coef6)
-        grid_dev, y_dev, dy_dev = jax.device_put((grid, y, dy))
-        fprof_dev = jax.device_put(state.fprof_eq)
+        grid_dev, y_dev, dy_dev = _table_device(physics.profile, physics.ff_coef6)
         second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
         history = bool(_is_active(physics.zeta))
         linear_stride = state.n_tor if linear_run else 0
@@ -1079,10 +1084,10 @@ def prepare_stepper(
         n_blocks=n_blocks,
         n_rows=n_rows,
         batch_size=int(batch_size),
-        x=jax.device_put(state.x),
-        vertex=jax.device_put(state.vertex),
-        size=jax.device_put(state.size),
-        boundary=jax.device_put(edges),
+        x=x_dev,
+        vertex=vertex_dev,
+        size=size_dev,
+        boundary=edges_dev,
         index=jax.device_put(state.index),
         block_sched=block_sched,
         row_sched=row_sched,

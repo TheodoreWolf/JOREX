@@ -112,6 +112,17 @@ def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
     return grid, y, _derivative(grid, y)
 
 
+@lru_cache(maxsize=32)
+def _table_device_for(profile, ff_coef6, device):
+    return jax.device_put(_table(profile, ff_coef6))
+
+
+def _table_device(profile=CircularProfile.KINK, ff_coef6=1.0):
+    """Cached device copy of the integrated F(psi_N) table."""
+    target = jax.config.jax_default_device or jax.devices()[0]
+    return _table_device_for(profile, ff_coef6, target)
+
+
 def _profile_device(norm, width, grid, y, dy, f0):
     j = jnp.clip(jnp.searchsorted(grid, norm), 1, grid.shape[0] - 1)
     t = (norm - grid[j - 1]) / (grid[j] - grid[j - 1])
@@ -482,10 +493,13 @@ def kink_inputs(
         n_plane=state.n_plane,
         n_period=state.n_period,
     )
-    if not bool(has_outer):
+    has_outer_val, valid_flux_val, valid_geom_val, init_val = jax.device_get(
+        (has_outer, valid_flux, valid_geom, init_out)
+    )
+    if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
-    if not bool(valid_flux):
+    if not bool(valid_flux_val):
         raise ValueError("Expected the magnetic axis below the boundary flux")
-    if not bool(valid_geom):
+    if not bool(valid_geom_val):
         raise ValueError("Model 710 requires positive R and element Jacobians")
-    return jax.device_get(data), float(init_out)
+    return jax.device_get(data), float(init_val)

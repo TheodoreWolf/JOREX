@@ -411,3 +411,34 @@ def test_krylov_implicit_derivatives_and_status(method, system):
     np.testing.assert_array_equal(status, 0)
     x, it, status = solve_linear_device_with_info(data, cols, gather, rhs, slots, **kw, max_iter=1)
     assert status == 3 and it == 1 and np.isnan(x).all()
+
+
+def test_device_bsr_verified_finite_flag(system, monkeypatch):
+    import jax.numpy as jnp
+
+    from jorex import solver as solver_mod
+    from jorex.device_assembly import DeviceBSR
+
+    matrix, b = system
+    bad = DeviceBSR(
+        jnp.asarray(matrix.data).at[0, 0, 0].set(jnp.nan), matrix.indices, matrix.indptr
+    )
+    assert not bad.verified_finite
+    with pytest.raises(ValueError, match="finite"):
+        solve(bad, b, 2)
+
+    verified = DeviceBSR(
+        jnp.asarray(matrix.data), matrix.indices, matrix.indptr, verified_finite=True
+    )
+    calls = []
+    real_finite = solver_mod._finite
+
+    def spy_finite(x):
+        calls.append(x.shape)
+        return real_finite(x)
+
+    monkeypatch.setattr(solver_mod, "_finite", spy_finite)
+    result = solve(verified, b, 2)
+    assert result.iterations > 0
+    # _finite should inspect only rhs, not the already-verified matrix data blocks.
+    assert calls == [b.shape]

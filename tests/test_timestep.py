@@ -71,3 +71,26 @@ def test_wrong_boundary():
     state = load_restart(DATA / "tear_begin.h5")
     with pytest.raises(ValueError, match="circular"):
         advance(replace(state, boundary=np.zeros_like(state.boundary)))
+
+
+def test_device_mesh_cache_and_dynamic_full_mhd_no_recompile():
+    from jorex.device_assembly import _get_device_mesh
+    from jorex.equilibrium import limiter_edges
+    from jorex.stepper import _jit_assemble_710
+
+    state = load_restart(DATA / "tear710_initial.h5")
+    edges = limiter_edges(state)
+    first = _get_device_mesh(state, edges)
+    second = _get_device_mesh(state, edges)
+    assert all(a is b for a, b in zip(first, second, strict=True))
+    shifted = replace(state, x=state.x + 1.0e-9)
+    third = _get_device_mesh(shifted, edges)
+    assert third[0] is not first[0]
+
+    phys_a = FullMHD.tearing(two_rank=True, eta=1.0e-5, viscosity=1.0e-6)
+    phys_b = replace(phys_a, eta=2.0e-5, viscosity=3.0e-6)
+    step_a, _ = advance(state, physics=phys_a, batch_size=8)
+    cache_after_first = _jit_assemble_710._cache_size()
+    step_b, _ = advance(state, physics=phys_b, batch_size=8)
+    assert _jit_assemble_710._cache_size() == cache_after_first
+    assert not np.allclose(step_a.values, step_b.values)

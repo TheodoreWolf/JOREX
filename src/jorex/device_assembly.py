@@ -24,6 +24,7 @@ class DeviceBSR:
     indices: np.ndarray
     indptr: np.ndarray
     original_diagonal: jax.Array | None = None
+    verified_finite: bool = False
 
     @property
     def blocksize(self):
@@ -144,7 +145,9 @@ def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stri
     raw = None if diagonal is None else jnp.diagonal(a, axis1=1, axis2=2)[diagonal]
     diag, field, values = penalties
     a = a.at[diag, field, field].set(values, unique_indices=True)
-    return a, b.ravel(), valid, raw
+    b = b.ravel()
+    valid = valid & jnp.isfinite(a).all() & jnp.isfinite(b).all()
+    return a, b, valid, raw
 
 
 _jit_assemble = partial(jax.jit, static_argnames=("linear_stride",))(_assemble)
@@ -279,7 +282,9 @@ def assemble_chunked(
     raw = None if diagonal is None else jnp.diagonal(blocks, axis1=1, axis2=2)[diagonal]
     diag, field, values = penalties
     blocks = blocks.at[diag, field, field].set(values, unique_indices=True)
-    return blocks, rhs.ravel(), valid, raw
+    rhs = rhs.ravel()
+    valid = valid & jnp.isfinite(blocks).all() & jnp.isfinite(rhs).all()
+    return blocks, rhs, valid, raw
 
 
 @dataclass(frozen=True)
@@ -304,6 +309,61 @@ class _DevicePlan:
 
 
 _PLAN_CACHE: list[_DevicePlan] = []
+
+
+@dataclass(frozen=True)
+class _DeviceMesh:
+    device: object
+    x_host: np.ndarray
+    vertex_host: np.ndarray
+    size_host: np.ndarray
+    edges_host: np.ndarray
+    fprof_host: np.ndarray | None
+    x: jax.Array
+    vertex: jax.Array
+    size: jax.Array
+    edges: jax.Array
+    fprof_eq: jax.Array | None
+
+
+_MESH_CACHE: list[_DeviceMesh] = []
+
+
+def _get_device_mesh(state, edges):
+    """Cache static mesh arrays on the JAX device across host timesteps."""
+    target = jax.config.jax_default_device or jax.devices()[0]
+    for entry in _MESH_CACHE:
+        if (
+            entry.device == target
+            and (entry.fprof_host is None) == (state.fprof_eq is None)
+            and np.array_equal(entry.x_host, state.x)
+            and np.array_equal(entry.vertex_host, state.vertex)
+            and np.array_equal(entry.size_host, state.size)
+            and np.array_equal(entry.edges_host, edges)
+            and (entry.fprof_host is None or np.array_equal(entry.fprof_host, state.fprof_eq))
+        ):
+            return entry.x, entry.vertex, entry.size, entry.edges, entry.fprof_eq
+    x_dev, vertex_dev, size_dev, edges_dev = jax.device_put(
+        (state.x, state.vertex, state.size, edges)
+    )
+    fprof_dev = None if state.fprof_eq is None else jax.device_put(state.fprof_eq)
+    entry = _DeviceMesh(
+        x_dev.device,
+        state.x.copy(),
+        state.vertex.copy(),
+        state.size.copy(),
+        edges.copy(),
+        None if state.fprof_eq is None else state.fprof_eq.copy(),
+        x_dev,
+        vertex_dev,
+        size_dev,
+        edges_dev,
+        fprof_dev,
+    )
+    _MESH_CACHE.append(entry)
+    if len(_MESH_CACHE) > 4:
+        _MESH_CACHE.pop(0)
+    return x_dev, vertex_dev, size_dev, edges_dev, fprof_dev
 
 
 def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=False, driven_slots=()):
@@ -403,4 +463,4 @@ def assemble(state, batches, *, linear_run=False, fix_axis_nodes=False, keep_dia
     )
     if not bool(valid):
         raise ValueError("Non-finite element contribution")
-    return DeviceBSR(a, layout.cols, layout.indptr, raw), b
+    return DeviceBSR(a, layout.cols, layout.indptr, raw, verified_finite=True), b

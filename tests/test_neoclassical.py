@@ -118,3 +118,38 @@ def test_reduced_friction_derivative(model, slope):
     )
     np.testing.assert_allclose(load, -velocity * expected, atol=2.0e-15)
     np.testing.assert_allclose(delta, p.theta * expected, atol=2.0e-15)
+
+
+def test_neoclassical_pytree_grad_matches_finite_difference():
+    state = jnp.zeros((4, 8)).at[0, 3:].set(jnp.array([0.1, -0.2, 0.3, 1.4, 0.2]))
+    state = state.at[2, 0].set(0.7).at[1, 0].set(0.5)
+    test = jnp.array([[1.0, 0.2, 0.3]])
+    r, f = 2.0, 3.0
+    src = jnp.zeros((1, 3))
+    weights = jnp.array([1.3, -0.7, 0.9])
+    base = FullMHD(neoclassical=Neoclassical(0.08, 0.25))
+
+    def loss(phys):
+        # Negative weight ensures negative cotangents round-trip through Neoclassical.
+        return -jnp.dot(weights, weak_form(state, r, f, src, test, phys, 0.5)[0][0, 3:6])
+
+    grad = jax.jit(jax.grad(loss))(base)
+    assert isinstance(grad.neoclassical, Neoclassical)
+    eps = 1.0e-7
+    for field_name in ("amu", "aki"):
+        plus = replace(
+            base,
+            neoclassical=replace(
+                base.neoclassical, **{field_name: getattr(base.neoclassical, field_name) + eps}
+            ),
+        )
+        minus = replace(
+            base,
+            neoclassical=replace(
+                base.neoclassical, **{field_name: getattr(base.neoclassical, field_name) - eps}
+            ),
+        )
+        fd = float((loss(plus) - loss(minus)) / (2.0 * eps))
+        ad = float(getattr(grad.neoclassical, field_name))
+        assert np.isfinite(ad)
+        np.testing.assert_allclose(ad, fd, rtol=1.0e-7, atol=1.0e-12)

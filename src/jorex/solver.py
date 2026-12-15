@@ -90,7 +90,9 @@ def _validate_matrix(matrix):
         or counts.min() < 1
     ):
         raise ValueError("Expected a square canonical field-block BSR with no empty rows")
-    if matrix.dtype != np.float64 or not _finite(matrix.data):
+    if matrix.dtype != np.float64 or (
+        not getattr(matrix, "verified_finite", False) and not _finite(matrix.data)
+    ):
         raise ValueError("Expected finite double-precision entries")
     return counts
 
@@ -98,7 +100,9 @@ def _validate_matrix(matrix):
 def _operator(matrix, *, cached_structure=None):
     """Give each row a fixed reduction order, including on the GPU."""
     if cached_structure is not None:
-        if matrix.dtype != np.float64 or not _finite(matrix.data):
+        if matrix.dtype != np.float64 or (
+            not getattr(matrix, "verified_finite", False) and not _finite(matrix.data)
+        ):
             raise ValueError("Expected finite double-precision entries")
         cols, gather = cached_structure
         return (jax.device_put(matrix.data), cols, gather)
@@ -764,8 +768,8 @@ def measure_linear_residual(matrix, rhs, result, session=None):
         if isinstance(session, SolverSession) and session._factors is not None
         else None
     )
-    rhs_norm, res_norm, prec_norm = _jit_linear_residual(
-        op, jax.device_put(rhs), jax.device_put(result.increment), factors
+    rhs_norm, res_norm, prec_norm = jax.device_get(
+        _jit_linear_residual(op, jax.device_put(rhs), jax.device_put(result.increment), factors)
     )
     preconditioned = None if prec_norm is None else float(prec_norm)
     if preconditioned is not None and not np.isfinite(preconditioned):
@@ -863,18 +867,20 @@ def _solve(
 ):
     corr_restart = correction_restart or restart
     corr_max_iter = correction_max_iter or max_iter
-    x, iterations, initial, error, status, ref_out = _jit_solve_device(
-        operator,
-        factors,
-        jax.device_put(rhs),
-        jnp.float64(rtol),
-        jnp.float64(atol),
-        restart=int(restart),
-        max_iter=int(max_iter),
-        refinement_steps=int(refinement_steps),
-        corr_restart=int(corr_restart),
-        corr_max_iter=int(corr_max_iter),
-        krylov=krylov,
+    x, iterations, initial, error, status, ref_out = jax.device_get(
+        _jit_solve_device(
+            operator,
+            factors,
+            jax.device_put(rhs),
+            jnp.float64(rtol),
+            jnp.float64(atol),
+            restart=int(restart),
+            max_iter=int(max_iter),
+            refinement_steps=int(refinement_steps),
+            corr_restart=int(corr_restart),
+            corr_max_iter=int(corr_max_iter),
+            krylov=krylov,
+        )
     )
     status_int = int(status)
     iters_int = int(iterations)

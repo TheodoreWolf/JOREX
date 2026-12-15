@@ -140,7 +140,7 @@ def _flux_locations(psi, rz, edges):
 
 def _boundary_flux(psi, boundary):
     """Minimize the cubic on marked edges, including extrema between nodes."""
-    minimum, has_outer = _jit_boundary_flux(jnp.asarray(psi), jnp.asarray(boundary))
+    minimum, has_outer = jax.device_get(_jit_boundary_flux(jnp.asarray(psi), jnp.asarray(boundary)))
     if not bool(has_outer):
         raise ValueError("Expected at least one marked exterior boundary edge")
     return float(minimum)
@@ -166,8 +166,8 @@ def fixed_boundary_fluxes(state: Restart) -> tuple[float, float]:
     X-points or private flux regions. The stored diagnostic histories lag the
     restart by one step and cannot supply the fluxes for the next assembly.
     """
-    axis, boundary, has_outer = _jit_circular_fluxes(
-        state.values, state.x, state.vertex, state.size, limiter_edges(state)
+    axis, boundary, has_outer = jax.device_get(
+        _jit_circular_fluxes(state.values, state.x, state.vertex, state.size, limiter_edges(state))
     )
     if not bool(has_outer):
         raise ValueError("Expected at least one marked exterior boundary edge")
