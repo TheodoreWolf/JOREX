@@ -1,8 +1,5 @@
 <!-- Adapted from https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b/docs/assets/jorek_logo -->
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/jorex-dark.png">
-  <img src="assets/jorex.png" width="288" alt="JOREX">
-</picture>
+<img src="assets/jorex.png" width="288" alt="JOREX">
 
 # JOREX
 
