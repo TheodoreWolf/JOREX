@@ -1,11 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "jorex"
 version = "0.1.0"
 description = "Double-precision JAX timesteps for JOREK reduced and full MHD models 199 and 710"
+license = "LGPL-3.0-or-later AND Apache-2.0"
+license-files = ["COPYING", "COPYING.LESSER", "LICENSES/*"]
 requires-python = ">=3.11"
 dependencies = ["jax>=0.7", "numpy>=2", "h5py>=3.11", "scipy>=1.13"]
 

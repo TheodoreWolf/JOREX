@@ -3,79 +3,67 @@
 
 # JOREX
 
-Double-precision JAX port of [JOREK](https://github.com/iterorganization/JOREK) MHD timestepping for CPU and GPU.
+JOREX runs fixed-boundary tokamak simulations in double precision on CPUs and GPUs. It ports the finite elements and MHD equations of [JOREK](https://github.com/iterorganization/JOREK) to JAX. The reference tests compare evolving fields, mode energies, growth rates and solver residuals.
 
-JOREX advances circular tokamak equilibria loaded from JOREK HDF5 restart files using pure-JAX element integration, sparse BSR assembly, and a GPU-native block-tridiagonal preconditioned GMRES solver. Because CPU and GPU floating-point reductions differ, JOREX targets numerical agreement within physical simulator tolerances rather than bit-for-bit parity with Fortran.
+## Quick start
 
-## Supported capabilities
-
-- **Model 199 (reduced MHD):** 6 fields ($\psi, u, j, \omega, \rho, T$), bi-cubic Bézier elements, 3 toroidal harmonics ($n=0,1$) across 4 planes, temperature-dependent resistivity/viscosity with `corr_neg_temp`, Crank-Nicolson and variable timesteps (`tear_circ_199`).
-- **Model 710 (compressible full MHD):** 8 fields ($A_3, A_R, A_Z, u_R, u_Z, u_\phi, \rho, T$), equilibrium $F(\psi)$ profile and current drive, isotropic/anisotropic particle & heat transport, Spitzer/temperature-dependent transport, ion-diamagnetic drift ($\tau_{\mathrm{IC}}$), Ohmic heating, 4th-order hyperdiffusion, Gaussian particle/heat sources, Crank-Nicolson and variable-step Gear/BDF2 integration, linear (`linear_run`) and fixed-axis (`fix_axis_nodes`) modes.
-- **JAX linear solver & assembly:** Host and device-side sparse BSR assembly (`jorex.assembly`, `jorex.device_assembly`), radial-ring block-tridiagonal preconditioner (`jorex.radial`), left-preconditioned restarted GMRES with JOREK-style factor reuse (`jorex.solver.SolverSession`), and optional compensated iterative refinement (`jorex.refinement`).
-- **Diagnostics & guards:** Modal magnetic/kinetic energy diagnostics (`jorex.diagnostics`), mean/first-harmonic/total magnetic field norms with amplitude/phase/shape comparison (`jorex.magnetic`), and continuous cubic positivity bounds for $\rho$ and $T$ (`jorex.positivity`).
-
-For a detailed breakdown of features still missing relative to upstream JOREK and next development priorities, see [MISSING_FEATURES.md](MISSING_FEATURES.md).
-
-## Installation
+Run these commands from the repository root with Python 3.11 or newer. The first JAX compilation can take several minutes. The examples use the included inputs and write new files.
 
 ```bash
-pip install -e ".[test]"
-# With CUDA 13 GPU support:
-pip install -e ".[cuda13,test]"
+python -m pip install -e ".[test]"       # use ".[cuda13,test]" for CUDA 13
+D=tests/data/trajectories
+python -m jorex --namelist "$D/wave_303/startup.input" --model 303 \
+  --n-tor 5 --n-plane 8 --equilibrium-backend jax \
+  --seed vpar=2e-5,0,0,1e-5 --seed rho=0,.005,-.01,0 \
+  --seed psi=3e-7,0,0,1e-7 --steps 2 --batch-size 8 --output wave.h5
 ```
 
-Requires Python $\ge 3.11$. Importing `jorex` enables JAX 64-bit floating-point precision (`jax_enable_x64 = True`).
+This builds the mesh, solves Grad–Shafranov, seeds two toroidal modes and evolves a parallel pressure wave. The seed entries are the cosine and sine coefficients of each successive mode. Five stored coefficients include the mean. With `--n-period 2` they represent physical modes 0, 2 and 4.
 
-## Usage
-
-Advance a circular Model 199 tearing restart on CPU or GPU:
+To continue an existing tearing-mode restart with a nonlinear implicit solve, run
 
 ```bash
-python -m jorex.timestep tests/data/tear_begin.h5 \
-  --case tear_circ_199 --steps 3 --iter-precon 22
+python -m jorex "$D/tearing_199/initial.h5" --namelist "$D/newton_199/input" \
+  --newton nonlinear --check-linear-residual --steps 2 --batch-size 8 --output tear.h5
 ```
 
-Advance a circular Model 710 full-MHD tearing equilibrium on GPU:
+The Newton convergence test is `newton_relative_residual`. The separately reported linear residual measures the original predictor equation. Use `--newton jorek` to reproduce the reference iteration, or `--newton off` for a single linearized step. Add `--adaptive --t-end TIME` for recovery and a clipped last step. Use `--output-format jorek` for a restart readable by Fortran. Compact checkpoints store just the state and mesh. Keep the matching physics input with both formats.
+
+## Supported simulations
+
+- Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. Model 710 evolves compressible full MHD.
+- Start from a JOREK restart, generate an analytic fixed boundary or import the closed core of an EQDSK equilibrium. Meshes are unrefined, axisymmetric cubic Bézier quadrilaterals.
+- Apply a fixed-wall resonant perturbation with `RMP` or `RMP_on` and the two JOREK profile files. The [drive guide](tests/data/trajectories/README.md#driven-boundary-tests) covers harmonic order, timing and ramp choices.
+- `prepare_stepper` provides differentiable steps, adaptive retries and rollouts. `prepare_equilibrium` provides a differentiable equilibrium solve. Mesh construction and file I/O run on the host.
+- `modal_energies`, `volume_integrals`, `flux_surfaces` and `compare_trajectory` expose physical diagnostics.
+
+Check the reported unused namelist keys before interpreting a new input. Diverted open field lines, free boundaries and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
+
+## Validation
 
 ```bash
-JAX_PLATFORMS=cuda python -m jorex.timestep tests/data/public_710_tear.h5 \
-  --case tear_circ_710_mpi2 --require-gpu --batch-size 32 \
-  --iter-precon 10 --steps 5 --require-positive
+python -m pytest tests/test_reference_runs.py -k 'tear_long or wave_303'
+python -m pytest tests
 ```
 
-Advance a Model 710 case with custom physics parameters from TOML (for example `tools/kink710/linear.toml` or `tools/kink710/driven.toml`):
+The [validation guide](tests/data/trajectories/README.md) covers full Fortran replays, restarts across codes, equilibrium inputs and physics tolerances. The included regression data can be used without a Fortran build. Optional live tests accept `--jorek-src` and `--restart`. Use `--require-gpu` to fail if JAX selects CPU.
 
-```bash
-python -m jorex.timestep tests/data/kink_linear0.h5 \
-  --case kink_circ_710_mpi2 --physics tools/kink710/linear.toml \
-  --batch-size 8 --steps 2 --save-steps out_kink
-```
+## Citations
 
-Slurm GPU convenience wrappers are provided in `scripts/step_gpu.sh` and `scripts/test_gpu.sh`.
+If you use JOREX in published work, please cite the JOREK overview paper (and see [JOREK's `CITATION.cff`](https://github.com/iterorganization/JOREK/blob/main/CITATION.cff) for additional references):
 
-## Testing
+- M. Hoelzl et al., *"The JOREK non-linear extended MHD code and applications to large-scale instabilities and their control in magnetically confined fusion plasmas,"* Nuclear Fusion **61**(6), 065001 (2021). DOI: [10.1088/1741-4326/abf99f](https://doi.org/10.1088/1741-4326/abf99f)
 
-Run the test suite on CPU:
+For the differentiable loop utilities adapted in [`src/jorex/loops.py`](src/jorex/loops.py), please also cite TORAX:
 
-```bash
-JAX_PLATFORMS=cpu pytest tests
-```
+- J. Citrin et al., *"TORAX: A Fast and Differentiable Tokamak Transport Simulator in JAX,"* arXiv:[2406.06718](https://arxiv.org/abs/2406.06718) (2024).
 
-Run on GPU via Slurm (optionally exercising the larger bundled public equilibria with `--public-steps N`):
+## License
 
-```bash
-scripts/test_gpu.sh --public-steps 2
-```
+Copyright © 2026 Theo Wolf
 
-Live single-element comparison against a local JOREK Fortran source tree is available via:
+JOREX is free software: you can redistribute it and/or modify it under the terms of the GNU Lesser General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. JOREX is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [COPYING.LESSER](COPYING.LESSER) for the GNU Lesser General Public License and [COPYING](COPYING) for the GNU General Public License it builds on.
 
-```bash
-pytest tests/test_fortran.py --jorek-src /path/to/JOREK
-```
+JOREX is a modified version of [JOREK](https://github.com/iterorganization/JOREK), copyright © the JOREK authors and licensed under the GNU LGPL v3.0 or later. In 2026, Theo Wolf ported JOREK revision [`638fdb2`](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b) from Fortran to Python and JAX. The JOREX logo is adapted from the [JOREK logo](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b/docs/assets/jorek_logo).
 
-## Layout
-
-- `src/jorex/` — core JAX finite-element, physics, assembly, solver, I/O, and diagnostic modules
-- `tests/` — unit, physics, solver, and HDF5 regression tests with compact JOREK fixtures in `tests/data/`
-- `tools/` — TOML parameter presets and optional Fortran capture/replay helpers
-- `scripts/` — Slurm launchers for GPU stepping and testing
+[`src/jorex/loops.py`](src/jorex/loops.py) is adapted from [TORAX](https://github.com/google-deepmind/torax), copyright © 2024 and 2026 DeepMind Technologies Limited, and is licensed under the [Apache License 2.0](LICENSES/Apache-2.0.txt).
