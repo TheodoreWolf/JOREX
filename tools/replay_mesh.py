@@ -6,8 +6,8 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from jorex.restart import load_restart
-from jorex.tearing import tearing_element
+from jorex.core.restart import load_restart
+from jorex.models.reference.tearing import tearing_element
 
 
 def _evaluate_batch(values, deltas, x, vertices, size, psi_axis, psi_bnd):

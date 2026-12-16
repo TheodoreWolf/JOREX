@@ -79,7 +79,7 @@ If you use JOREX in published work, please cite the JOREK overview paper (and se
 
 - M. Hoelzl et al., *"The JOREK non-linear extended MHD code and applications to large-scale instabilities and their control in magnetically confined fusion plasmas,"* Nuclear Fusion **61**(6), 065001 (2021). DOI: [10.1088/1741-4326/abf99f](https://doi.org/10.1088/1741-4326/abf99f)
 
-For the differentiable loop utilities adapted in [`src/jorex/loops.py`](src/jorex/loops.py), please also cite TORAX:
+For the differentiable loop utilities adapted in [`src/jorex/stepping/loops.py`](src/jorex/stepping/loops.py), please also cite TORAX:
 
 - J. Citrin et al., *"TORAX: A Fast and Differentiable Tokamak Transport Simulator in JAX,"* arXiv:[2406.06718](https://arxiv.org/abs/2406.06718) (2024).
 
@@ -91,4 +91,4 @@ JOREX is free software: you can redistribute it and/or modify it under the terms
 
 JOREX is a modified version of [JOREK](https://github.com/iterorganization/JOREK), copyright © the JOREK authors and licensed under the GNU LGPL v3.0 or later. In 2026, Theo Wolf ported JOREK revision [`638fdb2`](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b) from Fortran to Python and JAX. The JOREX logo is adapted from the [JOREK logo](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b/docs/assets/jorek_logo).
 
-[`src/jorex/loops.py`](src/jorex/loops.py) is adapted from [TORAX](https://github.com/google-deepmind/torax), copyright © 2024 and 2026 DeepMind Technologies Limited, and is licensed under the [Apache License 2.0](LICENSES/Apache-2.0.txt).
+[`src/jorex/stepping/loops.py`](src/jorex/stepping/loops.py) is adapted from [TORAX](https://github.com/google-deepmind/torax), copyright © 2024 and 2026 DeepMind Technologies Limited, and is licensed under the [Apache License 2.0](LICENSES/Apache-2.0.txt).

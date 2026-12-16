@@ -30,7 +30,7 @@ def pytest_configure(config):
 @pytest.fixture(scope="session")
 def synthetic_element():
     """Curved element with all three harmonics and variable time-step history."""
-    from jorex.model199 import Parameters
+    from jorex.models.model199 import Parameters
 
     # Positions, s and t tangents and mixed derivative at each vertex.
     # The size array maps these derivatives to inward Bézier control offsets.

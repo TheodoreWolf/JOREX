@@ -9,10 +9,11 @@ import numpy as np
 import pytest
 
 import jorex
-from jorex.checkpoint import compare_step
-from jorex.model199 import ReducedMHD
-from jorex.restart import load_restart
-from jorex.timestep import _physics, advance, main, prepare_stepper
+from jorex.cli import _physics, main
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step
+from jorex.models.model199 import ReducedMHD
+from jorex.stepping.timestep import advance, prepare_stepper
 
 DATA = Path(__file__).parent / "data"
 
@@ -119,7 +120,7 @@ def test_reduced_mhd_gear_ohmic_sources_and_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             str(DATA / "tear_begin.h5"),
             "--case",
             "reduced_199",

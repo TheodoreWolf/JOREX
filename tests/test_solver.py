@@ -7,8 +7,15 @@ import numpy as np
 import pytest
 from scipy.sparse import bsr_matrix
 
-from jorex.radial import apply, build_preconditioner
-from jorex.solver import Solve, SolverSession, _matvec, _operator, measure_linear_residual, solve
+from jorex.solvers.linear import (
+    Solve,
+    SolverSession,
+    _matvec,
+    _operator,
+    measure_linear_residual,
+    solve,
+)
+from jorex.solvers.radial import apply, build_preconditioner
 
 
 @pytest.fixture(scope="module")
@@ -335,7 +342,7 @@ def test_alternative_selection_and_breakdown(system):
     import jax.numpy as jnp
 
     from jorex import ModeFamilies
-    from jorex.krylov import bicgstab, gmres
+    from jorex.solvers.krylov import bicgstab, gmres
 
     matrix, b = system
     with pytest.raises(ValueError, match="krylov"):
@@ -358,8 +365,8 @@ def test_alternative_selection_and_breakdown(system):
 def test_krylov_implicit_derivatives_and_status(method, system):
     import jax.numpy as jnp
 
-    from jorex.radial import partition
-    from jorex.solver import solve_linear_device, solve_linear_device_with_info
+    from jorex.solvers.linear import solve_linear_device, solve_linear_device_with_info
+    from jorex.solvers.radial import partition
 
     matrix, b = system
     dense = matrix.toarray()
@@ -416,8 +423,8 @@ def test_krylov_implicit_derivatives_and_status(method, system):
 def test_device_bsr_verified_finite_flag(system, monkeypatch):
     import jax.numpy as jnp
 
-    from jorex import solver as solver_mod
-    from jorex.device_assembly import DeviceBSR
+    from jorex.solvers import linear as solver_mod
+    from jorex.solvers.device_assembly import DeviceBSR
 
     matrix, b = system
     bad = DeviceBSR(

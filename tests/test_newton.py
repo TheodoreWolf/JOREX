@@ -22,9 +22,9 @@ from jorex import (
     load_restart,
     prepare_stepper,
 )
-from jorex.newton import solve_newton, solve_newton_device
-from jorex.radial import partition
-from jorex.solver import LinearSolveError
+from jorex.solvers.linear import LinearSolveError
+from jorex.solvers.newton import solve_newton, solve_newton_device
+from jorex.solvers.radial import partition
 
 DATA = Path(__file__).parent / "data/trajectories"
 

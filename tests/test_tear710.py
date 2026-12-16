@@ -6,12 +6,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step
-from jorex.kink import CircularProfile, kink_inputs, restart_flux_width
-from jorex.model710 import FullMHD, batches
-from jorex.restart import load_restart
-from jorex.solver import SolverSession
-from jorex.timestep import _physics, advance
+from jorex.cli import _physics
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step
+from jorex.models.model710 import FullMHD, batches
+from jorex.models.reference.kink import CircularProfile, kink_inputs, restart_flux_width
+from jorex.solvers.linear import SolverSession
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 TEAR = FullMHD.tearing(two_rank=True)

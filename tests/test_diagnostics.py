@@ -7,8 +7,8 @@ import h5py
 import numpy as np
 import pytest
 
-from jorex.diagnostics import harmonic_energies
-from jorex.restart import load_restart
+from jorex.core.restart import load_restart
+from jorex.diagnostics.energies import harmonic_energies
 
 DATA = Path(__file__).parent / "data"
 

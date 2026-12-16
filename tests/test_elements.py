@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jorex.elements import cubic_basis, fourier_basis, gauss4
+from jorex.core.elements import cubic_basis, fourier_basis, gauss4
 
 EPS = np.finfo(np.float64).eps
 

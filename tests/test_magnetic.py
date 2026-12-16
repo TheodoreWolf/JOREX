@@ -8,10 +8,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step
-from jorex.diagnostics import harmonic_energies
-from jorex.magnetic import first_harmonic_fit, first_harmonic_norms, magnetic_comparison
-from jorex.restart import Restart, load_restart
+from jorex.core.restart import Restart, load_restart
+from jorex.diagnostics.energies import harmonic_energies
+from jorex.diagnostics.magnetic import first_harmonic_fit, first_harmonic_norms, magnetic_comparison
+from jorex.io.checkpoint import compare_step
 
 DATA = Path(__file__).parent / "data"
 

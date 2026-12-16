@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jorex.model710 import FullMHD, weak_form
+from jorex.models.model710 import FullMHD, weak_form
 
 
 def test_induction_temperature_gradient_and_jacobian():

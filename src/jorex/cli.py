@@ -10,24 +10,25 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from . import positivity
-from .bootstrap import Bootstrap
-from .checkpoint import compare_step, write_checkpoint
-from .eqdsk import read_eqdsk
-from .initialization import initialize_from_namelist
-from .krylov import KRYLOV_METHODS, validate_krylov
-from .legacy import restart_flux_width
-from .model199 import ParallelFlow, ReducedMHD
-from .model710 import FullMHD
-from .namelist import load_namelist
-from .newton import NewtonOptions
-from .output import JorekHistory
-from .radial import ModeFamilies
-from .restart import load_restart
-from .solver import SolverSession
-from .stepper import AdaptiveTime, StepRejected
-from .trajectory import TrajectoryComparison, compare_physics
-from .vtk import write_vtk
+from .core.restart import load_restart
+from .diagnostics.trajectory import TrajectoryComparison, compare_physics
+from .io.checkpoint import compare_step, write_checkpoint
+from .io.output import JorekHistory
+from .io.vtk import write_vtk
+from .models.model199 import ParallelFlow, ReducedMHD
+from .models.model710 import FullMHD
+from .models.reference.legacy import restart_flux_width
+from .physics.bootstrap import Bootstrap
+from .setup.eqdsk import read_eqdsk
+from .setup.initialization import initialize_from_namelist
+from .setup.namelist import load_namelist
+from .solvers import positivity
+from .solvers.krylov import KRYLOV_METHODS, validate_krylov
+from .solvers.linear import SolverSession
+from .solvers.newton import NewtonOptions
+from .solvers.radial import ModeFamilies
+from .stepping.stepper import AdaptiveTime, StepRejected
+from .stepping.timestep import advance, advance_adaptive
 
 
 def _physics(case, path):
@@ -525,8 +526,6 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
 def _run_trajectory(
     parser, args, state, config, physics, families, rmp, newton, control, until_end
 ):
-    from .timestep import advance, advance_adaptive
-
     history = None
     if args.output_format == "jorek":
         try:

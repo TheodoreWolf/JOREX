@@ -2,7 +2,7 @@ import jax
 import numpy as np
 import pytest
 
-from jorex.fourier import cardinal_sum, combine
+from jorex.core.fourier import cardinal_sum, combine
 
 
 def test_batched_fourier_projection():

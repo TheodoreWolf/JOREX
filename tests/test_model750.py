@@ -16,8 +16,8 @@ from jorex import (
     load_restart,
     prepare_stepper,
 )
-from jorex.model710 import _point, mass_matrix, weak_form
-from jorex.modular import full_resistivity
+from jorex.models.model710 import _point, mass_matrix, weak_form
+from jorex.physics.modular import full_resistivity
 
 DATA = Path(__file__).parent / "data/trajectories"
 

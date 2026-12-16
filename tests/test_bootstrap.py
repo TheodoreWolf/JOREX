@@ -17,8 +17,8 @@ from jorex import (
     load_namelist,
     load_restart,
 )
-from jorex.bootstrap import _bootstrap_surfaces, _sauter, _source
-from jorex.equilibrium import limiter_edges
+from jorex.core.flux import limiter_edges
+from jorex.physics.bootstrap import _bootstrap_surfaces, _sauter, _source
 
 DATA = Path(__file__).parent / "data/trajectories"
 

@@ -8,13 +8,13 @@ import h5py
 import numpy as np
 import pytest
 
-from jorex.assembly import assemble
-from jorex.checkpoint import compare_step, write_checkpoint
-from jorex.kink import kink_inputs
-from jorex.model710 import FullMHD
-from jorex.ordered_inputs import ordered_inputs
-from jorex.restart import load_restart
-from jorex.timestep import advance
+from jorex.core.ordered_inputs import ordered_inputs
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step, write_checkpoint
+from jorex.models.model710 import FullMHD
+from jorex.models.reference.kink import kink_inputs
+from jorex.solvers.assembly import assemble
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 

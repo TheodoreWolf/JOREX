@@ -3,8 +3,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.equilibrium import circular_fluxes
-from jorex.restart import Restart, load_restart
+from jorex.core.flux import fixed_boundary_fluxes
+from jorex.core.restart import Restart, load_restart
 
 
 @pytest.fixture
@@ -35,19 +35,21 @@ def quadratic_flux(synthetic_element):
 
 def test_interior_axis_and_edge_extremum(quadratic_flux):
     # Neither the axis nor the minimum along the s=1 edge is a vertex.
-    np.testing.assert_allclose(circular_fluxes(quadratic_flux), [-0.5, 0.0625], atol=1e-15, rtol=0)
+    np.testing.assert_allclose(
+        fixed_boundary_fluxes(quadratic_flux), [-0.5, 0.0625], atol=1e-15, rtol=0
+    )
 
 
 def test_rejects_missing_limiter(quadratic_flux):
     quadratic_flux.boundary[:] = 0
     with pytest.raises(ValueError, match="boundary"):
-        circular_fluxes(quadratic_flux)
+        fixed_boundary_fluxes(quadratic_flux)
 
 
 def test_rejects_flat_flux(quadratic_flux):
     quadratic_flux.values[:] = 0
     with pytest.raises(ValueError, match="magnetic axis"):
-        circular_fluxes(quadratic_flux)
+        fixed_boundary_fluxes(quadratic_flux)
 
 
 def test_restart_fluxes_against_fortran(pytestconfig):
@@ -61,5 +63,5 @@ def test_restart_fluxes_against_fortran(pytestconfig):
             pytest.skip("the captured fluxes correspond to the tear_circ_199 step 30 mesh")
         expected = np.array([ref["psi_axis"], ref["psi_bnd"]])
     np.testing.assert_allclose(
-        circular_fluxes(state), expected, rtol=8 * np.finfo(float).eps, atol=0
+        fixed_boundary_fluxes(state), expected, rtol=8 * np.finfo(float).eps, atol=0
     )

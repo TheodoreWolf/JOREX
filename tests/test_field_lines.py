@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from jorex import load_namelist, load_restart, sample_fields, trace_field_lines, write_vtk
-from jorex.field_lines import _sample
-from jorex.vtk import _poloidal_grid
+from jorex.diagnostics.field_lines import _sample
+from jorex.io.vtk import _poloidal_grid
 
 DATA = Path(__file__).parent / "data/trajectories"
 START = {"kink_long": "linear_710", "tear_long": "tearing_199", "rmp_303": "wave_303"}

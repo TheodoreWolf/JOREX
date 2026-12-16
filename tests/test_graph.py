@@ -6,14 +6,14 @@ import numpy as np
 import pytest
 from scipy.sparse import bsr_matrix
 
-from jorex.radial import ModeFamilies, partition
-from jorex.solver import (
+from jorex.solvers.linear import (
     SolverSession,
     _operator,
     solve,
     solve_linear_device,
     solve_linear_device_with_info,
 )
+from jorex.solvers.radial import ModeFamilies, partition
 
 
 def shuffled_grid():
@@ -86,7 +86,7 @@ def test_direct_solve_always_refreshes():
 
 
 def test_multifrontal_asymmetric_disconnected_graph():
-    from jorex import dissection
+    from jorex.solvers import dissection
 
     rng = np.random.default_rng(13)
     n = 39
@@ -124,7 +124,7 @@ def test_multifrontal_asymmetric_disconnected_graph():
 
 
 def test_nested_weighted_overlap_and_session_reuse():
-    from jorex.radial import apply, build_preconditioner
+    from jorex.solvers.radial import apply, build_preconditioner
 
     matrix, b = shuffled_grid()
     groups = ModeFamilies(((0, 1), (0, 2)), (0.8, 0.6)).with_dissection(4)
@@ -144,7 +144,7 @@ def test_nested_weighted_overlap_and_session_reuse():
 @pytest.mark.parametrize("n_tor", [7, 9])
 def test_ambiguous_field_width_requires_fourier_layout(n_tor):
     # Both two-temperature models yield 63 x 63 blocks at these resolutions.
-    from jorex.radial import apply, build_preconditioner
+    from jorex.solvers.radial import apply, build_preconditioner
 
     matrix = bsr_matrix(np.diag(np.arange(1.0, 64.0)), blocksize=(63, 63))
     data = _operator(matrix)[0]

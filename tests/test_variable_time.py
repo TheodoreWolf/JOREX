@@ -6,11 +6,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step
-from jorex.model710 import FullMHD, GearStep
-from jorex.restart import load_restart
-from jorex.solver import SolverSession
-from jorex.timestep import advance
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step
+from jorex.models.model710 import FullMHD, GearStep
+from jorex.solvers.linear import SolverSession
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 

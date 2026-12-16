@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from parity import compare_blocks
 
-from jorex.model199 import element_rhs, element_system
-from jorex.tearing import tearing_coefficients, tearing_element, tearing_fields
+from jorex.models.model199 import element_rhs, element_system
+from jorex.models.reference.tearing import tearing_coefficients, tearing_element, tearing_fields
 
 EPS = np.finfo(np.float64).eps
 

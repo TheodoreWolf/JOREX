@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jorex.transport import corr_neg_temp, transport
+from jorex.physics.transport import corr_neg_temp, transport
 
 
 def test_tear_circ_199_transport():

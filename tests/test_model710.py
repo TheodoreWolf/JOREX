@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jorex.model710 import FullMHD, _point, magnetic_field, mass_matrix, weak_form
+from jorex.models.model710 import FullMHD, _point, magnetic_field, mass_matrix, weak_form
 
 
 def test_curl_is_solenoidal():

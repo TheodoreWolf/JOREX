@@ -2,9 +2,9 @@ import h5py
 import numpy as np
 import pytest
 
-from jorex.elements import cubic_basis
-from jorex.interpolation import interpolate
-from jorex.restart import load_restart
+from jorex.core.elements import cubic_basis
+from jorex.core.interpolation import interpolate
+from jorex.core.restart import load_restart
 
 
 @pytest.fixture

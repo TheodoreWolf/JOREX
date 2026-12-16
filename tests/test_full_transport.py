@@ -7,12 +7,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step
-from jorex.kink import kink_inputs
-from jorex.model710 import FullMHD, batches, magnetic_field, sources
-from jorex.ohmic import current_density
-from jorex.restart import load_restart
-from jorex.timestep import _physics, advance
+from jorex.cli import _physics
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step
+from jorex.models.model710 import FullMHD, batches, magnetic_field, sources
+from jorex.models.reference.kink import kink_inputs
+from jorex.physics.ohmic import current_density
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 TRANSPORT = {

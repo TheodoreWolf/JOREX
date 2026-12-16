@@ -8,10 +8,10 @@ import numpy as np
 import pytest
 
 from jorex import FullMHD, initialize_from_namelist, load_namelist
-from jorex.initialization import Equilibrium, _rotation_field
-from jorex.mesh import rectangular_mesh
-from jorex.model710 import weak_form
-from jorex.profiles import FluxProfile
+from jorex.core.mesh import rectangular_mesh
+from jorex.models.model710 import weak_form
+from jorex.physics.profiles import FluxProfile
+from jorex.setup.initialization import Equilibrium, _rotation_field
 
 DATA = Path(__file__).parent / "data/trajectories"
 

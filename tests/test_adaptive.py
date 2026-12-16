@@ -17,7 +17,7 @@ from jorex import (
     advance_adaptive,
     load_restart,
 )
-from jorex.timestep import main
+from jorex.cli import main
 
 DATA = Path(__file__).parent / "data"
 
@@ -139,7 +139,7 @@ def test_adaptive_cli_clips_last_step(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             str(DATA / "kink_begin.h5"),
             "--case",
             "kink_circ_710",

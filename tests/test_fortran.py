@@ -10,9 +10,9 @@ import numpy as np
 import pytest
 from parity import compare_blocks
 
-from jorex.elements import cubic_basis, fourier_basis, gauss4
-from jorex.interpolation import interpolate
-from jorex.restart import load_restart
+from jorex.core.elements import cubic_basis, fourier_basis, gauss4
+from jorex.core.interpolation import interpolate
+from jorex.core.restart import load_restart
 
 
 @pytest.fixture(scope="session")
@@ -116,7 +116,7 @@ def test_interpolated_fields(reference, synthetic_element):
 
 
 def _compare_system(element, reference, *, restart=False):
-    from jorex.model199 import element_system
+    from jorex.models.model199 import element_system
 
     matrix, rhs = jax.jit(element_system)(*element)
     # Each entry includes contributions from 4 x 4 Gauss points and 4 planes.

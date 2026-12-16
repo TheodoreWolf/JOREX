@@ -182,7 +182,7 @@ def test_reduced_previous_gear_time_round_trip(tmp_path):
 
 @pytest.mark.parametrize("sign", [-1.0, 1.0])
 def test_prescribed_toroidal_field_has_physical_flux_derivatives(tmp_path, sign):
-    from jorex.kink import current_source
+    from jorex.models.reference.kink import current_source
 
     x = np.array([0.0, 0.15, 0.4, 0.8, 1.1])
     np.savetxt(tmp_path / "f.dat", np.c_[x, sign * (4.0 + 0.5 * (1.0 - x) ** 2)])

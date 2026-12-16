@@ -10,9 +10,10 @@ import numpy as np
 import pytest
 from scipy.sparse import bsr_matrix
 
-from jorex import ModeFamilies, PositivityError, load_restart, positive_bounds, radial
-from jorex.elements import fourier_basis
-from jorex.fourier import combine, differentiate, synthesize, validate_spectrum
+from jorex import ModeFamilies, PositivityError, load_restart, positive_bounds
+from jorex.core.elements import fourier_basis
+from jorex.core.fourier import combine, differentiate, synthesize, validate_spectrum
+from jorex.solvers import radial
 
 
 @pytest.mark.parametrize("slots, planes, periods", [(1, 1, 1), (3, 5, 1), (5, 8, 2), (7, 14, 3)])

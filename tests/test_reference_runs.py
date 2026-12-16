@@ -461,9 +461,9 @@ def test_dissection_device_rollout_on_square_polar():
     import jax
 
     from jorex import ModeFamilies, prepare_stepper
-    from jorex.assembly import _layout
-    from jorex.device_assembly import DeviceBSR
-    from jorex.radial import partition
+    from jorex.solvers.assembly import _layout
+    from jorex.solvers.device_assembly import DeviceBSR
+    from jorex.solvers.radial import partition
 
     folder = DATA / "square_polar_199"
     start = load_restart(folder / "initial.h5")

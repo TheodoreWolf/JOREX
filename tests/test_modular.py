@@ -21,9 +21,9 @@ from jorex import (
     prepare_stepper,
     write_checkpoint,
 )
-from jorex.modular import coulomb_log, modular_coefficients
-from jorex.restart import thermal_indices
-from jorex.transport import transport
+from jorex.core.restart import thermal_indices
+from jorex.physics.modular import coulomb_log, modular_coefficients
+from jorex.physics.transport import transport
 
 DATA = Path(__file__).parent / "data/trajectories"
 

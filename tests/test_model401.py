@@ -24,10 +24,10 @@ from jorex import (
     solve_equilibrium,
     write_checkpoint,
 )
-from jorex.model199 import Parameters, Profiles, _ParallelPoint, _point_system
-from jorex.positivity import PositivityError
-from jorex.stepper import _is_positive_device
-from jorex.two_temperature import species_coefficients
+from jorex.models.model199 import Parameters, Profiles, _ParallelPoint, _point_system
+from jorex.physics.two_temperature import species_coefficients
+from jorex.solvers.positivity import PositivityError
+from jorex.stepping.stepper import _is_positive_device
 
 CASE = Path(__file__).parent / "data/trajectories/exchange_401"
 

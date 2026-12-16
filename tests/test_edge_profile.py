@@ -5,10 +5,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex import timestep
-from jorex.kink import CircularProfile, _table, kink_inputs, restart_flux_width
-from jorex.model710 import FullMHD
-from jorex.restart import load_restart
+from jorex import cli
+from jorex.core.restart import load_restart
+from jorex.models.model710 import FullMHD
+from jorex.models.reference.kink import CircularProfile, _table, kink_inputs, restart_flux_width
 
 DATA = Path(__file__).parent / "data"
 CASE = "kink_circ_710_mpi2"
@@ -40,13 +40,13 @@ def test_bad_coefficient(tmp_path, setting, error):
     path = tmp_path / "test.toml"
     path.write_text(f"ff_coef6 = {setting}\n")
     with pytest.raises(error):
-        timestep._physics(CASE, path)
+        cli._physics(CASE, path)
 
 
 def test_current_and_curl_use_same_profile(tmp_path):
     path = tmp_path / "test.toml"
     path.write_text(f"ff_coef6 = {SCALED}\n")
-    physics = timestep._physics(CASE, path)
+    physics = cli._physics(CASE, path)
     assert physics == FullMHD(ff_coef6=SCALED, two_rank=True)
     assert physics != FullMHD(two_rank=True)
     state = load_restart(DATA / "kink_begin.h5")

@@ -5,8 +5,8 @@ import h5py
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step, write_checkpoint
-from jorex.restart import load_restart
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step, write_checkpoint
 
 DATA = Path(__file__).parent / "data"
 

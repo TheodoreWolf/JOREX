@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 
 from jorex import FullMHD, Neoclassical, load_namelist
-from jorex.model199 import Parameters, Profiles, _ParallelPoint, _point_system
-from jorex.model710 import _weak_form, magnetic_field, weak_form
-from jorex.two_temperature import species_coefficients
+from jorex.models.model199 import Parameters, Profiles, _ParallelPoint, _point_system
+from jorex.models.model710 import _weak_form, magnetic_field, weak_form
+from jorex.physics.two_temperature import species_coefficients
 
 DATA = Path(__file__).parent / "data/trajectories"
 

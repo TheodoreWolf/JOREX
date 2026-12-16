@@ -6,13 +6,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.assembly import assemble
-from jorex.checkpoint import compare_step
-from jorex.kink import kink_inputs
-from jorex.magnetic import first_harmonic_norms
-from jorex.model710 import FullMHD, batches
-from jorex.restart import load_restart
-from jorex.timestep import _physics, advance, main
+from jorex.cli import _physics, main
+from jorex.core.restart import load_restart
+from jorex.diagnostics.magnetic import first_harmonic_norms
+from jorex.io.checkpoint import compare_step
+from jorex.models.model710 import FullMHD, batches
+from jorex.models.reference.kink import kink_inputs
+from jorex.solvers.assembly import assemble
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 
@@ -22,7 +23,7 @@ def test_save_linear_trajectory(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             str(DATA / "kink_linear0.h5"),
             "--case",
             "kink_circ_710_mpi2",

@@ -21,11 +21,11 @@ from jorex import (
     prepare_stepper,
     write_checkpoint,
 )
-from jorex.device_assembly import _get_plan
-from jorex.model710 import mass_matrix, weak_form
-from jorex.neutrals import neutral_sources
-from jorex.restart import thermal_indices
-from jorex.two_temperature import _CHARGE, _MU_ZERO
+from jorex.core.restart import thermal_indices
+from jorex.models.model710 import mass_matrix, weak_form
+from jorex.physics.neutrals import neutral_sources
+from jorex.physics.two_temperature import _CHARGE, _MU_ZERO
+from jorex.solvers.device_assembly import _get_plan
 
 DATA = Path(__file__).parent / "data/trajectories"
 

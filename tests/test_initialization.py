@@ -24,8 +24,8 @@ from jorex import (
     solve_equilibrium,
     square_polar_mesh,
 )
-from jorex.equilibrium import limiter_edges
-from jorex.timestep import main
+from jorex.cli import main
+from jorex.core.flux import limiter_edges
 
 DATA = Path(__file__).parent / "data/trajectories"
 
@@ -123,7 +123,7 @@ def test_initial_checkpoint_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             "--namelist",
             str(DATA / "polar_710/startup.input"),
             "--model",

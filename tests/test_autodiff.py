@@ -8,19 +8,19 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.sparse import bsr_matrix
 
-from jorex.device_assembly import _assemble, _groups
-from jorex.equilibrium import _boundary_flux_device
-from jorex.loops import while_loop_bounded, whilei_loop
-from jorex.model710 import FullMHD
-from jorex.radial import _build_families, _build_transpose_families, apply, partition
-from jorex.restart import load_restart
-from jorex.solver import (
+from jorex.core.flux import _boundary_flux_device
+from jorex.core.restart import load_restart
+from jorex.models.model710 import FullMHD
+from jorex.solvers.device_assembly import _assemble, _groups
+from jorex.solvers.linear import (
     SolverSession,
     _operator,
     solve_linear_device,
     solve_linear_device_with_info,
 )
-from jorex.timestep import advance, prepare_stepper
+from jorex.solvers.radial import _build_families, _build_transpose_families, apply, partition
+from jorex.stepping.loops import while_loop_bounded, whilei_loop
+from jorex.stepping.timestep import advance, prepare_stepper
 
 DATA = Path(__file__).parent / "data"
 

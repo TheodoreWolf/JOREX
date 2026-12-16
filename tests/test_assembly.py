@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 from scipy.sparse import bsr_matrix, csr_matrix
 
-from jorex.assembly import assemble, unpack_increment
-from jorex.restart import Restart
+from jorex.core.restart import Restart
+from jorex.solvers.assembly import assemble, unpack_increment
 
 
 @pytest.fixture
@@ -97,7 +97,7 @@ def test_reject_invalid_batches(mesh):
 
 def test_captured_bsr(pytestconfig):
     """Isolate assembly from the floating-point differences of the element kernel."""
-    from jorex.restart import load_restart
+    from jorex.core.restart import load_restart
 
     restart = pytestconfig.getoption("--restart")
     if restart is None:
@@ -122,7 +122,7 @@ def test_captured_bsr(pytestconfig):
 
 
 def test_device_assembly_coincident_order_and_signed_zeros(mesh):
-    from jorex import device_assembly
+    from jorex.solvers import device_assembly
 
     local = np.full((2, 288, 288), -0.0)
     vector = np.full((2, 288), -0.0)
@@ -155,8 +155,8 @@ def test_device_assembly_coincident_order_and_signed_zeros(mesh):
 def test_device_assembly_mhd(file, linear, axis):
     from pathlib import Path
 
-    from jorex import device_assembly
-    from jorex.restart import load_restart
+    from jorex.core.restart import load_restart
+    from jorex.solvers import device_assembly
 
     state = load_restart(Path(__file__).parent / "data" / (file + ".h5"))
     rng = np.random.default_rng(89)

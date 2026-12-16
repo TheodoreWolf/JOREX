@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from jorex import FullMHD, JorekHistory, compare_step, load_namelist, load_restart, write_checkpoint
-from jorex.timestep import main
+from jorex.cli import main
 
 DATA = Path(__file__).parent / "data"
 TRAJ = DATA / "trajectories"

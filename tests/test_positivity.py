@@ -6,12 +6,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex import timestep
-from jorex.checkpoint import compare_step, write_checkpoint
-from jorex.model710 import FullMHD
-from jorex.positivity import PositivityError, positive_bounds
-from jorex.restart import load_restart
-from jorex.solver import SolverSession
+from jorex import cli
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step, write_checkpoint
+from jorex.models.model710 import FullMHD
+from jorex.solvers.linear import SolverSession
+from jorex.solvers.positivity import PositivityError, positive_bounds
+from jorex.stepping import timestep
 
 DATA = Path(__file__).parent / "data"
 
@@ -117,7 +118,7 @@ def test_cli_refuses_invalid_input(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             str(path),
             "--case",
             "tear_circ_199",
@@ -127,5 +128,5 @@ def test_cli_refuses_invalid_input(monkeypatch, tmp_path):
         ],
     )
     with pytest.raises(PositivityError, match="Negative temperature"):
-        timestep.main()
+        cli.main()
     assert not out.exists()

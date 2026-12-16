@@ -6,17 +6,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.checkpoint import compare_step, write_checkpoint
-from jorex.model710 import FullMHD
-from jorex.restart import load_restart
-from jorex.solver import SolverSession
-from jorex.timestep import advance
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step, write_checkpoint
+from jorex.models.model710 import FullMHD
+from jorex.solvers.linear import SolverSession
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 
 
 def test_rejected_check_keeps_reuse_schedule(monkeypatch):
-    from jorex import positivity
+    from jorex.solvers import positivity
 
     state = load_restart(DATA / "tear710_initial.h5")
     session = SolverSession(iter_precon=100, max_steps_no_update=1)
@@ -74,9 +74,9 @@ def test_wrong_boundary():
 
 
 def test_device_mesh_cache_and_dynamic_full_mhd_no_recompile():
-    from jorex.device_assembly import _get_device_mesh
-    from jorex.equilibrium import limiter_edges
-    from jorex.stepper import _jit_assemble_710
+    from jorex.core.flux import limiter_edges
+    from jorex.solvers.device_assembly import _get_device_mesh
+    from jorex.stepping.stepper import _jit_assemble_710
 
     state = load_restart(DATA / "tear710_initial.h5")
     edges = limiter_edges(state)

@@ -19,7 +19,7 @@ from jorex import (
     load_restart,
     prepare_stepper,
 )
-from jorex.timestep import main
+from jorex.cli import main
 
 DATA = Path(__file__).parent / "data/trajectories"
 
@@ -98,7 +98,7 @@ def test_profile_cli_uses_full_schedule(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "sys.argv",
         [
-            "jorex.timestep",
+            "jorex",
             str(directory / "initial.h5"),
             "--namelist",
             str(directory / "input"),
@@ -139,7 +139,7 @@ def test_physics_tolerance_detects_phase_and_thermodynamics():
 
 
 def test_amplitude_growth_uses_physical_time():
-    from jorex.trajectory import _growth
+    from jorex.diagnostics.trajectory import _growth
 
     time = np.array([100.0, 120.0, 140.0, 200.0, 260.0])
     rates = np.array([[-0.04, 0.002], [0.01, 0.008]])

@@ -7,11 +7,11 @@ import jax
 import numpy as np
 import pytest
 
-from jorex.diagnostics import harmonic_energies
-from jorex.model710 import FullMHD
-from jorex.restart import load_restart
-from jorex.solver import SolverSession
-from jorex.timestep import advance
+from jorex.core.restart import load_restart
+from jorex.diagnostics.energies import harmonic_energies
+from jorex.models.model710 import FullMHD
+from jorex.solvers.linear import SolverSession
+from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
 

@@ -8,10 +8,10 @@ from pathlib import Path
 import jax
 import numpy as np
 
-from jorex.checkpoint import compare_step
-from jorex.model710 import FullMHD
-from jorex.restart import load_restart
-from jorex.timestep import advance
+from jorex.core.restart import load_restart
+from jorex.io.checkpoint import compare_step
+from jorex.models.model710 import FullMHD
+from jorex.stepping.timestep import advance
 
 
 def main():

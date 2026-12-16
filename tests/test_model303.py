@@ -22,9 +22,9 @@ from jorex import (
     prepare_stepper,
     solve_equilibrium,
 )
-from jorex.model199 import Parameters, Profiles, _ParallelPoint, _point_system
-from jorex.positivity import PositivityError
-from jorex.timestep import main
+from jorex.cli import main
+from jorex.models.model199 import Parameters, Profiles, _ParallelPoint, _point_system
+from jorex.solvers.positivity import PositivityError
 
 WAVE = Path(__file__).parent / "data/trajectories/wave_303"
 SEEDS = {
@@ -85,7 +85,7 @@ def test_signed_parallel_velocity_is_checked_separately():
 def test_targeted_seeds_and_random_phases(tmp_path, monkeypatch):
     path = tmp_path / "wave.h5"
     args = [
-        "jorex.timestep",
+        "jorex",
         "--namelist",
         str(WAVE / "startup.input"),
         "--model",

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from jorex import ParallelFlow, ReducedMHD, load_namelist
-from jorex.model199 import (
+from jorex.models.model199 import (
     Parameters,
     Profiles,
     _laplacian,
@@ -17,7 +17,7 @@ from jorex.model199 import (
     _point_system,
     _poloidal_hessian,
 )
-from jorex.two_temperature import species_coefficients
+from jorex.physics.two_temperature import species_coefficients
 
 DATA = Path(__file__).parent / "data/trajectories"
 

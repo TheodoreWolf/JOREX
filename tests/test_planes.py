@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 from parity import compare_blocks
 
-from jorex.ordered_inputs import ordered_inputs
-from jorex.planes import ordered_batches, ordered_element
-from jorex.restart import load_restart
+from jorex.core.ordered_inputs import ordered_inputs
+from jorex.core.restart import load_restart
+from jorex.models.reference.planes import ordered_batches, ordered_element
 
 DATA = Path(__file__).parent / "data"
 

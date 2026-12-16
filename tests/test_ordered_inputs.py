@@ -5,9 +5,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex.ordered_inputs import ordered_inputs
-from jorex.restart import Restart, load_restart
-from jorex.transport import transport
+from jorex.core.ordered_inputs import ordered_inputs
+from jorex.core.restart import Restart, load_restart
+from jorex.physics.transport import transport
 
 REFERENCE = Path(__file__).parent / "data" / "tear_circ_199.npz"
 
