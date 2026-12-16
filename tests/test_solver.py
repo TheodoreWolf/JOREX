@@ -61,11 +61,16 @@ def test_ring_cache_selection(system):
 
     # A cache replaces each per-ring LU pair, without retaining an extra
     # matrix. Coupled direct solves must always keep the pivoted LU pair.
+    # Only the diagonal factors are dense. The family blocks stay sparse.
     accelerated, baseline = build(cached), build(ordinary)
-    for bands, factors in accelerated.batches:
-        assert factors[3].shape == bands[:, 1].shape
+    rings = plan[2]
+    for factors in accelerated.batches:
+        count, m = factors.blocks.shape[0], factors.blocks.shape[-1]
+        n = rings.width * m
+        assert factors.schur.shape == (rings.rings, count * n * n)
+        assert factors.blocks.shape == (count, rings.zero + 1, m, m)
     for lu in (baseline, build(ModeFamilies.coupled(3))):
-        assert all(isinstance(factors[3], tuple) for _, factors in lu.batches)
+        assert all(isinstance(factors.schur, tuple) for factors in lu.batches)
     selected = build(ModeFamilies.default(3))
     expected = accelerated if data.device.platform == "gpu" else baseline
     assert jax.tree.structure(selected.batches) == jax.tree.structure(expected.batches)

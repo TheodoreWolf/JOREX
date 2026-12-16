@@ -28,7 +28,7 @@ from ..solvers.device_assembly import (
     _get_plan,
     assemble_chunked,
 )
-from ..solvers.krylov import _if_needed, validate_krylov
+from ..solvers.krylov import _work_predicates, validate_krylov
 from ..solvers.linear import (
     should_reuse_factors,
     solve_linear_device,
@@ -808,8 +808,12 @@ class DeviceStepper:
                     self.max_steps_no_update,
                 )
             blocks_c = jax.lax.stop_gradient(blocks)
-            cur_factors = _if_needed(
-                ~can_reuse,
+            # Skip the refresh unless some trajectory needs one. It then
+            # overwrites the stored factors ring by ring, and members of a
+            # vmapped batch that can reuse theirs keep them.
+            any_refresh, refresh = _work_predicates(~can_reuse)
+            cur_factors = jax.lax.cond(
+                any_refresh,
                 lambda: _build_families(
                     blocks_c,
                     self.slots,
@@ -818,6 +822,8 @@ class DeviceStepper:
                     ring_blocks=self.ring_blocks,
                     block_width=self.block_width,
                     mode_families=self.mode_families,
+                    previous=factors,
+                    refresh=refresh,
                 ),
                 lambda: factors,
             )
