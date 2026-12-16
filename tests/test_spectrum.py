@@ -45,6 +45,19 @@ def test_general_projection_and_synthesis(slots, planes, periods):
     np.testing.assert_allclose(jax.jacrev(f)(z[0, 0]), h, atol=5e-15)
 
 
+@pytest.mark.parametrize("slots, planes, periods", [(3, 5, 1), (5, 8, 2), (7, 14, 3), (9, 18, 2)])
+def test_packed_mode_pairs_match_sparse_projection(slots, planes, periods):
+    rng = np.random.default_rng(750)
+    terms = rng.normal(size=(4, 2, planes, 3, 3))
+    loads = rng.normal(size=(2, 2, planes, 3))
+    project = partial(combine, n_tor=slots, n_period=periods)
+    matrix, rhs = project(*terms, *loads, xp=np)
+    packed = jax.jit(jax.vmap(partial(project, packed=True)))
+    actual, load = packed(*terms, *loads)
+    np.testing.assert_allclose(actual, matrix, rtol=2e-13, atol=3e-12)
+    np.testing.assert_allclose(load, rhs, rtol=2e-13, atol=2e-13)
+
+
 def test_unresolved_sum_frequency_is_dropped():
     # cos(2 phi)^2 has a constant and a cos(4 phi) term. The latter would
     # alias to cos(phi) on five planes in a collocation product.

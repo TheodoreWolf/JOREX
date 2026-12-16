@@ -44,12 +44,20 @@ class ModeFamilies:
 
     For example, ((0, 1, 2), (0, 3, 4)) includes the mean in both solves.
     Weights multiply the whole solution of each family before summation.
+
+    For Krylov solves on natural rings, cache_inverse=None caches equilibrated
+    diagonal block inverses on GPUs and keeps pivoted LU factors elsewhere.
+    Inversion trades extra work at refresh for much faster repeated applications.
+    Set cache_inverse=False to keep LU if an ill-conditioned block is sensitive
+    to rounding, or True to request the same cache on CPU. Direct solves always
+    use pivoted LU.
     """
 
     slots: tuple[tuple[int, ...], ...]
     weights: tuple[float, ...] = ()
     direct: bool = False
     leaf_size: int | None = None
+    cache_inverse: bool | None = None
 
     def __post_init__(self):
         groups = tuple(tuple(g) for g in self.slots)
@@ -67,6 +75,8 @@ class ModeFamilies:
             raise ValueError("Expected a finite positive weight for each family")
         if not isinstance(self.direct, bool):
             raise TypeError("direct must be a boolean")
+        if self.cache_inverse is not None and not isinstance(self.cache_inverse, bool):
+            raise TypeError("cache_inverse must be a boolean or None")
         if self.leaf_size is not None and (
             isinstance(self.leaf_size, bool)
             or not isinstance(self.leaf_size, Integral)
@@ -79,11 +89,12 @@ class ModeFamilies:
         object.__setattr__(self, "weights", weights)
 
     @classmethod
-    def default(cls, n_tor):
+    def default(cls, n_tor, *, cache_inverse=None):
         """One mean solve, then one coupled cosine/sine solve per mode."""
         if n_tor < 1 or n_tor % 2 != 1:
             raise ValueError("n_tor must be positive and odd")
-        return cls(((0,),) + tuple((i, i + 1) for i in range(1, n_tor, 2)))
+        groups = ((0,),) + tuple((i, i + 1) for i in range(1, n_tor, 2))
+        return cls(groups, cache_inverse=cache_inverse)
 
     @classmethod
     def coupled(cls, n_tor):
@@ -118,6 +129,15 @@ class GraphSlots(NamedTuple):
     scatter: tuple
     order: np.ndarray
     inverse: np.ndarray
+
+
+class _GpuRingSlots(NamedTuple):
+    """Carry the host's GPU plan as static pytree structure through jit and vmap."""
+
+    band: np.ndarray
+    ring: np.ndarray
+    row: np.ndarray
+    column: np.ndarray
 
 
 class FamilyFactors(NamedTuple):
@@ -180,6 +200,10 @@ def partition(matrix, ring_blocks=None, *, mode_families=None):
     slots = (band, ring, i % ring_blocks, j % ring_blocks)
     if order is not None:
         slots = GraphSlots(slots, order, inverse)
+    else:
+        target = jax.config.jax_default_device or jax.devices()[0]
+        if getattr(target, "platform", target) == "gpu":
+            slots = _GpuRingSlots(*slots)
     return (n + pad) // ring_blocks, pad, slots
 
 
@@ -194,8 +218,8 @@ def family_bands(data, slots, rings, pad, width, family):
     return bands.at[1, 0, first, first].set(1.0)
 
 
-def factor(bands):
-    """Equilibrate and eliminate one radial ring at a time, reusing LU in GMRES."""
+def factor(bands, *, cache_inverse=False):
+    """Equilibrate and eliminate one radial ring at a time, reusing factors in GMRES."""
 
     # lower[j] and upper[j] multiply the unknowns at j-1 and j+1.
     peaks = jnp.max(jnp.abs(bands), axis=2)
@@ -215,7 +239,11 @@ def factor(bands):
         left, center, right = parts
         lu = la.lu_factor(center - left @ previous)
         transformed = la.lu_solve(lu, right)
-        return transformed, (lu, transformed)
+        # Repeated single-RHS triangular solves serialize the GPU. Cache the
+        # inverse of this scaled Schur block in place of its LU pair. Keep the
+        # Schur recurrence and unscaled residual correction unchanged.
+        diagonal = la.lu_solve(lu, jnp.eye(len(right), dtype=right.dtype)) if cache_inverse else lu
+        return transformed, (diagonal, transformed)
 
     _, (factors, right) = jax.lax.scan(reduce, jnp.zeros_like(upper[0]), (lower, diagonal, upper))
     return col, row, lower, factors, right
@@ -229,8 +257,10 @@ def _solve(factored, rhs):
     col, row, lower, factors, right = factored
 
     def forward(y, parts):
-        lu, left, b = parts
-        z = la.lu_solve(lu, b - left @ y)
+        diagonal, left, b = parts
+        v = b - left @ y
+        # The factor tree fixes this choice at trace time, even inside a scan.
+        z = la.lu_solve(diagonal, v) if isinstance(diagonal, tuple) else diagonal @ v
         return z, z
 
     def backward(x, parts):
@@ -281,6 +311,10 @@ def _build_families(
     n_tor = block_harmonics(block_width, mode_families)
     groups = mode_families or ModeFamilies.default(n_tor)
     groups.validate(n_tor)
+    cache_inverse = groups.cache_inverse
+    if cache_inverse is None:
+        cache_inverse = isinstance(slots, _GpuRingSlots)
+    cache_inverse = cache_inverse and order is None and not groups.direct
     plan = slots if isinstance(slots, dissection.Dissection) else None
     if (groups.leaf_size is not None) != (plan is not None):
         raise ValueError("Partition the matrix with the same mode families before factorization")
@@ -295,10 +329,10 @@ def _build_families(
             if transpose:
                 blocks = blocks.swapaxes(-1, -2)
             return blocks, dissection.factor(plan, blocks)
-        bands = family_bands(data, slots, rings, pad, ring_blocks, ids)
+        bands = family_bands(data, tuple(slots), rings, pad, ring_blocks, ids)
         if transpose:
             bands = transpose_bands(bands)
-        return bands, factor(bands)
+        return bands, factor(bands, cache_inverse=cache_inverse)
 
     batches = tuple(jax.vmap(build)(jnp.asarray(ids)) for ids, _ in groups.batches())
     return FamilyFactors(groups, batches, order, inverse, plan)

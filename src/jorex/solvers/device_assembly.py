@@ -205,7 +205,10 @@ def _update_chunk_bucket(arr, flat_local, dest_c, table_c, counts_c, *, is_matri
         active = (i < counts_c)[:, None, None] if is_matrix else (i < counts_c)[:, None]
         return jnp.where(active, (total + x), total)
 
-    updated = jax.lax.fori_loop(0, table_c.shape[0], add, cur)
+    # Fuse the usual four ordered additions without expanding a long
+    # high-valence axis sum into the compiled program.
+    count = table_c.shape[0]
+    updated = jax.lax.fori_loop(0, count, add, cur, unroll=count <= 4)
     return arr.at[dest_c].set(updated, mode="drop", unique_indices=True)
 
 

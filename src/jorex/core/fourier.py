@@ -183,13 +183,35 @@ def _products(n_tor, n_plane, n_period, test_order, trial_order):
     )
 
 
-def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp):
+@lru_cache(maxsize=32)
+def _projection_matrix(n_tor, n_plane, n_period):
+    """Map four real FFTs, each with interleaved real and imaginary bins, to mode pairs."""
+    unit = np.eye(2 * (n_plane // 2 + 1))
+    weights = []
+    for test, trial in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        i, j, wi, wj = _products(n_tor, n_plane, n_period, test, trial)
+        weights.append(unit[:, i] * wi + unit[:, j] * wj)
+    return np.concatenate(weights)
+
+
+def _packed_projection(p, n, k, kn, n_tor, n_period):
+    # Keep the FFT's cancellation of the mean. Only the combination of
+    # frequency bins becomes a dense product with constant coefficients.
+    pack = jnp.stack((p, n, k, kn), axis=-4)
+    fft = jnp.fft.rfft(jnp.moveaxis(pack, (-4, -3), (-2, -1)), axis=-1)
+    bins = jnp.stack((fft.real, fft.imag), axis=-1).reshape(*fft.shape[:-2], -1)
+    weights = _projection_matrix(n_tor, p.shape[-3], n_period)
+    return jnp.einsum("...ijb,bmn->...imjn", bins, weights)
+
+
+def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp, packed=False):
     """Project plane matrices and loads onto JOREK's real Fourier basis.
 
     The plane axis precedes the final two matrix axes or final vector axis.
     The four matrices multiply plain, trial-phi, test-phi and mixed basis
     products. Optional nn multiplies a second trial-phi derivative. JOREK
-    sums over planes, so the forward FFT is unnormalized.
+    sums over planes, so the forward FFT is unnormalized. Set packed for
+    short JAX transforms that allow reassociation of the frequency sums.
     """
     batch, planes, size = p.shape[:-3], p.shape[-3], p.shape[-1]
     validate_spectrum(n_tor, planes, n_period)
@@ -212,10 +234,16 @@ def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp):
         i, j, wi, wj = _products(n_tor, planes, n_period, test, trial)
         return bins[..., i] * wi + bins[..., j] * wj
 
-    matrix = project(p, 0, 0) + project(n, 0, 1) + project(k, 1, 0) + project(kn, 1, 1)
-    if nn is not None:
-        matrix += project(nn, 0, 2)
-    matrix = matrix.swapaxes(-3, -2).reshape(*batch, size * n_tor, size * n_tor)
+    # The dense table grows as O(planes * n_tor**2). Use sparse gathers
+    # for larger spectra and for the optional second-derivative matrix.
+    if packed and xp is jnp and nn is None and planes <= 16:
+        matrix = _packed_projection(p, n, k, kn, n_tor, n_period)
+    else:
+        matrix = project(p, 0, 0) + project(n, 0, 1) + project(k, 1, 0) + project(kn, 1, 1)
+        if nn is not None:
+            matrix += project(nn, 0, 2)
+        matrix = matrix.swapaxes(-3, -2)
+    matrix = matrix.reshape(*batch, size * n_tor, size * n_tor)
     plain = xp.fft.rfft(rp, axis=-2)[..., : n_tor // 2 + 1, :]
     phi = xp.fft.rfft(rk, axis=-2)[..., : n_tor // 2 + 1, :]
     freq = xp.arange(n_tor // 2 + 1) * n_period

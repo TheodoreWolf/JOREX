@@ -44,6 +44,73 @@ def test_bands_and_product(system):
     )
 
 
+def test_ring_cache_selection(system):
+    from jorex.solvers.radial import ModeFamilies, partition
+
+    matrix, b = system
+    data = jax.device_put(matrix.data)
+    cached = ModeFamilies.default(3, cache_inverse=True)
+    ordinary = ModeFamilies.default(3, cache_inverse=False)
+    with pytest.raises(TypeError, match="cache_inverse"):
+        ModeFamilies.default(3, cache_inverse=1)
+
+    plan = partition(matrix, 2)
+
+    def build(groups):
+        return build_preconditioner(matrix, 2, data, partitioned=plan, mode_families=groups)
+
+    # A cache replaces each per-ring LU pair, without retaining an extra
+    # matrix. Coupled direct solves must always keep the pivoted LU pair.
+    accelerated, baseline = build(cached), build(ordinary)
+    for bands, factors in accelerated.batches:
+        assert factors[3].shape == bands[:, 1].shape
+    for lu in (baseline, build(ModeFamilies.coupled(3))):
+        assert all(isinstance(factors[3], tuple) for _, factors in lu.batches)
+    selected = build(ModeFamilies.default(3))
+    expected = accelerated if data.device.platform == "gpu" else baseline
+    assert jax.tree.structure(selected.batches) == jax.tree.structure(expected.batches)
+    rhs = jax.device_put(np.stack((b, b[::-1])))
+    run = jax.jit(jax.vmap(apply, in_axes=(None, 0)))
+    np.testing.assert_allclose(run(accelerated, rhs), run(baseline, rhs), rtol=1e-13, atol=1e-15)
+
+
+def test_cached_ring_solve_and_adjoint_under_vmap(system):
+    import jax.numpy as jnp
+
+    from jorex.solvers.linear import solve_linear_device
+    from jorex.solvers.radial import ModeFamilies, partition
+
+    matrix, b = system
+    data, cols, gather = _operator(matrix)
+    groups = ModeFamilies.default(3, cache_inverse=True)
+    rings, pad, slots = partition(matrix, 2, mode_families=groups)
+
+    def loss(a, rhs):
+        x = solve_linear_device(
+            a,
+            cols,
+            gather,
+            rhs,
+            slots,
+            rings=rings,
+            pad=pad,
+            ring_blocks=2,
+            block_width=18,
+            mode_families=groups,
+            rtol=1e-12,
+        )
+        return 0.5 * jnp.vdot(x, x)
+
+    inputs = jnp.stack((data, 1.25 * data))
+    rhs = jnp.asarray(np.stack((b, b[::-1])))
+    values, grads = jax.jit(jax.vmap(jax.value_and_grad(loss, argnums=1)))(inputs, rhs)
+    for i, scale in enumerate((1, 1.25)):
+        a = scale * matrix.toarray()
+        x = np.linalg.solve(a, rhs[i])
+        np.testing.assert_allclose(values[i], 0.5 * x @ x, rtol=1e-11)
+        np.testing.assert_allclose(grads[i], np.linalg.solve(a.T, x), rtol=1e-10, atol=1e-14)
+
+
 def test_restarted_solve(system):
     matrix, b = system
     result = solve(matrix, b, 2, restart=4, max_iter=32, rtol=1e-11)

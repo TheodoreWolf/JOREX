@@ -7,6 +7,36 @@ import jax.scipy.linalg as la
 KRYLOV_METHODS = ("gmres", "fgmres", "bicgstab")
 
 
+@jax.custom_batching.custom_vmap
+def _work_predicates(requested):
+    """Return the batch gate and the per-solve mask for optional expensive work."""
+    # Without vmap the gate is the original predicate. The mask is constant.
+    return requested, jnp.bool_(True)
+
+
+@_work_predicates.def_vmap
+def _mapped_work_predicates(axis_size, in_batched, requested):
+    # Reapply the rule for any enclosing vmaps. Only Boolean decisions pass
+    # through custom_vmap, never the differentiable values or the solve itself.
+    any_requested, _ = _work_predicates(jnp.any(requested))
+    return (any_requested, requested), (False, True)
+
+
+def _if_needed(requested, compute, skip):
+    """Skip compute for the whole batch when no solve needs it.
+
+    A vmap of cond with a mapped predicate evaluates both branches. Keep a
+    single scalar gate around the expensive operation and preserve individual
+    choices by selection in a mixed batch.
+    """
+    any_requested, mask = _work_predicates(requested)
+
+    def run():
+        return jax.lax.cond(mask, compute, skip)
+
+    return jax.lax.cond(any_requested, run, skip)
+
+
 def validate_krylov(method, mode_families=None):
     if method not in KRYLOV_METHODS:
         raise ValueError(f"Expected one of {KRYLOV_METHODS} for krylov")
@@ -124,7 +154,7 @@ def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False):
         converged = estimate < threshold
         need_residual = (~bad_cycle) & (~converged) & (iters_new < max_iter)
 
-        def next_residual(_):
+        def next_residual():
             r_next = b - operator(x_new)
             rho_next = jnp.linalg.norm(r_next)
             res_finite = jnp.isfinite(rho_next)
@@ -132,12 +162,12 @@ def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False):
             dn = (~res_finite) | (rho_next < threshold)
             return r_next, rho_next, rho_next, st, dn
 
-        def finish_cycle(_):
+        def finish_cycle():
             st = jnp.where(bad_cycle, jnp.int32(2), jnp.int32(0))
             return r, rho, estimate, st, jnp.bool_(True)
 
-        r_out, rho_out, error_out, status_out, done_out = jax.lax.cond(
-            need_residual, next_residual, finish_cycle, None
+        r_out, rho_out, error_out, status_out, done_out = _if_needed(
+            need_residual, next_residual, finish_cycle
         )
         return x_new, r_out, rho_out, iters_new, error_out, status_out, done_out
 

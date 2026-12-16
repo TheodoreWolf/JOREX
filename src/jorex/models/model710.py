@@ -842,6 +842,49 @@ class GearStep(NamedTuple):
         return mass * self.zeta * dt / self.previous
 
 
+def _project_jacobian(data, q, tests, trials, weights, dt, zeta, physics):
+    """Integrate the Model 750 Jacobian using four batched matrix products.
+
+    The weak form is linear in the test function, and its linearization is
+    also linear in the trial function. Differentiate in value and derivative
+    coordinates once per point, before expanding to 16 by 16 basis pairs.
+    The residual still uses the original test functions and summation order.
+    """
+    unit_tests = jnp.eye(tests.shape[-1], dtype=q.dtype)
+
+    def coefficients(fields, r, f, source, flux, rotation):
+        jac, _, mass = _point(fields, r, f, source, unit_tests, physics, flux, rotation)
+        # Only the product of undifferentiated test and trial carries mass.
+        return (-dt * physics.theta * jac).at[0, 0, :, 0, :].add((1 + zeta) * mass)
+
+    planes = jax.vmap(coefficients, in_axes=(0, None, None, None, None, None))
+    coeff = jax.vmap(planes)(
+        q, data["r"], data["f"], data["source"], data["psi_norm"], data.get("rotation")
+    )
+    # Field rows are value, R, Z, phi and optionally the poloidal Laplacian.
+    ordinary = coeff[..., :3, :]
+    if physics.hyperdiffusion:
+        ordinary = jnp.concatenate((ordinary, coeff[..., 4:, :]), axis=-2)
+    phi = coeff[..., 3:4, :]
+    width = tests.shape[1] * q.shape[-1]
+
+    def project(test, trial, matrix):
+        # Contract quadrature q and derivative coordinates a,b. The free
+        # indices are plane p, test i and field f, trial j and field g.
+        products = weights[:, None, None, None, None] * test[:, :, :, None, None]
+        products = products * trial[:, None, None, :, :]
+        blocks = jnp.einsum("qiajb,qpafbg->pifjg", products, matrix)
+        return blocks.reshape(q.shape[1], width, width)
+
+    # Toroidal derivatives multiply only the poloidal basis value.
+    return (
+        project(tests, trials, ordinary[:, :, 0]),
+        project(tests, trials[:, :, :1], phi[:, :, 0]),
+        project(tests[:, :, :1], trials, ordinary[:, :, 1, :1]),
+        project(tests[:, :, :1], trials[:, :, :1], phi[:, :, 1, :1]),
+    )
+
+
 def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     """Integrate all test and trial products on the 4x4 poloidal quadrature."""
     r, jac, basis = data["r"], data["jac"], data["basis"]
@@ -911,6 +954,16 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
         .reshape(2, n_plane, width)
     )
 
+    # Test-dependent drives, archived 710 matrices and the extra derivatives
+    # of Ohmic heating use the ordered trial-by-trial calculation below.
+    if (
+        physics.modular is not None
+        and data["source"].ndim == 2
+        and not _is_active(physics.eta_ohmic)
+    ):
+        blocks = _project_jacobian(data, q, tests, trials, w * r * jac, dt, zeta, physics)
+        return (*blocks, rp, rk)
+
     def step(i, acc):
         # Keep only one point's trial matrices live at a time.
         derivative, m = trial_planes(
@@ -950,7 +1003,9 @@ def _element_system(element, dt, physics, cardinal, gear=None):
         if modes != Spectrum() or terms[0].shape[0] != 4 or len(terms) != 6:
             raise ValueError("Cardinal projection requires n=0,1 on four planes without heating")
         return cardinal_sum(*terms)
-    return combine(*terms, n_tor=modes.n_tor, n_period=modes.n_period)
+    return combine(
+        *terms, n_tor=modes.n_tor, n_period=modes.n_period, packed=physics.modular is not None
+    )
 
 
 def _batch(data, dt, physics, cardinal, gear=None):

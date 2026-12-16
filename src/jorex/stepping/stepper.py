@@ -28,7 +28,7 @@ from ..solvers.device_assembly import (
     _get_plan,
     assemble_chunked,
 )
-from ..solvers.krylov import validate_krylov
+from ..solvers.krylov import _if_needed, validate_krylov
 from ..solvers.linear import (
     should_reuse_factors,
     solve_linear_device,
@@ -220,6 +220,10 @@ def _assemble_710_device(
         n_plane=n_plane,
         n_period=n_period,
     )
+    if physics.modular is not None:
+        # Model 750 has one current drive per point. Remove the broadcast
+        # test axis here so the element kernel can use a shared Jacobian.
+        data["source"] = data["source"][:, :, 0]
     blocks, rhs, valid_elem, _ = assemble_chunked(
         lambda elem: _element_system(elem, dt, physics, False, gear),
         data,
@@ -804,10 +808,9 @@ class DeviceStepper:
                     self.max_steps_no_update,
                 )
             blocks_c = jax.lax.stop_gradient(blocks)
-            cur_factors = jax.lax.cond(
-                can_reuse,
-                lambda _: factors,
-                lambda _: _build_families(
+            cur_factors = _if_needed(
+                ~can_reuse,
+                lambda: _build_families(
                     blocks_c,
                     self.slots,
                     rings=self.rings,
@@ -816,7 +819,7 @@ class DeviceStepper:
                     block_width=self.block_width,
                     mode_families=self.mode_families,
                 ),
-                None,
+                lambda: factors,
             )
             if self.newton is not None:
                 increment, outer = solve_newton_device(

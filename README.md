@@ -41,6 +41,23 @@ The Newton convergence test is `newton_relative_residual`. The separately report
 
 Check the reported unused namelist keys before interpreting a new input. Diverted open field lines, free boundaries and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
 
+## Batch independent trajectories on one GPU
+
+Use `jax.jit(jax.vmap(rollout))` over the leading axis of the initial fields and increments. Trajectories share the prepared mesh, physics and time schedule. Each advances its own state and checks convergence independently. The timesteps within a trajectory remain sequential.
+
+Group trajectories with similar convergence histories. The batch skips factorization and GMRES residual recomputation when no member needs them. If just one member needs the work, the GPU computes it for the batch and keeps only the requested results.
+
+The [rollout benchmark](tools/benchmark_rollout.py) compares separate and batched runs after warm-up. It synchronizes device outputs, reports compilation separately and checks the difference across all saved states.
+
+```bash
+python tools/benchmark_rollout.py tests/data/trajectories/exchange_750 \
+  --batch-size 8 --scales 1.0 1.1 --repeats 3
+```
+
+`--scales` sets the initial non-axisymmetric perturbation for each trajectory. `--batch-size` sets the number of elements assembled together within one simulation. Start with two trajectories and check available memory before increasing the ensemble size. Each member needs its own matrix and preconditioner.
+
+On GPUs the Krylov preconditioner for natural radial rings caches the inverse of each equilibrated diagonal block. The solve still applies residual correction in the original equations. For sensitive cases, pass `mode_families=ModeFamilies.default(state.n_tor, cache_inverse=False)` to `prepare_stepper` to use pivoted LU applications. Coupled direct solves always use LU.
+
 ## Trace magnetic lines and export to ParaView
 
 Add `--vtk final.vtk` to an evolution command for a poloidal section. Set `--vtk-phi` in radians, `--vtk-subdivisions` for the number of linear intervals per element edge and `--vtk-planes 64` for a closed torus. Both VTK and HDF5 output may be requested together. Files must be new.

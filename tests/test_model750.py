@@ -16,10 +16,35 @@ from jorex import (
     load_restart,
     prepare_stepper,
 )
-from jorex.models.model710 import _point, mass_matrix, weak_form
+from jorex.models.model710 import _point, mass_matrix, plane_integrals, weak_form
+from jorex.models.reference.kink import kink_inputs
 from jorex.physics.modular import full_resistivity
 
 DATA = Path(__file__).parent / "data/trajectories"
+
+
+@pytest.mark.parametrize("case", ["transport_750", "drift_750", "hyper_750"])
+def test_shared_drive_projection_matches_ordered_trials(case):
+    """Compare every spatial block before combining the toroidal modes."""
+    state = load_restart(DATA / "exchange_750/initial.h5")
+    cfg = load_namelist(DATA / case / "input", state)
+    p = cfg.physics
+    data, _ = kink_inputs(state, profile=p.profile, second=p.hyperdiffusion)
+    element = jax.tree.map(lambda x: x[len(state.vertex) // 2], data)
+    # One plane is sufficient for the spatial projection. Preserve the
+    # trial and test Laplacians separately in the hyperdiffusive case.
+    for key in ("q", "q2"):
+        if key in element:
+            element[key] = element[key][:, :1]
+
+    @jax.jit
+    def integrate(elem):
+        return plane_integrals(elem, cfg.timesteps[0], p)
+
+    ordered = integrate(element)
+    shared = integrate({**element, "source": element["source"][:, 0]})
+    for actual, expected in zip(shared, ordered, strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=2e-12, atol=2e-14)
 
 
 def test_mass_and_equal_opposite_exchange():
