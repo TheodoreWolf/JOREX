@@ -16,7 +16,6 @@ from ..core.restart import Restart
 from ..models.model199 import ParallelFlow, ReducedMHD, reduced_element_system
 from ..models.model710 import FullMHD, GearStep, _element_system, _is_active
 from ..models.reference.kink import _table_device, kink_inputs_device
-from ..models.reference.legacy import ArchivedDrive, archived_drive
 from ..models.reference.planes import _ORDERED_KEYS, ordered_element
 from ..physics.bootstrap import _bootstrap_surfaces
 from ..physics.profiles import EquilibriumProfiles
@@ -176,7 +175,6 @@ def _assemble_710_device(
     size,
     boundary,
     initial_flux_width,
-    archive,
     grid,
     y,
     dy,
@@ -205,7 +203,6 @@ def _assemble_710_device(
         size,
         boundary,
         initial_flux_width,
-        archive,
         grid,
         y,
         dy,
@@ -311,11 +308,8 @@ def _resolve_step_setup(
     mode_families: ModeFamilies | None,
     newton: NewtonOptions | None,
     rmp: RMP | None,
-    rank_one_flux_width: float | None,
 ):
     """Validate restart, spectrum, physics, mesh structure, and boundary drive once."""
-    if rank_one_flux_width is not None and state.model != 710:
-        raise ValueError("Restart flux normalization requires Model 710")
     validate_spectrum(state.n_tor, state.n_plane, state.n_period)
     if state.values.shape[1] != state.n_tor or state.deltas.shape != state.values.shape:
         raise ValueError("Restart fields do not match n_tor")
@@ -401,7 +395,6 @@ class DeviceStepper:
     linear_stride: int = 0
     linear_run: bool = False
     initial_flux_width: float = 0.0
-    archive: ArchivedDrive | None = None
     initial_index: int = 0
     n_plane: int = 4
     n_period: int = 1
@@ -433,7 +426,6 @@ class DeviceStepper:
             if (
                 physics.profile != self.physics.profile
                 or physics.ff_coef6 != self.physics.ff_coef6
-                or physics.two_rank != self.physics.two_rank
                 or physics.linear_run != self.linear_run
                 or physics.fix_axis_nodes != self.physics.fix_axis_nodes
             ):
@@ -476,7 +468,6 @@ class DeviceStepper:
                 self.size,
                 self.boundary,
                 init_width,
-                self.archive,
                 self.grid,
                 self.y,
                 self.dy,
@@ -1020,7 +1011,6 @@ def prepare_stepper(
     transpose_rtol: float | None = None,
     newton: NewtonOptions | None = None,
     rmp: RMP | None = None,
-    rank_one_flux_width: float | None = None,
     iter_precon: int | None = None,
     max_steps_no_update: int = 10_000_000,
 ) -> DeviceStepper:
@@ -1033,7 +1023,7 @@ def prepare_stepper(
     if max_steps_no_update < 0:
         raise ValueError("max_steps_no_update must be nonnegative")
     physics, mode_families, edges, ring_blocks, driven_slots = _resolve_step_setup(
-        state, physics, mode_families, newton, rmp, rank_one_flux_width
+        state, physics, mode_families, newton, rmp
     )
     linear_run = isinstance(physics, (FullMHD, ReducedMHD)) and physics.linear_run
     fix_axis = isinstance(physics, (FullMHD, ReducedMHD)) and physics.fix_axis_nodes
@@ -1043,7 +1033,6 @@ def prepare_stepper(
             raise ValueError("Model 710 requires Fprof_eq")
         if state.initial_flux_width is None and state.index_now != 0:
             raise ValueError("Missing initial flux width")
-        archive = archived_drive(state, physics.two_rank, rank_one_flux_width)
         grid_dev, y_dev, dy_dev = _table_device(physics.profile, physics.ff_coef6)
         second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
         history = bool(_is_active(physics.zeta))
@@ -1055,7 +1044,6 @@ def prepare_stepper(
         history = bool(isinstance(physics, ReducedMHD) and _is_active(physics.zeta))
         linear_stride = state.n_tor if linear_run else 0
         init_width = 0.0
-        archive = None
 
     plan = _get_plan(
         state, linear_run=linear_run, fix_axis_nodes=fix_axis, driven_slots=driven_slots
@@ -1123,7 +1111,6 @@ def prepare_stepper(
         linear_stride=linear_stride,
         linear_run=linear_run,
         initial_flux_width=init_width,
-        archive=archive,
         initial_index=int(state.index_now),
         n_plane=int(state.n_plane),
         n_period=int(state.n_period),

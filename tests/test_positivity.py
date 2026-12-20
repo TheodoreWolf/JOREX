@@ -81,7 +81,7 @@ def test_input_and_output_rejection_do_not_consume_a_step(monkeypatch):
     x = load_restart(DATA / "tear710_initial.h5")
     session = SolverSession(iter_precon=10)
     before = session.reuse_history()
-    args = {"physics": FullMHD.tearing(two_rank=True), "batch_size": 8, "solver_session": session}
+    args = {"physics": FullMHD.tearing(), "batch_size": 8, "solver_session": session}
     invalid = replace(x, values=x.values.copy())
     invalid.values[:, 0, 0, -2] = -1
     with pytest.raises(PositivityError, match="Negative density"):

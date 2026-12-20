@@ -13,7 +13,6 @@ from ..core.restart import Restart
 from ..models.model199 import ReducedMHD, reduced_element_system
 from ..models.model710 import FullMHD, GearStep, batches
 from ..models.reference.kink import CircularProfile, _table_device, kink_inputs
-from ..models.reference.legacy import archived_drive
 from ..models.reference.planes import ordered_batches
 from ..physics.bootstrap import bootstrap_surfaces
 from ..physics.rmp import RMP
@@ -122,7 +121,6 @@ def _step_system(
     previous_dt,
     batch_size,
     device_assembly,
-    rank_one_flux_width,
     driven_slots=(),
 ):
     """Assemble one tangent system without consuming a timestep or solver session."""
@@ -153,7 +151,6 @@ def _step_system(
             initial = state.initial_flux_width
             if initial is None and state.index_now != 0:
                 raise ValueError("Missing initial flux width")
-            archive = archived_drive(state, physics.two_rank, rank_one_flux_width)
             plan = _get_plan(
                 state, linear_run=linear_run, fix_axis_nodes=fix_axis, driven_slots=driven_slots
             )
@@ -170,7 +167,6 @@ def _step_system(
                     size_dev,
                     edges_dev,
                     jnp.float64(0.0 if initial is None else initial),
-                    archive,
                     grid,
                     y,
                     dy,
@@ -208,10 +204,8 @@ def _step_system(
                 ff_coef6=physics.ff_coef6,
                 bootstrap=physics.bootstrap,
                 keep_current=physics.keep_current,
-                two_rank=physics.two_rank,
                 second=second,
                 history=history,
-                rank_one_flux_width=rank_one_flux_width,
             )
             state = replace(state, initial_flux_width=width)
             local = batches(data, state.tstep, physics, batch_size, gear=gear)
@@ -312,7 +306,6 @@ def advance(
     mode_families: ModeFamilies | None = None,
     tstep: float | None = None,
     restart_history: bool = False,
-    rank_one_flux_width: float | None = None,
     gmres_restart: int = 20,
     max_iter: int = 200,
     gmres_rtol: float = 1e-8,
@@ -357,7 +350,7 @@ def advance(
     if require_positive:
         positivity.positive_bounds(state)
     physics, mode_families, edges, ring_blocks, driven_slots = _resolve_step_setup(
-        state, physics, mode_families, newton, rmp, rank_one_flux_width
+        state, physics, mode_families, newton, rmp
     )
     linear_run = bool(physics and physics.linear_run)
 
@@ -369,7 +362,6 @@ def advance(
             previous_dt,
             batch_size,
             device_assembly,
-            rank_one_flux_width,
             driven_slots,
         )
 

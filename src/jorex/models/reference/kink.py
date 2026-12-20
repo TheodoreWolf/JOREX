@@ -16,14 +16,12 @@ from ...core.restart import Restart
 from ...physics.bootstrap import _bootstrap_surfaces, _full_delta
 from ...physics.profiles import EquilibriumProfiles
 from ...physics.profiles import derivative as _derivative
-from .legacy import ArchivedDrive, archived_drive, restart_flux_width
 
 __all__ = [
     "CircularProfile",
     "current_source",
     "kink_inputs",
     "kink_inputs_device",
-    "restart_flux_width",
 ]
 
 
@@ -144,7 +142,6 @@ def _current_drive(
     axis,
     boundary,
     initial_width,
-    archive,
     *,
     grid,
     y,
@@ -158,15 +155,13 @@ def _current_drive(
     width = boundary - axis
     norm = (psi - axis) / width
     if profiles is not None and profiles.fprofile is not None:
-        if archive is not None:
-            raise ValueError("Archived two-rank normalization requires integrated FFprime")
         # F is specified in field units on normalized flux. Unlike
         # integrated FFprime there is no flux-width scaling of F².
         f = profiles.fprofile.sample(norm, cubic=True)
         df = profiles.fprofile.sample(norm, 1, cubic=True) / width
         initial_width = width
     else:
-        f, df, numerical_f, numerical_df = _profile_device(norm, width, grid, y, dy, f0)
+        f, df, _, _ = _profile_device(norm, width, grid, y, dy, f0)
     norm = jnp.clip(norm, 0.0, 2.0)
     atten = 0.5 - rounded(0.5 * _exact_tanh_neg(norm - 5.0))
     datten = -1.0 / rounded(jnp.cosh(norm - 5.0) ** 2) / 2.0 / width
@@ -184,11 +179,7 @@ def _current_drive(
         dp = rounded(rho * dtemp) + rounded(drho * temp)
     else:
         dp = profiles.pressure_gradient(norm, width)
-    pressure_term = rounded(r * r) * dp
-    if archive is not None:
-        initial_width, f, df = archive.select(initial_width, f, df, numerical_f, numerical_df)
-        psi_r, psi_z, r = psi_r[..., None], psi_z[..., None], r[..., None]
-        pressure_term = pressure_term[..., None]
+    pressure_term = rounded(rounded(r * r) * dp)
     jp = rounded(f * df) + pressure_term
     jr = initial_width / width * psi_z * df / r
     jz = -initial_width / width * psi_r * df / r
@@ -203,7 +194,6 @@ def current_source(
     axis,
     boundary,
     initial_width,
-    rank_one=None,
     *,
     profile=CircularProfile.KINK,
     ff_coef6=1.0,
@@ -219,7 +209,6 @@ def current_source(
             jnp.asarray(axis),
             jnp.asarray(boundary),
             jnp.asarray(initial_width),
-            None if rank_one is None else ArchivedDrive(jnp.asarray(rank_one), None),
             grid=jnp.asarray(grid),
             y=jnp.asarray(y),
             dy=jnp.asarray(dy),
@@ -299,7 +288,6 @@ def kink_inputs_device(
     size,
     boundary,
     initial_flux_width,
-    archive,
     grid,
     y,
     dy,
@@ -348,7 +336,6 @@ def kink_inputs_device(
         axis,
         bound,
         initial,
-        archive,
         grid=grid,
         y=y,
         dy=dy,
@@ -357,9 +344,8 @@ def kink_inputs_device(
         t1=t1,
         profiles=profiles,
     )
-    if archive is None:
-        df = df[..., None]
-        source = jnp.broadcast_to(source[:, :, None, :], (n, 16, 16, 3))
+    df = df[..., None]
+    source = jnp.broadcast_to(source[:, :, None, :], (n, 16, 16, 3))
     v, vs, vt = (g[key][None, :, :] * size_flat[:, None, :] for key in ("H", "H_s", "H_t"))
     vr, vz = gradients(vs, vt)
     metrics = g["x_s"], g["x_t"], g["y_s"], g["y_t"]
@@ -451,14 +437,12 @@ _jit_kink_inputs = partial(
 def kink_inputs(
     state: Restart,
     *,
-    two_rank=False,
     second=False,
     history=False,
     profile=CircularProfile.KINK,
     ff_coef6=1.0,
     bootstrap=None,
     keep_current=True,
-    rank_one_flux_width: float | None = None,
 ):
     """Prepare point values, spatial derivatives, basis functions and frozen drive."""
     if not state.full_mhd or state.fprof_eq is None:
@@ -467,7 +451,6 @@ def kink_inputs(
     initial = state.initial_flux_width
     if initial is None and state.index_now != 0:
         raise ValueError("Missing initial flux width")
-    archive = archived_drive(state, two_rank, rank_one_flux_width)
     grid, y, dy = _table(profile, ff_coef6)
     data, init_out, has_outer, valid_flux, valid_geom = _jit_kink_inputs(
         state.values,
@@ -478,7 +461,6 @@ def kink_inputs(
         state.size,
         limiter_edges(state),
         jnp.float64(0.0 if initial is None else initial),
-        archive,
         grid,
         y,
         dy,

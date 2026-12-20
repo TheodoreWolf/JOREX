@@ -18,7 +18,7 @@ DATA = Path(__file__).parent / "data"
 @pytest.mark.parametrize("case", ["gear", "reduced"])
 def test_changed_step_against_fortran(case):
     gear = case == "gear"
-    p = FullMHD(two_rank=True, theta=1.0, zeta=0.5) if gear else None
+    p = FullMHD(theta=1.0, zeta=0.5) if gear else None
     dt = (125.0, 250.0, 250.0) if gear else (1500.0,)
     setup = DATA / ("kink_begin.h5" if gear else "tear_begin.h5")
     state = expected = load_restart(setup)
@@ -61,7 +61,7 @@ def test_gear_normalization_uses_the_saved_step():
 def test_decimal_gear_restart_against_fortran():
     start = load_restart(DATA / "kink_ramp17.h5")
     assert start.tstep == 0.01 and start.restart_tstep == 0.009999999999999995
-    params = FullMHD(two_rank=True, theta=1.0, zeta=0.5)
+    params = FullMHD(theta=1.0, zeta=0.5)
     session = SolverSession(iter_precon=10)
     state, result = advance(
         start, physics=params, batch_size=8, solver_session=session, restart_history=True

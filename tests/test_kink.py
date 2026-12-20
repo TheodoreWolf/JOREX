@@ -39,12 +39,12 @@ def test_uniform_current_drive(kink):
     print(f"Model 710 uniform max_abs={errors}")
 
 
-def test_two_rank_kink_continuation(kink, tmp_path):
-    physics = FullMHD(two_rank=True)
+def test_kink_continuation(kink, tmp_path):
+    physics = FullMHD()
     step22 = _advance(kink, physics)
     fortran22 = load_restart(DATA / "kink_end.h5")
     errors = compare_step(step22, fortran22, atol=1e-12)
-    print(f"Model 710 two-rank step 22 max_abs={errors}")
+    print(f"Model 710 step 22 max_abs={errors}")
 
     path = tmp_path / "step22.h5"
     write_checkpoint(path, step22)
@@ -129,8 +129,6 @@ def test_model_isolation(kink):
         advance(kink)
     with pytest.raises(ValueError, match="199"):
         advance(tear, physics=FullMHD())
-    with pytest.raises(ValueError, match="Model 710"):
-        advance(tear, rank_one_flux_width=1.0)
 
 
 def test_kink_wall(kink):

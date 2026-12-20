@@ -52,7 +52,7 @@ CASES = [
 @pytest.mark.parametrize("name, parameters, limit", CASES)
 def test_fortran_kink_variant(name, parameters, limit):
     initial = load_restart(DATA / "kink_begin.h5")
-    actual, solve = advance(initial, physics=FullMHD(two_rank=True, **parameters), batch_size=8)
+    actual, solve = advance(initial, physics=FullMHD(**parameters), batch_size=8)
     assert solve.iterations == 2
     errors = compare_step(actual, load_restart(DATA / f"kink_{name}.h5"), atol=limit, b1_rtol=1e-8)
     print(f"Model 710 {name} max_abs={errors}")
@@ -62,10 +62,9 @@ def test_fortran_kink_variant(name, parameters, limit):
 def test_fortran_transport_elements(name, parameters):
     """Axis, MPI interface and wall samples before constraints and solution."""
     state = load_restart(DATA / "kink_begin.h5")
-    physics = FullMHD(two_rank=True, **parameters)
+    physics = FullMHD(**parameters)
     data, _ = kink_inputs(
         state,
-        two_rank=True,
         second=bool(physics.eta_ohmic or physics.hyperdiffusion),
         history=bool(physics.zeta),
     )
@@ -120,15 +119,15 @@ def test_source_profiles():
 
 def test_case_parameters(tmp_path):
     path = DATA.parents[1] / "tools" / "kink710" / "driven.toml"
-    assert _physics("kink_circ_710_mpi2", path) == FullMHD(two_rank=True, **DRIVEN)
+    assert _physics("kink_circ_710", path) == FullMHD(**DRIVEN)
     assert _physics("kink_circ_710", None) == FullMHD()
     assert _physics("tear_circ_199", None) is None
     with pytest.raises(ValueError, match="710"):
         _physics("tear_circ_199", path)
     path = tmp_path / "bad.toml"
-    path.write_text("two_rank = false")
+    path.write_text('profile = "tear"')
     with pytest.raises(ValueError, match="--case"):
-        _physics("kink_circ_710_mpi2", path)
+        _physics("kink_circ_710", path)
     path.write_text("eta_t_dependent = 1")
     with pytest.raises(TypeError, match="boolean"):
         _physics("kink_circ_710", path)

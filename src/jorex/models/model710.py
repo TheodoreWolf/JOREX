@@ -70,7 +70,6 @@ _FULL_STATIC_FIELDS = (
     "eta_t_dependent",
     "viscosity_t_dependent",
     "k_t_dependent",
-    "two_rank",
     "eta_araz_on",
     "eta_araz_simple",
     "tau_ic_araz_on",
@@ -92,8 +91,6 @@ class FullMHD:
     """Coefficients in normalized units for the circular Model 710 examples.
 
     The default is the kink. Use FullMHD.tearing() for namelist/model710/tear.
-    The deprecated two_rank option selects archived input corrections for
-    old Model 710 captures. New runs use one profile on the entire mesh.
     With jorek_linearization=False, use the residual derivatives
     at fixed equilibrium instead of the pinned implicit matrix conventions.
     Gaussian sources are tuples of (amplitude, flux center, width).
@@ -132,7 +129,6 @@ class FullMHD:
     heat_width: float = 0.1
     particle_gaussians: tuple[tuple[float, float, float], ...] = ()
     heat_gaussians: tuple[tuple[float, float, float], ...] = ()
-    two_rank: bool = False
     jorek_linearization: bool = True
     linear_run: bool = False
     keep_current: bool = True
@@ -221,8 +217,6 @@ class FullMHD:
             if not isinstance(self.modular, FullTransport):
                 raise TypeError("Expected FullTransport for Model 750")
             self.modular.validate()
-            if self.two_rank:
-                raise ValueError("Archived two-rank current drive is specific to Model 710")
         if isinstance(self.profile, EquilibriumProfiles) and (
             (self.two_temperature is None) != (self.profile.electron_temperature is None)
         ):
@@ -253,7 +247,6 @@ class FullMHD:
             "eta_t_dependent",
             "viscosity_t_dependent",
             "k_t_dependent",
-            "two_rank",
             "eta_araz_on",
             "eta_araz_simple",
             "tau_ic_araz_on",

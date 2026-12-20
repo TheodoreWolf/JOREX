@@ -26,7 +26,7 @@ def test_save_linear_trajectory(tmp_path, monkeypatch):
             "jorex",
             str(DATA / "kink_linear0.h5"),
             "--case",
-            "kink_circ_710_mpi2",
+            "kink_circ_710",
             "--physics",
             str(DATA.parents[1] / "tools/kink710/linear.toml"),
             "--batch-size",
@@ -41,7 +41,7 @@ def test_save_linear_trajectory(tmp_path, monkeypatch):
     first = load_restart(output / "1.h5")
     compare_step(first, load_restart(DATA / "kink_linear1.h5"), atol=1e-15)
     expected, _ = advance(
-        first, physics=FullMHD(two_rank=True, linear_run=True, fix_axis_nodes=True), batch_size=8
+        first, physics=FullMHD(linear_run=True, fix_axis_nodes=True), batch_size=8
     )
     compare_step(load_restart(output / "2.h5"), expected, atol=0)
     with pytest.raises(SystemExit) as exc:
@@ -52,8 +52,8 @@ def test_save_linear_trajectory(tmp_path, monkeypatch):
 def test_linear_step_preserves_background_and_history():
     initial = load_restart(DATA / "kink_linear0.h5")
     reference = load_restart(DATA / "kink_linear1.h5")
-    physics = _physics("kink_circ_710_mpi2", DATA.parents[1] / "tools/kink710/linear.toml")
-    assert physics == FullMHD(two_rank=True, linear_run=True, fix_axis_nodes=True)
+    physics = _physics("kink_circ_710", DATA.parents[1] / "tools/kink710/linear.toml")
+    assert physics == FullMHD(linear_run=True, fix_axis_nodes=True)
     state, _ = advance(initial, physics=physics, batch_size=8)
     compare_step(state, reference, atol=1e-15)
     assert first_harmonic_norms(state, reference).relative < 2e-10
@@ -67,8 +67,8 @@ def test_linear_step_preserves_background_and_history():
 
 def test_linear_element_systems_against_fortran():
     state = load_restart(DATA / "kink_linear0.h5")
-    physics = FullMHD(two_rank=True, linear_run=True, fix_axis_nodes=True)
-    data, _ = kink_inputs(state, two_rank=True)
+    physics = FullMHD(linear_run=True, fix_axis_nodes=True)
+    data, _ = kink_inputs(state)
     # Include an axis cell, an element straddling the MPI cut, and a wall
     # cell. Stride 17 spans all harmonics and all eight field components.
     samples = [2, 33, 69]

@@ -637,7 +637,7 @@ def test_stepper_adaptive_step_backoff_and_grad():
 def test_stepper_step0_gear_matches_advance():
     state = load_restart(DATA / "tear710_initial.h5")
     assert state.index_now == 0
-    physics = FullMHD.tearing(two_rank=True, theta=1.0, zeta=0.5)
+    physics = FullMHD.tearing(theta=1.0, zeta=0.5)
     dt_new = 500.0  # differs from state.tstep == 1000.0
 
     # Sequential advance() skips Gear rescaling on step 0, then uses dt_prev=500 on step 1

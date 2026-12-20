@@ -56,9 +56,9 @@ def test_public_jax(public_steps, key):
     state = start(key)
     physics = None
     if key == "710_kink":
-        physics = FullMHD(two_rank=True, linear_run=True, fix_axis_nodes=True)
+        physics = FullMHD(linear_run=True, fix_axis_nodes=True)
     elif key == "710_tear":
-        physics = FullMHD.tearing(two_rank=True)
+        physics = FullMHD.tearing()
     interval = 22 if state.model == 199 else 10
     session = SolverSession(iter_precon=interval)
     for i in range(1, public_steps + 1):

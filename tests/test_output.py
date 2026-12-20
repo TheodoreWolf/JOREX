@@ -102,7 +102,7 @@ def test_resume_with_history(tmp_path):
 
 def test_initial_flux_preserved_on_fortran_restart(tmp_path):
     initial = load_restart(DATA / "tear710_initial.h5")
-    physics = FullMHD.tearing(two_rank=True)
+    physics = FullMHD.tearing()
     history = JorekHistory(initial, physics=physics)
     for name in ("tear710_step1", "tear710_restart2"):
         source = DATA / (name + ".h5")

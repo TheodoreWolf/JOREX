@@ -26,7 +26,7 @@ def main():
     files = [args.directory / "kink_begin" / f"jorek{i:06d}.h5" for i in range(22)]
     files.extend([args.directory / "kink_end.h5", args.directory / "kink_step23.h5"])
     previous = state = load_restart(files[0])
-    physics = FullMHD(two_rank=True)
+    physics = FullMHD()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
         [

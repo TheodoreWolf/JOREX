@@ -17,7 +17,6 @@ from .io.output import JorekHistory
 from .io.vtk import write_vtk
 from .models.model199 import ParallelFlow, ReducedMHD
 from .models.model710 import FullMHD
-from .models.reference.legacy import restart_flux_width
 from .physics.bootstrap import Bootstrap
 from .setup.eqdsk import read_eqdsk
 from .setup.initialization import initialize_from_namelist
@@ -53,10 +52,10 @@ def _physics(case, path):
         if "corr_neg_temp_coef" in parameters:
             parameters["corr_neg_temp_coef"] = tuple(parameters["corr_neg_temp_coef"])
         return ReducedMHD.tearing(**parameters)
-    if "two_rank" in parameters or "profile" in parameters:
-        raise ValueError("Choose the current profile with --case instead of two_rank or profile")
-    factory = FullMHD.tearing if case in ("tear_circ_710", "tear_circ_710_mpi2") else FullMHD
-    return factory(two_rank=case.endswith("_mpi2"), **parameters)
+    if "profile" in parameters:
+        raise ValueError("Choose the current profile with --case instead of profile")
+    factory = FullMHD.tearing if case == "tear_circ_710" else FullMHD
+    return factory(**parameters)
 
 
 def _seed_argument(value):
@@ -121,18 +120,11 @@ def _build_parser():
             "reduced_303",
             "kink_circ_710",
             "tear_circ_710",
-            "kink_circ_710_mpi2",
-            "tear_circ_710_mpi2",
         ),
-        help="Select profiles. The mpi2 variants are only for replay of archived references.",
+        help="Select built-in equilibrium profiles.",
     )
     parser.add_argument(
         "--physics", type=Path, help="TOML file of FullMHD or ReducedMHD coefficients"
-    )
-    parser.add_argument(
-        "--jorek-restart",
-        action="store_true",
-        help="Match a fresh two-rank Model 710 restart (flux normalization and Gear history)",
     )
     parser.add_argument("--namelist", type=Path, help="Read JOREK &in1 physics and step blocks")
     parser.add_argument(
@@ -311,8 +303,8 @@ def _build_parser():
 
 
 def _load_initial_state(parser, args):
-    if args.namelist and (args.case or args.physics or args.jorek_restart):
-        parser.error("Use --namelist separately from --case, --physics and --jorek-restart")
+    if args.namelist and (args.case or args.physics):
+        parser.error("Use --namelist separately from --case and --physics")
     if args.eqdsk and not args.namelist:
         parser.error("--eqdsk requires --namelist")
     if not args.eqdsk and (
@@ -571,7 +563,6 @@ def _run_trajectory(
         else SolverSession(args.iter_precon, config.max_steps_no_update if config else 10_000_000)
     )
     samples = []
-    rank_width = restart_flux_width(state) if args.jorek_restart else None
     lengths = args.tstep or (state.tstep,)
     proposal = math.inf
     for i in count() if until_end else range(args.steps):
@@ -583,7 +574,7 @@ def _run_trajectory(
             remaining = args.t_end - state.t_now
             if remaining <= dt * (1.0 + 1.0e-12):
                 dt = remaining
-        fresh = (args.jorek_restart or bool(config and config.restart)) and i == 0
+        fresh = bool(config and config.restart) and i == 0
         options = {
             "tstep": dt,
             "restart_history": fresh,
@@ -591,7 +582,6 @@ def _run_trajectory(
             "solver_session": session,
             "physics": physics,
             "mode_families": families,
-            "rank_one_flux_width": rank_width,
             "gmres_restart": args.gmres_restart,
             "max_iter": args.max_iter,
             "gmres_rtol": args.gmres_rtol,
@@ -679,6 +669,4 @@ def main():
     expected_model = physics.model if physics else 199
     if state.model != expected_model:
         parser.error("Restart model does not match --case")
-    if args.jorek_restart and (not isinstance(physics, FullMHD) or not physics.two_rank):
-        parser.error("--jorek-restart requires a two-rank Model 710 case")
     _run_trajectory(parser, args, state, config, physics, families, rmp, newton, control, until_end)

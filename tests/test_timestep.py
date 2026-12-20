@@ -21,7 +21,7 @@ def test_rejected_check_keeps_reuse_schedule(monkeypatch):
     state = load_restart(DATA / "tear710_initial.h5")
     session = SolverSession(iter_precon=100, max_steps_no_update=1)
     options = {
-        "physics": FullMHD.tearing(two_rank=True),
+        "physics": FullMHD.tearing(),
         "solver_session": session,
         "batch_size": 8,
     }
@@ -87,7 +87,7 @@ def test_device_mesh_cache_and_dynamic_full_mhd_no_recompile():
     third = _get_device_mesh(shifted, edges)
     assert third[0] is not first[0]
 
-    phys_a = FullMHD.tearing(two_rank=True, eta=1.0e-5, viscosity=1.0e-6)
+    phys_a = FullMHD.tearing(eta=1.0e-5, viscosity=1.0e-6)
     phys_b = replace(phys_a, eta=2.0e-5, viscosity=3.0e-6)
     step_a, _ = advance(state, physics=phys_a, batch_size=8)
     cache_after_first = _jit_assemble_710._cache_size()

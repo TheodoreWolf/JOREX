@@ -122,8 +122,6 @@ def test_model750_settings():
         FullMHD(modular=FullTransport(zk_i_perp_num=-1.0))
     with pytest.raises(TypeError, match="eta_coul_log_dep"):
         FullMHD(modular=FullTransport(eta_coul_log_dep=42))
-    with pytest.raises(ValueError, match="two-rank"):
-        FullMHD(two_rank=True, modular=FullTransport())
     with pytest.raises(ValueError, match="temperature profiles"):
         load_namelist(DATA / "exchange_750/input", 750, two_temperature=False)
 
