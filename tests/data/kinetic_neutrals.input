@@ -1,0 +1,12 @@
+&in1
+ restart=.false. nstep_n=2 tstep_n=1. nout=10
+ n_R=3 n_Z=3 n_radial=0 n_pol=0 n_flux=0
+ r_begin=9. r_end=11. z_begin=-1. z_end=1.
+ R_geo=10. Z_geo=0. amin=1. ellip=1. freeboundary=.false. xpoint=.false.
+ F0=15. eta=0. visco=0. visco_par=0. d_par=0. d_perp=0. zk_perp=0. zk_par=0.
+ eta_t_dependent=.false. eta_coul_log_dep=.false. visco_t_dependent=.false.
+ central_density=1.25 central_mass=2.014
+ rho_0=1. rho_1=0.01 T_0=0.001 T_1=1.d-7 particlesource=0. heatsource=0.
+ rho_coef=0.,0.,0.,1.,99. T_coef=-1.,0.,0.,1.,99. FF_coef=-1.,0.,0.,1.,99.,0.,0.,1.
+ gmres=.false. gmres_tol=1.d-12 use_mumps=.true. use_pastix=.false. use_strumpack=.false.
+/

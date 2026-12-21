@@ -4,8 +4,9 @@ JOREK revision `638fdb26833e6369143ccdd49384cefa8d14027b` implements
 hydrogenic charge exchange in the kinetic neutral coupling scheme (NCS).
 JOREX reads hydrogenic CCD rates and evaluates individual events and
 their Model 600 feedback weights.
-The fluid solver can use projected momentum and energy fields. Particle
-evolution and projection of the event weights are still external. Neither modular fluid-neutral build has a charge-exchange term.
+The [kinetic neutral step](kinetic_neutrals.md) tracks markers, projects
+momentum and energy, and advances the plasma with those sources.
+Neither modular fluid-neutral build has a charge-exchange term.
 
 ## What the fluid models solve
 
@@ -89,7 +90,7 @@ direct electron heating.
    It uses the upstream time, momentum and energy units (324–329, 527–534,
    94–104). Multiply each weight by the spatial basis, element size and
    Fourier basis, accumulate over particle substeps, and solve the feedback
-   projection. JOREX still needs that projection and particle tracking.
+   projection. `evolve_neutrals` performs these operations for a marker group.
 2. Supply the two projected fields as `ChargeExchangeFeedback` on
    `ReducedMHD.charge_exchange`. Each array has the shape
    `(nodes, harmonics, 4)` and dtype `float64`. The solver samples both on
@@ -129,7 +130,9 @@ basis, geometry and implicit factors. It compares the signed velocity,
 probability, plasma transfers, projection weights, pressure and matrix
 entry. Separate tests compare the pressure and momentum rows and implicit
 matrix against direct quadrature, and the host and device steps against
-a zero-feedback control. A coupled kinetic trajectory remains unverified.
+a zero-feedback control. [The coupled comparison](kinetic_neutrals.md#pinned-comparison)
+also checks trajectories, projected coefficients and the signed response
+of the fluid against the pinned shared-temperature Fortran build.
 
 Run `python -m pytest tests/test_charge_exchange.py --jorek-src=/path/to/JOREK`
 to also check the upstream `particle_imp_xpoint_600` input. The fluid
