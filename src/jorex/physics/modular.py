@@ -15,7 +15,7 @@ from ..core.layout import (
 )
 from .impurities import BackgroundImpurity, RadiationPoint, background_radiation
 from .profiles import NumericalProfile
-from .transport import core_tanh, reduced_temperature
+from .transport import core_tanh, reduced_temperature, vertical_taper
 from .two_temperature import _CHARGE, _MU_ZERO
 
 
@@ -133,11 +133,9 @@ class ModularTransport:
         if self.current_cutoff is None:
             return jnp.ones_like(normalized)
         center, width, height = self.current_cutoff
-        mask = 0.5 * (1 - jnp.tanh((normalized - center) / width))
+        mask = core_tanh(normalized, center, width)
         if saddles is not None:
-            (_, zl, lower), (_, zu, upper) = saddles
-            mask *= jnp.where(lower != 0, 0.5 * (1 - jnp.tanh((zl - z) / height)), 1.0)
-            mask *= jnp.where(upper != 0, 0.5 * (1 - jnp.tanh((z - zu) / height)), 1.0)
+            mask *= vertical_taper(z, saddles, height)
         return mask
 
     def pinch(self, normalized, width):

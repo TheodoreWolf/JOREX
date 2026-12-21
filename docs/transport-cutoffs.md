@@ -65,11 +65,18 @@ normalization. As in JOREK's `mod_sources`, particle and heat sources
 reflect only below the lower null, using $2-s$ for $s<1$. Stored flux
 and diagnostic coordinates stay unchanged.
 
+The reduced maintained current evaluates its pressure gradient at fixed
+height. On a diverted mesh the density and FF′ profiles taper vertically
+past each X-point with width 0.1, and temperature with width 0.05.
+The taper acts on the flux derivative and the departure from the edge
+value. This also applies when the extra current masks are disabled.
+
 In Model 600, `keep_current_prof_open=.false.` multiplies the maintained
 current by a smooth step centered at `keep_current_psin_cutoff` (0.98)
 with width `keep_current_psin_sig` (0.01). Each X-point adds a vertical
 step of width `keep_current_z_sig` (0.02) on its private side. The
 default keeps the drive on open field lines. The [confined-current
 case](../tests/data/trajectories/confined_600/input) checks the flux
-step against JOREK. The vertical masks and the profile reflections have
-analytic and element-level checks on diverted grids.
+step against JOREK. The [matched double-null trajectories](diverted-validation.md)
+test the vertical masks, private-flux mappings and cold branches with
+integral sheath conditions enabled.

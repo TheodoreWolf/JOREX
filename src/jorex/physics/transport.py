@@ -48,6 +48,14 @@ def core_tanh(flux, center, width):
     return 0.5 * (1.0 - jnp.tanh((flux - center) / width))
 
 
+def vertical_taper(z, saddles, width):
+    """Fade a maintained profile on the private side of each present null."""
+    (_, zl, lower), (_, zu, upper) = saddles
+    return jnp.where(lower != 0, core_tanh(zl, z, width), 1.0) * jnp.where(
+        upper != 0, core_tanh(z, zu, width), 1.0
+    )
+
+
 def hyper_coefficients(raw, flux, physics):
     """Return eta_num, its implicit temperature slope and visco_num per plane.
 

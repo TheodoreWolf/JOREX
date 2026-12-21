@@ -31,7 +31,13 @@ from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from ..physics.runaways import RunawayMoments, _RunawayPoint
 from ..physics.sheath import Sheath
 from ..physics.sources import sources, validate_gaussians
-from ..physics.transport import corr_neg_temp, hyper_coefficients, reduced_temperature, transport
+from ..physics.transport import (
+    corr_neg_temp,
+    hyper_coefficients,
+    reduced_temperature,
+    transport,
+    vertical_taper,
+)
 from ..physics.two_temperature import TwoTemperature, _SpeciesPoint, species_coefficients
 
 _REDUCED_DYNAMIC_FIELDS = (
@@ -639,7 +645,9 @@ def _point_system(change, state, previous, rz, p, profiles):
     def mass(increment, *, history=False):
         ur, uz = gradient(increment[1, u], increment[2, u])
         zero = jnp.zeros_like(v)
-        inertial = base[0, rho] if flow is None or (history and modular is None) else flow.density
+        # JOREK uses raw R² rho in the poloidal Gear load, even when
+        # the matrix and the modular parallel and thermal loads use rho_corr.
+        inertial = base[0, rho] if flow is None or history else flow.density
         poloidal = -(radius**3) * inertial * (vr * ur + vz * uz)
         if conservative:
             ur0, uz0 = gradient(base[1, u], base[2, u])
@@ -657,7 +665,7 @@ def _point_system(change, state, previous, rz, p, profiles):
         # leading toroidal inertia and the poloidal flux variation.
         psr, psz = gradient(base[1, psi], base[2, psi])
         dpr, dpz = gradient(increment[1, psi], increment[2, psi])
-        parallel_mass = flow.density if split is not None else inertial
+        parallel_mass = flow.density if split is not None or modular is not None else inertial
         momentum = parallel_mass * p.f0**2 * increment[0, vpar]
         if conservative:
             momentum += base[0, vpar] * p.f0**2 * increment[0, rho]
@@ -886,6 +894,9 @@ def _point_system(change, state, previous, rz, p, profiles):
             )
         )
         if modular is not None:
+            # Thermalize stationary volume sources once, including impurity loading.
+            particle_source = profiles.particles if imp is None else profiles.particles + imp.source
+            energy += 0.5 * gm1 * v * radius * jac * (speed2 + velocity**2 * b2) * particle_source
             if imp is not None:
                 rate, slope = imp.radiation
                 ne = ne_corr
@@ -912,15 +923,6 @@ def _point_system(change, state, previous, rz, p, profiles):
                         + e.impurity * (impurity - v * radius * jac * imp.source)
                         + e.slope * value[ri] * advect(te)
                     )
-                energy += (
-                    v
-                    * radius
-                    * jac
-                    * 0.5
-                    * gm1
-                    * (speed2 + velocity**2 * b2)
-                    * (imp.source + profiles.particles)
-                )
                 if split is None:
                     # In the shared T RHS only, the poloidal parallel-flow
                     # term uses rn0 in place of rimp0 (JOREK line 2013).
@@ -1186,13 +1188,30 @@ def _element(
     )
 
 
-def _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics: ReducedMHD):
+def _reduced_current_source(
+    radius, psi, psi_axis, psi_bnd, physics: ReducedMHD, *, z=None, saddles=None
+):
     if not physics.keep_current:
         return jnp.zeros_like(psi)
     width = psi_bnd - psi_axis
     normalized = jnp.clip((psi - psi_axis) / width, 0.0, 2.0)
-    if physics.equilibrium is not None:
-        return physics.equilibrium.current(radius, normalized, width)
+    eq = physics.equilibrium
+    if eq is not None:
+        if saddles is None:
+            return eq.current(radius, normalized, width)
+        # current.f90 calls density, temperature and FFprime *before*
+        # applying the optional Model 600 confinement mask. Each profile
+        # adds its edge offset after the vertical taper, at fixed Z.
+        broad = vertical_taper(z, saddles, 0.1)
+        narrow = vertical_taper(z, saddles, 0.05)
+        rho, drho = eq.density.evaluate(normalized, width)
+        temp, dtemp = eq.total_temperature(normalized, width)
+        ffprime, _ = eq.magnetic_drive(normalized, width)
+        rho = eq.density.edge + (rho - eq.density.edge) * broad
+        temp = eq.t1 + (temp - eq.t1) * narrow
+        if eq.fprofile is None:
+            ffprime = eq.ffprime.edge + (ffprime - eq.ffprime.edge) * broad
+        return ffprime - radius**2 * (rho * dtemp * narrow + drho * broad * temp)
     ffprime = physics.ff_coef * (1.0 - normalized) + 0.5 / jnp.cosh(normalized - 10.0) ** 2 / width
     arg = normalized - 5.0
     dtemp = (
@@ -1203,6 +1222,9 @@ def _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics: ReducedMHD)
             - (1.0 + physics.t_slope * normalized) * 0.5 / jnp.cosh(arg) ** 2
         )
     )
+    if saddles is not None:
+        ffprime *= vertical_taper(z, saddles, 0.1)
+        dtemp *= vertical_taper(z, saddles, 0.05)
     return ffprime - radius**2 * dtemp
 
 
@@ -1390,11 +1412,11 @@ def reduced_element_system(
         visco_t_dependent=physics.visco_t_dependent,
     )
     psi = fields[:, 0, 0]
-    current = _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics)
+    z = rz[:, 0, 1]
+    current = _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics, z=z, saddles=saddles)
     # The drive uses the first toroidal plane. Perpendicular transport
     # samples the local flux on every plane, including the private regions.
     norm = (fields[..., 0] - psi_axis) / (psi_bnd - psi_axis)
-    z = rz[:, 0, 1]
     coordinates = profile_flux(norm, z[:, None], saddles)
     particles, heat = sources(coordinates.source[:, 0], physics)
     if physics.modular is not None and physics.modular.current_cutoff is not None:

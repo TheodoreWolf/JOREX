@@ -1,0 +1,21 @@
+&in1
+ xpoint=.true., xcase=3, R_geo=10., F0=10.,
+ n_flux=4, n_tht=8, n_leg=3, n_private=1, n_open=1,
+ tstep=2.d-4, nstep=4, time_evol_scheme='Gears',
+ rho_0=1.2, rho_1=1., rho_coef=-1.,0.,0.,1.,99.,
+ T_0=0.0022, T_1=0.0011, T_coef=-1.,0.,0.,1.,99.,
+ FF_0=-0.72, FF_1=-0.66, FF_coef=-1.,0.,0.,1.,99.,0.,0.,1.,
+ eta=3.d-4, eta_T_dependent=.false., eta_coul_log_dep=.false.,
+ visco=1.d-5, visco_T_dependent=.false., visco_par=1.d-5,
+ keep_current_prof=.true., keep_current_prof_open=.false.,
+ keep_current_psin_cutoff=1., keep_current_psin_sig=0.04, keep_current_z_sig=0.07,
+ D_perp=0.0015,0.85,0.,0.03,1., D_par=0.002,
+ ZK_perp=0.002,0.75,0.,0.04,1., ZK_par=0.08, zkpar_T_dependent=.false.,
+ D_prof_neg_thresh=0.994, D_prof_neg=0.006,
+ ZK_prof_neg_thresh=0.00108, ZK_prof_neg=0.007,
+ particlesource=0.03, particlesource_psin=1., particlesource_sig=0.04,
+ heatsource=0.0001, heatsource_psin=1., heatsource_sig=0.03,
+ bc_natural_open=.true., mach_one_bnd_integral=.true.,
+ density_reflection=0.3, gamma_sheath=4.5, min_sheath_angle=1.,
+ vpar_smoothing=.true., vpar_smoothing_coef=0.012,0.009,0.001
+/
