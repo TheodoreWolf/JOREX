@@ -153,8 +153,8 @@ class FieldLayout:
             keys.update({"v_pinch", "nimp_bg"})
             if self.neutrals:
                 keys.add("rhon")
-            if self.impurities:
-                keys.add("d_perp_imp")
+        if self.impurities:
+            keys.add("d_perp_imp")
         return frozenset(keys)
 
     @classmethod

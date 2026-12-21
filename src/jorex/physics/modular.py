@@ -344,7 +344,9 @@ class FullTransport:
             check_real(getattr(self, k), k, nonnegative=True)
 
 
-def full_resistivity(temp, density, physics, coefficient, *, ohmic=False, background=None):
+def full_resistivity(
+    temp, density, physics, coefficient, *, ohmic=False, background=None, charge=None
+):
     """Return eta and its temperature slope for the full-MHD weak curl.
 
     An explicit background selects the prescribed JOREK trial variation.
@@ -366,6 +368,20 @@ def full_resistivity(temp, density, physics, coefficient, *, ohmic=False, backgr
         slope = jnp.where((temp < m.t_min) | (corrected > limit), 0.0, -1.5 * eta / t)
         if background is not None:
             curvature = -2.5 * slope / t
+    if charge is not None:
+        density = charge.ne
+        if physics.eta_t_dependent:
+            # mod_plasma_functions scales eta before forming the Zeff
+            # slope, and omits the second derivative of the charge factor.
+            def correction(z):
+                return (z * (1.0 + 1.198 * z + 0.222 * z**2) / (1.0 + 2.966 * z + 0.753 * z**2)) / (
+                    2.42 / 4.719
+                )
+
+            factor, derivative = jax.jvp(correction, (charge.zeff,), (charge.dzeff,))
+            eta = eta * factor
+            slope = slope * factor + eta * derivative
+            curvature = curvature * factor + 2.0 * slope * derivative
     if m.eta_coul_log_dep:
         central = m.central_density if split is None else split.central_density
         log, dtemp, _ = coulomb_log(density, corrected, central, separate=split is not None)
@@ -375,6 +391,10 @@ def full_resistivity(temp, density, physics, coefficient, *, ohmic=False, backgr
         # the derivative of the Coulomb factor. See the upstream probe.
         temp_term = eta * ratio if physics.jorek_linearization else eta
         dtemp = jnp.where(temp < corrected, 0.0, dtemp) / ref
+        if charge is not None:
+            # The density floor in coulomb_log_ei is in cm^-3.
+            dn = charge.dalpha_e * charge.rhoimp / jnp.maximum(density, 1.0e-4 / central)
+            dtemp -= 0.5 * dn / ref
         slope = slope * ratio + temp_term * dtemp
         eta = eta * ratio
         if background is not None:
@@ -382,6 +402,8 @@ def full_resistivity(temp, density, physics, coefficient, *, ohmic=False, backgr
             # conversion in the second derivative of the logarithm.
             unit = _CHARGE * _MU_ZERO * central * 1.0e20 * (2 if split is None else 1)
             second_log = -(unit / corrected) * dtemp
+            if charge is not None:
+                second_log += 0.5 * (dn**2 - unit / corrected * dn) / ref
             curvature = curvature * ratio + 2.0 * slope * dtemp + eta * second_log
     if background is not None:
         delta = trial - background

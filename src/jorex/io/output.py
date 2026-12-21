@@ -197,6 +197,8 @@ def _parameters(state, physics, config):
         "r_geo": getattr(config, "r_geo", 10.0),
         "gamma": physics.gamma if full else 5.0 / 3.0,
     }
+    if state.model == 750 and state.impurities:
+        options["physics"] = physics
     return scalars, options
 
 
@@ -220,6 +222,15 @@ class JorekHistory:
         self._mesh = _topology(initial)
         self._state = initial
         self._history = {key: [] for key in [*_SCALARS, *_XPOINT, "energies"]}
+        if initial.model == 750 and initial.impurities:
+            # mod_import_restart reads these histories unconditionally.
+            for key in (
+                "xtime_radiation",
+                "xtime_rad_cooling_power",
+                "xtime_E_ion",
+                "xtime_E_ion_power",
+            ):
+                self._history[key] = []
         if initial.full_mhd:
             self._mesh["psi_eq"] = initial.values[:, 0, :, 0].T.copy()
         if initial.index_now:
@@ -283,6 +294,7 @@ class JorekHistory:
             raise ValueError("Expected consecutive states with a matching time increment")
         for name in (
             "model",
+            "fields",
             "n_tor",
             "n_plane",
             "n_period",
@@ -306,6 +318,14 @@ class JorekHistory:
                 row["psi_axis_t"] = row["psi_bnd_t"] - state.initial_flux_width
             elif state.initial_flux_width != before.initial_flux_width:
                 raise ValueError("Initial flux normalization changed during the run")
+        if "xtime_rad_power" in row:
+            history = self._history["xtime_radiation"]
+            previous = history[-1] if history else 0.0
+            row["xtime_radiation"] = (
+                previous + state.tstep * self._meta["t_norm"] * row["xtime_rad_power"]
+            )
+            # The separate cooling channel accumulates neutral losses only.
+            row["xtime_rad_cooling_power"] = 0.0
         row.update(xtime=state.t_now, energies=harmonic_energies(state))
         row.update({key: np.zeros(2) for key in _XPOINT})
         for key, values in self._history.items():
@@ -319,7 +339,10 @@ class JorekHistory:
         if len(h["xtime"]) < 2:
             return
         dt = h["xtime"][-1] - h["xtime"][-2]
-        for name, field in _RATES.items():
+        rates = _RATES
+        if "xtime_E_ion" in h and not self._state.neutrals:
+            rates = {**rates, "xtime_E_ion_power": "xtime_E_ion"}
+        for name, field in rates.items():
             y = h[field]
             rate = (y[-1] - y[-2]) / dt
             if len(y) > 2:

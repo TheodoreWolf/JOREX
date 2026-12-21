@@ -19,6 +19,7 @@ from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import HeatCutoffs, TransportCutoffs
 from ..physics.impurities import BackgroundImpurity
 from ..physics.impurity600 import Impurity600
+from ..physics.impurity750 import Impurity750, read_ionization_energies
 from ..physics.modular import FullTransport, ModularTransport
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import (
@@ -549,6 +550,59 @@ def _impurities600(nml, directory, tables, layout, gas, real):
     return active, tuple(result)
 
 
+def _impurity750(nml, directory, tables, layout, gas):
+    count = _integer(nml.pop("n_adas", 1), "n_adas", 1)
+    main = _integer(nml.pop("index_main_imp", 1), "index_main_imp", 1) - 1
+    if count > 5 or main >= count:
+        raise ValueError("Expected 1 <= index_main_imp <= n_adas <= 5")
+    densities = _array(nml, "nimp_bg", (0.0,) * count)
+    if min(densities) < 0:
+        raise ValueError("Expected nonnegative nimp_bg")
+    symbols = _numbers(nml.pop("imp_type", []))
+    if len(symbols) != count or not all(isinstance(s, str) for s in symbols):
+        raise ValueError("with_impurities requires one imp_type per ADAS species")
+    symbols = [s.strip() for s in symbols]
+    folder = nml.pop("adas_dir", "")
+    if not isinstance(folder, str):
+        raise TypeError("Expected a directory name for adas_dir")
+    path = directory / folder.strip()
+    use_adas = _logical(nml, "use_imp_adas", True)
+    if not use_adas and symbols != ["Ar"]:
+        raise ValueError("Only one Ar species supports use_imp_adas=.false.")
+    for key in ("use_sc", "use_vms", "using_spi", "jet_mgi", "asdex_mgi"):
+        if _logical(nml, key):
+            raise ValueError(f"Unsupported Model 750 impurity option {key}")
+    if any(_numbers(nml.pop("nimp_bg_profile_type", []))):
+        raise ValueError("Model 750 uses uniform background species only")
+    if any(_numbers(nml.pop("n_spi", []))):
+        raise ValueError("Model 750 impurity injection by SPI is unsupported")
+    if any(_numbers(nml.pop("ns_amplitude", []))):
+        raise ValueError("Model 750 impurity injection by MGI is unsupported")
+    # mod_impurity initializes all tables, even with zero background densities.
+    data = [read_adas(path, symbol) for symbol in symbols]
+    if use_adas:
+        backgrounds = tuple(
+            BackgroundImpurity(densities[i], data[i]) for i in range(count) if i != main
+        )
+    else:
+        backgrounds = (BackgroundImpurity(densities[0], None),)
+    d, profile = _diffusivity(nml, tables, "d_perp_imp", layout)
+    return Impurity750(
+        table=data[main],
+        charge_table=data[0] if main else None,
+        backgrounds=backgrounds,
+        ionization_energies=read_ionization_energies(path, symbols[0]),
+        main_ionization_energies=read_ionization_energies(path, symbols[main]) if main else (),
+        d_perp_imp=d,
+        diffusivity=profile,
+        d_par_imp=_real(nml.pop("d_par_imp", 0.0), "d_par_imp"),
+        dn_perp_num=gas.dn_perp_num if gas else _real(nml.pop("dn_perp_num", 0.0), "dn_perp_num"),
+        ne_si_min=_real(nml.pop("ne_si_min", 1.0e18), "ne_si_min"),
+        te_ev_min=_real(nml.pop("te_ev_min", 5.0), "te_ev_min"),
+        constant_imp_source=_real(nml.pop("constant_imp_source", 0.0), "constant_imp_source"),
+    )
+
+
 def _physics(
     nml,
     layout: FieldLayout,
@@ -651,7 +705,9 @@ def _physics(
         )
     elif "neo" in tables:
         raise ValueError("neo_file requires NEO=.true.")
-    background = _array(nml, "nimp_bg", (0.0,))[0] if layout.model == 750 else 0.0
+    background = (
+        _array(nml, "nimp_bg", (0.0,))[0] if layout.model == 750 and not layout.impurities else 0.0
+    )
     gas = None
     if layout.neutrals:
         gas = FluidNeutrals(
@@ -794,6 +850,7 @@ def _physics(
             corr_neg_temp_coef=_array(nml, "corr_neg_temp_coef", (0.5, 0.5)),
         )
     settings = None
+    impurity = _impurity750(nml, directory, tables, layout, gas) if layout.impurities else None
     if layout.modular:
         # Model 750 enters construct_radiation_parameters only through
         # impurities_modeling. Preserve the existing neutral-only fit.
@@ -833,9 +890,12 @@ def _physics(
     return FullMHD(
         **common,
         modular=settings,
+        impurity=impurity,
         two_temperature=split,
-        # Avoid the single-temperature 750 radial-advection matrix error.
-        jorek_linearization=not (layout.modular and not layout.two_temperature),
+        # Keep the legacy pure-plasma radial-advection correction. Evolving
+        # impurities use the pinned implicit charge and radiation slopes.
+        jorek_linearization=layout.impurities
+        or not (layout.modular and not layout.two_temperature),
         bootstrap=bootstrap,
         profile=p,
         viscosity=visc,
@@ -968,8 +1028,6 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals, impurities) ->
     impurities = build_switch(
         "with_impurities", impurities, state.impurities if state else False, "impurity"
     )
-    if impurities and model != 600:
-        raise ValueError(f"Unsupported Model {model} build option with_impurities")
     selected_tite = _logical(nml, "with_tite") if "with_tite" in nml else None
     if modular:
         if model == 600:

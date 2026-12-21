@@ -24,7 +24,8 @@ from ..core.layout import is_active as _is_active
 from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import TransportCutoffs
-from ..physics.modular import FullTransport, full_resistivity, viscosity_temperature
+from ..physics.impurity750 import Impurity750, charge_state, radiation_loss
+from ..physics.modular import FullTransport, coulomb_log, full_resistivity, viscosity_temperature
 from ..physics.neutrals import FluidNeutrals, neutral_sources
 from ..physics.ohmic import heating, second_phi
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
@@ -67,6 +68,7 @@ _FULL_DYNAMIC_FIELDS = (
     "two_temperature",
     "modular",
     "neutrals",
+    "impurity",
     "cutoffs",
 )
 _FULL_STATIC_FIELDS = (
@@ -154,6 +156,7 @@ class FullMHD:
     modular: FullTransport | None = None
     neutrals: FluidNeutrals | None = None
     cutoffs: TransportCutoffs | None = None
+    impurity: Impurity750 | None = None
 
     @property
     def model(self):
@@ -219,6 +222,14 @@ class FullMHD:
             self.neutrals.validate()
             if self.modular is None:
                 object.__setattr__(self, "modular", FullTransport())
+        if self.impurity is not None:
+            if not isinstance(self.impurity, Impurity750):
+                raise TypeError("Expected Impurity750 settings")
+            self.impurity.validate()
+            if self.neutrals is not None and _is_active(self.neutrals.nimp_bg):
+                raise ValueError("Specify Model 750 backgrounds on the evolving impurity only")
+            if self.modular is None:
+                object.__setattr__(self, "modular", FullTransport())
         if self.modular is not None:
             if not isinstance(self.modular, FullTransport):
                 raise TypeError("Expected FullTransport for Model 750")
@@ -232,7 +243,7 @@ class FullMHD:
                 raise TypeError("Expected TransportCutoffs")
             self.cutoffs.validate()
         for k, x in vars(self).items():
-            if k in ("two_temperature", "modular", "neutrals", "cutoffs"):
+            if k in ("two_temperature", "modular", "neutrals", "impurity", "cutoffs"):
                 continue
             if k == "bootstrap":
                 if x is not None:
@@ -302,6 +313,8 @@ class FullMHD:
 
     @property
     def hyperdiffusion(self):
+        if self.impurity is not None and _is_active(self.impurity.dn_perp_num):
+            return True
         if self.neutrals is not None and _is_active(self.neutrals.dn_perp_num):
             return True
         if self.two_temperature is not None and (
@@ -416,19 +429,22 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
 
     # Resistive induction, with the current integrated by parts. In the
     # toroidal equation the extra R in A3 gives the 2v + R v_R term.
+    fixed = implicit and p.jorek_linearization
+    base_fields = background if fixed else q
+    charge = charge_state(base_fields[0], p) if p.impurity is not None else None
     variable_eta = p.eta_t_dependent or (p.modular is not None and p.modular.eta_coul_log_dep)
     if p.modular is None:
         eta, deta = _resistivity(temp, p, p.eta)
     else:
         # The 750 matrix holds the density in the logarithm fixed.
-        fixed = implicit and p.jorek_linearization
-        n = background[0, 6] if fixed else rho
+        n = base_fields[0, 6]
         eta, deta = full_resistivity(
             electron,
             jnp.maximum(n, 1.0e-12),
             p,
             p.eta,
             background=background[0, te] if fixed else None,
+            charge=charge,
         )
     ar = rounded(v * determinant(uz, up, bz, bp))
     az = rounded(v * determinant(up, ur, bp, br))
@@ -605,10 +621,11 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             if p.modular is not None:
                 energy += v * (p.gamma - 1.0) * 0.5 * particles * (ur**2 + uz**2 + up**2)
 
-    def diffuse(i, perp, parallel, term, term_k):
-        bg_i = rounded(br * dr[i]) + rounded(bz * dz[i]) + rounded(bp * dp[i] / r)
-        grad = (dr[i] * vr) + (dz[i] * vz)
-        grad_k = (dp[i] / r) * (v / r)
+    def diffuse(i, perp, parallel, term, term_k, *, fields=q):
+        di_r, di_z, di_p = fields[1:4, i]
+        bg_i = rounded(br * di_r) + rounded(bz * di_z) + rounded(bp * di_p / r)
+        grad = (di_r * vr) + (di_z * vz)
+        grad_k = (di_p / r) * (v / r)
         return (
             tangents.field_diffusion((term) - (perp * grad), parallel - perp, bg, bg_i, b2),
             tangents.field_diffusion((term_k) - (perp * grad_k), parallel - perp, bk, bg_i, b2),
@@ -694,8 +711,134 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
         else:
             electrons -= v * loss
         n = p.neutrals
-        neutral = -change - n.d_neutral_x * dr[-1] * vr - n.d_neutral_y * dz[-1] * vz
-        neutral_k = -n.d_neutral_p * dp[-1] * v / r**2
+        rn = p.layout.rhon
+        neutral = -change - n.d_neutral_x * dr[rn] * vr - n.d_neutral_y * dz[rn] * vz
+        neutral_k = -n.d_neutral_p * dp[rn] * v / r**2
+    if p.impurity is not None:
+        cfg = p.impurity
+        ri = u[-1]
+        di = cfg.d_perp_imp
+        if cfg.diffusivity is not None:
+            if diffusion is None:
+                raise ValueError("Impurity diffusivity requires normalized flux")
+            di = cfg.diffusivity.evaluate(diffusion, di)
+        imp_flux, imp_flux_k = diffuse(-1, di, cfg.d_par_imp, zero, zero)
+        displaced, displaced_k = diffuse(-1, d, p.d_parallel, zero, zero)
+        # Total mass contains both the main plasma and the impurity.
+        # Transport the former with D and the latter with D_imp.
+        added = v * cfg.constant_imp_source
+        density += added + imp_flux - displaced
+        density_k += imp_flux_k - displaced_k
+        if fixed:
+            # 750:3672 repeats the main diffusion in the rho trial column.
+            extra, extra_k = diffuse(6, d, p.d_parallel, zero, zero, fields=q - background)
+            density += extra
+            density_k += extra_k
+        ri_corr = charge.rhoimp + (ri - base_fields[0, -1])
+        impurity = added + imp_flux - v * (ri_corr * div + adv[-1])
+
+        alpha, slope, second = charge.thermal(split is not None)
+        delta = electron - base_fields[0, te]
+        alpha += slope * delta
+        slope += second * delta
+        pf = ri * alpha * electron
+        thermal = -v * (
+            ri * (alpha + electron * slope) * adv[te]
+            + electron * alpha * adv[-1]
+            + p.gamma * pf * div
+        )
+        if fixed and split is None:
+            # Qjac_n(T,T) uses the inactive Te trial for this one term.
+            thermal += v * ri * electron * slope * up * (dp[te] - background[3, te]) / r
+        thermal -= v * radiation_loss(u, base_fields[0], charge, p, implicit=fixed)
+        if split is not None:
+            pif = ri * charge.alpha_i * temp
+            energy -= v * (charge.alpha_i * (ri * adv[7] + temp * adv[-1]) + p.gamma * pif * div)
+            pf += pif
+        # In the parallel momentum row the impurity pressure multiplies
+        # the background field, without an additional magnetic trial.
+        bi_r, bi_z, bi_p = magnetic_field(base_fields, r, f)
+        mr += div_r * pf - added * ur
+        mz += vz * pf - added * uz
+        mp += pf * (bi_r * vr + bi_z * vz) - added * (br * ur + bz * uz + bp * up)
+        mp_k += pf * bi_p * v / r
+        speed2 = ur**2 + uz**2 + up**2
+        if fixed and split is None:
+            speed2 = jnp.sum(base_fields[0, 3:6] ** 2)
+        energy += added * (p.gamma - 1.0) * 0.5 * speed2
+
+        if cfg.ionization_energies:
+            # Ionization potential is carried with each density flux.
+            e = charge.energy + delta * charge.denergy
+            h = charge.hydrogen
+            main, main_k = diffuse(6, d, p.d_parallel, zero, zero, fields=base_fields)
+            main, main_k = main - displaced, main_k - displaced_k
+            bulk = tangents.advect(u[3:6], *base_fields[1:4], r)[6]
+            thermal += (p.gamma - 1.0) * (
+                e * imp_flux
+                + h * main
+                - v
+                * (
+                    ri * charge.denergy * adv[te]
+                    + e * adv[-1]
+                    + h * (bulk - adv[-1])
+                    + (ri * e + (rho - ri) * h) * div
+                )
+            )
+            thermal_k = (p.gamma - 1.0) * (e * imp_flux_k + h * main_k)
+            if fixed:
+                # The H background uses D_par-D_imp only in the poloidal
+                # trial. The shared-T kn block repeats the toroidal term.
+                poloidal = (
+                    (d - di)
+                    * (br * (dr[-1] - background[1, -1]) + bz * (dz[-1] - background[2, -1]))
+                    / b2
+                )
+                thermal += (p.gamma - 1.0) * h * bg * poloidal
+                thermal_k += (p.gamma - 1.0) * h * bk * poloidal
+                if split is None:
+                    thermal_k += (
+                        (p.gamma - 1.0)
+                        * h
+                        * (d + (p.d_parallel - d) * bp**2 / b2)
+                        * v
+                        * (dp[-1] - background[3, -1])
+                        / r**2
+                    )
+                    thermal += (
+                        0.5
+                        * v
+                        * (p.gamma - 1.0)
+                        * charge.denergy
+                        * adv[te]
+                        * (ri - background[0, -1])
+                    )
+                else:
+                    # Qjac(Ti,u) alone also includes the E_ion term.
+                    du = u[3:6] - background[0, 3:6]
+                    ddiv = (
+                        dr[3]
+                        + dz[4]
+                        + dp[5] / r
+                        + du[0] / r
+                        - background[1, 3]
+                        - background[2, 4]
+                        - background[3, 5] / r
+                    )
+                    energy -= (
+                        v
+                        * (p.gamma - 1.0)
+                        * e
+                        * (tangents.advect(du, dr, dz, dp, r)[-1] + ri * ddiv)
+                    )
+            if split is None:
+                energy_k += thermal_k
+            else:
+                electron_k += thermal_k
+        if split is None:
+            energy += thermal
+        else:
+            electrons += thermal
     terms = (a3, ar, az, mr, mz, mp, density, energy)
     phi = (zero, ar_k, az_k, mr_k, mz_k, mp_k, density_k, energy_k)
     if split is not None:
@@ -704,6 +847,9 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
     if p.neutrals is not None:
         terms = (*terms, neutral)
         phi = (*phi, neutral_k)
+    if p.impurity is not None:
+        terms = (*terms, impurity)
+        phi = (*phi, imp_flux_k)
     plain = jnp.stack(terms, axis=-1)
     if p.hyperdiffusion:
         if q.shape[0] != 5 or basis.shape[1] != 4:
@@ -721,6 +867,8 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
         )
         if p.neutrals is not None:
             thermal.append(p.neutrals.dn_perp_num)
+        if p.impurity is not None:
+            thermal.append(p.impurity.dn_perp_num)
         nu = jnp.asarray(
             [magnetic, poloidal, poloidal] + [p.visco_num] * 3 + [p.d_perp_num] + thermal,
             dtype=jnp.float64,
@@ -730,19 +878,40 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
     return jnp.stack((plain, jnp.stack(phi, axis=-1)))
 
 
-def mass_matrix(q, r, f, *, neutrals=False):
+def mass_matrix(q, r, f, *, neutrals=False, physics=None, history=False):
     """Time derivative of A, velocity, density and pressure at fixed background."""
-    end = q.shape[-1] - int(neutrals)
+    if physics is not None:
+        neutrals = physics.neutrals is not None
+    impurity = physics is not None and physics.impurity is not None
+    extra = int(neutrals) + int(impurity)
+    end = q.shape[-1] - extra
     rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
     m = jnp.diag(
-        jnp.array(
-            [1.0, 1.0, 1.0, rho, rho, 0.0, 1.0]
-            + [rho] * len(temperatures)
-            + ([1.0] if neutrals else [])
-        )
+        jnp.array([1.0, 1.0, 1.0, rho, rho, 0.0, 1.0] + [rho] * len(temperatures) + [1.0] * extra)
     )
     m = m.at[5, 3:6].set(magnetic_field(q, r, f) * rho)
-    return m.at[7:end, 6].set(jnp.stack(temperatures))
+    m = m.at[7:end, 6].set(jnp.stack(temperatures))
+    if not impurity:
+        return m
+    charge = charge_state(q[0], physics)
+    separate = physics.two_temperature is not None
+    te = end - 1
+    alpha, slope, _ = charge.thermal(separate)
+    ri = charge.rhoimp
+    temp = temperatures[-1]
+    energy = (physics.gamma - 1.0) * charge.energy
+    hydrogen = (physics.gamma - 1.0) * charge.hydrogen
+    if history and separate:
+        # Pvec_prev(Ti,Te) uses raw densities and temperatures.
+        ri, temp = q[0, -1], q[0, te]
+    if separate:
+        ti = q[0, 7] if history else temperatures[0]
+        m = m.at[7, 7].add(ri * charge.alpha_i)
+        m = m.at[7, -1].set(ti * charge.alpha_i + (0.0 if history else energy))
+    denergy = (physics.gamma - 1.0) * charge.denergy
+    m = m.at[te, te].add(ri * (alpha + slope * temp) + (ri if history else q[0, -1]) * denergy)
+    m = m.at[te, 6].add(hydrogen)
+    return m.at[te, -1].set(temp * alpha + energy - hydrogen)
 
 
 def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None):
@@ -767,13 +936,16 @@ def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None):
     if physics.jorek_linearization and _is_active(physics.tau_ic):
         # Qjac_n(AR,rho) uses a negative sign for d_phi rho (line 2426).
         derivative = derivative.at[0, :, 1, 3, 6].multiply(-1.0)
-    return derivative, rhs, mass_matrix(q, r, f, neutrals=physics.neutrals is not None)
+    return derivative, rhs, mass_matrix(q, r, f, physics=physics)
 
 
-def _trial_mass(q, r, f, basis, *, neutrals=False):
+def _trial_mass(q, r, f, basis, *, neutrals=False, physics=None):
     """Include the test and trial factors in the order used by model 710."""
     v = basis[:, 0, None]
     h = v.T
+    if physics is not None and physics.impurity is not None:
+        m = mass_matrix(q, r, f, physics=physics)
+        return (v * h)[:, None, :, None] * m[None, :, None, :]
     end = q.shape[-1] - int(neutrals)
     rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
     br, bz, bp = magnetic_field(q, r, f)
@@ -830,13 +1002,15 @@ def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, rotatio
     if physics.jorek_linearization and _is_active(physics.tau_ic):
         b = b.at[0, :, 1, :, 6].multiply(-1.0)
     return jnp.stack((a[0], b[0], a[1], b[1])), _trial_mass(
-        q, r, f, basis, neutrals=physics.neutrals is not None
+        q, r, f, basis, neutrals=physics.neutrals is not None, physics=physics
     )
 
 
-def _history(q, r, f, basis, previous, *, neutrals=False):
+def _history(q, r, f, basis, previous, *, neutrals=False, physics=None):
     """Multiply the stored increment in test, density, field, increment order."""
     v = basis[:, 0]
+    if physics is not None and physics.impurity is not None:
+        return v[:, None] * (mass_matrix(q, r, f, physics=physics, history=True) @ previous)
     end = q.shape[-1] - int(neutrals)
     rho, *temperatures = jnp.maximum(q[0, 6:end], 1e-12)
     br, bz, bp = magnetic_field(q, r, f)
@@ -953,15 +1127,36 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     weights = gauss4()[1]
     w = jnp.outer(weights, weights).ravel()
     if _is_active(physics.eta_ohmic):
+        impurity_column = physics.impurity is not None and physics.modular.eta_coul_log_dep
 
         def heat_point(q, q2, r, h, h2, grad, df, f):
+            charge = charge_state(q[0], physics) if physics.impurity is not None else None
             if physics.modular is None:
                 eta, slope = _resistivity(q[0, te], physics, physics.eta_ohmic)
             else:
                 eta, slope = full_resistivity(
-                    q[0, te], jnp.maximum(q[0, 6], 1.0e-12), physics, physics.eta_ohmic, ohmic=True
+                    q[0, te],
+                    jnp.maximum(q[0, 6], 1.0e-12),
+                    physics,
+                    physics.eta_ohmic,
+                    ohmic=True,
+                    charge=charge,
                 )
-            return heating(q, q2, r, h, h2, grad, df, eta, slope, physics, f)
+            heat = heating(q, q2, r, h, h2, grad, df, eta, slope, physics, f)
+            if not impurity_column:
+                return heat
+            # Only the impurity density column includes d(ln Lambda)/dn
+            # in the pinned Ohmic pressure term. Both Zeff density slopes
+            # are multiplied by zero correction derivatives.
+            source, hp, hn, hnn = heat
+            split = physics.two_temperature
+            core = physics.profile.t0 if split is None else split.electron.t_0
+            central = physics.modular.central_density if split is None else split.central_density
+            ref, _, _ = coulomb_log(1.0, core, central, separate=split is not None)
+            dne = jnp.where(q[0, -1] >= 1.0e-12, charge.alpha_e, 0.0)
+            ratio = -0.5 * dne / (ref * jnp.maximum(charge.ne, 1.0e-4 / central))
+            column = source[:, None] * ratio * h[:, 0]
+            return source, jnp.concatenate((hp, column[..., None]), axis=-1), hn, hnn
 
         by_plane = jax.vmap(heat_point, in_axes=(0, 0, None, None, None, None, None, None))
         heat, hp, hn, hnn = jax.vmap(by_plane)(
@@ -979,7 +1174,7 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     zeta = physics.zeta if gear is None else gear.zeta
     if _is_active(physics.zeta):
         previous = jax.vmap(
-            partial(_history, neutrals=physics.neutrals is not None),
+            partial(_history, neutrals=physics.neutrals is not None, physics=physics),
             in_axes=(0, None, None, None, 0),
         )
         prev = jax.vmap(previous)(q, r, data["f"], basis, data["previous"])
@@ -1020,6 +1215,8 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             derivative = derivative.at[:, 0, :, te, :, :3].add(hp[i, ..., :3])
             derivative = derivative.at[:, 0, :, te, :, te].add(hp[i, ..., 3])
             derivative = derivative.at[:, 1, :, te, :, :3].add(hn[i])
+            if impurity_column:
+                derivative = derivative.at[:, 0, :, te, :, -1].add(hp[i, ..., 4])
         # Round the mass and transport blocks separately before adding.
         # Near equilibrium, their small difference drives the weak modes.
         mats = rounded((-dt * physics.theta) * derivative)

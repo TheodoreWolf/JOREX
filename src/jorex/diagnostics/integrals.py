@@ -6,6 +6,7 @@ from ..core.elements import gauss4
 from ..core.flux import _flux_locations, flux_search
 from ..core.mesh import CellRegion
 from ..core.ordered_inputs import _plane_basis, _quadrature
+from ..physics.impurity750 import impurity_integrands
 from ..physics.two_temperature import _MU_ZERO
 
 
@@ -70,14 +71,15 @@ def _samples(state):
 
 
 def volume_integrals(
-    state, *, f0, central_density=1.0, r_geo=10.0, gamma=5.0 / 3.0, flux_state=None
+    state, *, f0, central_density=1.0, r_geo=10.0, gamma=5.0 / 3.0, flux_state=None, physics=None
 ):
     """JOREK integral histories for an unrefined fixed-wall grid.
 
     Particle counts are in particles, energies in joules and current in A.
     Wmag_tot uses the poloidal flux gradient. JOREK's reduced-flow integrals
     have no u or vpar in Model 710. Use harmonic_energies for its complete
-    vector magnetic and kinetic diagnostics.
+    vector magnetic and kinetic diagnostics. An evolving Model 750 impurity
+    needs its physics settings for charge-dependent pressures and radiation.
     """
     # jorek2_main records the last equilibrium search and the updated
     # fields together. During an advance the flux surface is one step older.
@@ -96,6 +98,12 @@ def volume_integrals(
 
     layout = state.layout
     full = layout.full_mhd
+    active = layout.model == 750 and layout.impurities
+    if active:
+        if physics is None or physics.layout != layout:
+            raise ValueError("Supply matching Model 750 physics for impurity integrals")
+        normalization = physics.two_temperature or physics.modular
+        central_density, gamma = normalization.central_density, physics.gamma
     for start, r, z, area, v, dr, dz, current in _samples(state):
         psi = v[0]
         rho = v[layout.rho]
@@ -112,9 +120,18 @@ def volume_integrals(
             inside &= ~np.repeat(private, 16)[:, None]
         dv = 2 * np.pi * r * area / state.n_plane
         dmag = dv * (dr[0] ** 2 + dz[0] ** 2) / (2 * _MU_ZERO * r**2)
-        dpart = dv * rho * central_density * 1e20
-        heat = dv * rho / (_MU_ZERO * (gamma - 1))
-        di, de = heat * ti, heat * te
+        if active:
+            ni, ne, power, energy = map(np.asarray, impurity_integrands(v, physics))
+            dpart = dv * (rho - v[layout.rhoimp]) * central_density * 1.0e20
+            di = dv * ni * ti / (_MU_ZERO * (gamma - 1))
+            de = dv * ne * te / (_MU_ZERO * (gamma - 1))
+            if not layout.neutrals:
+                add("xtime_rad_power", dv * power)
+                add("xtime_E_ion", dv * energy)
+        else:
+            dpart = dv * rho * central_density * 1e20
+            heat = dv * rho / (_MU_ZERO * (gamma - 1))
+            di, de = heat * ti, heat * te
         # The full-MHD current and its inside/outside test use only the
         # constant harmonic. Split this plane-independent integral once.
         amp = -current * area / (_MU_ZERO * r * current.shape[1])

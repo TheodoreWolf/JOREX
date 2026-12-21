@@ -35,6 +35,7 @@ from .physics.charge_exchange import ChargeExchangeFeedback, kinetic_charge_exch
 from .physics.cutoffs import HeatCutoffs, TransportCutoffs
 from .physics.impurities import BackgroundImpurity
 from .physics.impurity600 import Impurity600
+from .physics.impurity750 import Impurity750
 from .physics.modular import FullTransport, ModularTransport
 from .physics.neutrals import FluidNeutrals, NeutralRates, neutral_rates
 from .physics.profiles import (
@@ -105,6 +106,7 @@ __all__ = [
     "GridSpacing",
     "HeatCutoffs",
     "Impurity600",
+    "Impurity750",
     "JorekHistory",
     "ModeFamilies",
     "ModularTransport",

@@ -130,7 +130,8 @@ def neutral_sources(values, physics, background=None):
     # The plasma and neutral equations get equal and opposite particle
     # sources. A zero neutral population still permits recombination.
     rho = jnp.maximum(values[6], 1.0e-12)
-    rn = jnp.where(values[-1] >= 0.0, values[-1], 0.0)
+    neutral = values[physics.layout.rhon]
+    rn = jnp.where(neutral >= 0.0, neutral, 0.0)
     ion = rho * rn * rate.ionization
     rec = rho * rho * rate.recombination
     loss = cfg.ksi_ion * normalization.central_density * 1.0e20 * ion
