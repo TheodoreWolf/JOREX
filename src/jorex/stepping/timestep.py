@@ -58,9 +58,10 @@ def _reduced_batch(
     bootstrap_table=None,
     modes=None,
     saddles=None,
+    vertex=None,
 ):
     return jax.vmap(
-        lambda v, d, coords, sz: reduced_element_system(
+        lambda v, d, coords, sz, nodes: reduced_element_system(
             v,
             d,
             coords,
@@ -72,11 +73,12 @@ def _reduced_batch(
             physics,
             bootstrap_table=bootstrap_table,
             saddles=saddles,
+            vertex=nodes,
             n_plane=n_plane,
             n_period=n_period,
             modes=modes,
         )
-    )(values, deltas, x, size)
+    )(values, deltas, x, size, vertex)
 
 
 _jit_reduced_batch = partial(jax.jit, static_argnames=("n_plane", "n_period", "modes"))(
@@ -117,6 +119,7 @@ def _reduced_batches(state, physics, dt_prev, batch_size):
             bootstrap_table,
             modes=state.modes,
             saddles=saddles,
+            vertex=v_idx if physics.runaways is not None else None,
         )
         count = min(batch_size, ne - start)
         yield start, a[:count], b[:count]

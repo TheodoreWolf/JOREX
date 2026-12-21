@@ -26,6 +26,7 @@ from ..physics.modular import ModularPoint, ModularTransport, modular_coefficien
 from ..physics.neutral600 import NeutralPoint, neutral_coefficients, neutral_sources
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
+from ..physics.runaways import RunawayMoments, _RunawayPoint
 from ..physics.sheath import Sheath
 from ..physics.sources import sources, validate_gaussians
 from ..physics.transport import corr_neg_temp, hyper_coefficients, reduced_temperature, transport
@@ -70,6 +71,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "nu_phi_source",
     "cutoffs",
     "sheath",
+    "runaways",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -223,6 +225,7 @@ class ReducedMHD:
     cutoffs: TransportCutoffs | None = None
     sheath: Sheath | None = None
     neutrals: FluidNeutrals | None = None
+    runaways: RunawayMoments | None = None
 
     @property
     def layout(self) -> FieldLayout:
@@ -310,6 +313,12 @@ class ReducedMHD:
             if not isinstance(self.neutrals, FluidNeutrals):
                 raise TypeError("Expected FluidNeutrals settings")
             self.neutrals.validate()
+        if self.runaways is not None:
+            if self.modular is None:
+                raise ValueError("Prescribed runaway moments require Model 600")
+            if not isinstance(self.runaways, RunawayMoments):
+                raise TypeError("Expected RunawayMoments for Model 600")
+            self.runaways.validate()
         if self.neoclassical is not None and (
             self.parallel is None or not isinstance(self.neoclassical, Neoclassical)
         ):
@@ -353,6 +362,7 @@ class ReducedMHD:
                 "cutoffs",
                 "sheath",
                 "neutrals",
+                "runaways",
             ):
                 continue
             val = getattr(self, name)
@@ -443,6 +453,7 @@ class Profiles(NamedTuple):
     potential: tuple[float, float, float] | None = None
     deta_num_dT: float | None = None
     neutrals: NeutralPoint | None = None
+    runaways: _RunawayPoint | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -624,7 +635,16 @@ def _point_system(change, state, previous, rz, p, profiles):
         - transport(rho, p.d_par, p.d_perp) * jac
     )
     gm1 = 5.0 / 3.0 - 1.0
-    ohmic_heat = gm1 * ohmic * (value[j] / radius) ** 2
+    thermal_current = value[j]
+    if profiles.runaways is not None:
+        # Model 600 REP uses the physical Z derivative of P_par + P_perp.
+        # The prescribed moments have no trial variation. The resistivity
+        # and thermal current still vary in the implicit heating term.
+        rep = profiles.runaways
+        _, pressure_z = gradient(rep.pressure_s, rep.pressure_t)
+        momentum -= v * pressure_z * radius * jac
+        thermal_current -= rep.j_phi
+    ohmic_heat = gm1 * ohmic * (thermal_current / radius) ** 2
     heating = v * radius * jac * (profiles.heat + ohmic_heat)
     if flow is None:
         temperature = (
@@ -1093,11 +1113,16 @@ def reduced_element_system(
     *,
     bootstrap_table=None,
     saddles=None,
+    vertex=None,
     n_plane=4,
     n_period=1,
     modes=None,
 ):
-    """Assemble one reduced MHD element, optionally including parallel flow."""
+    """Assemble one reduced MHD element, optionally including parallel flow.
+
+    For global runaway moments pass the four node indices in ``vertex``.
+    Without indices the moments must already be local to this element.
+    """
     flow = physics.parallel
     split = physics.two_temperature
     nf = physics.n_fields
@@ -1162,6 +1187,12 @@ def reduced_element_system(
         current = current + _bootstrap_delta(
             state, rz, norm, psi_bnd - psi_axis, bootstrap_table, physics
         )
+    runaways = None
+    if physics.runaways is not None:
+        runaways = physics.runaways._sample(vertex, h, n_tor, n_plane, n_period, modes)
+        # keep_current_prof suppresses only the REP correction in induction.
+        if not physics.keep_current:
+            current = current + runaways.j_phi
     d, k = physics.d_perp, physics.zk_perp
     if physics.particle_diffusivity is not None:
         d = physics.particle_diffusivity.evaluate(coordinates.diffusion, d)
@@ -1287,6 +1318,7 @@ def reduced_element_system(
         modular=modular,
         potential=potential,
         neutrals=neutral_coefficients(fields, physics) if physics.neutrals is not None else None,
+        runaways=runaways,
     )
     p, n, k, kn, rp, rk = _plane_system(
         poloidal_basis, rz, weights, state, previous, params, profiles

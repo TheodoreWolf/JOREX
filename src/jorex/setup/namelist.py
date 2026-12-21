@@ -1054,6 +1054,24 @@ def load_namelist(
                     raise ValueError(f"xpoint requires positive {key}")
     if _logical(nml, "grid_to_wall") and not xpoint:
         raise ValueError("grid_to_wall requires xpoint")
+    # JOREK selects kinetic runaway coupling per particle group. A group
+    # requests particle evolution even when starting without a restart.
+    kinetic_runaways = _logical(nml, "use_rep")
+    for group in [nml, *_numbers(nml.get("part_group_configs", []))]:
+        if group is None:
+            continue
+        if not isinstance(group, dict):
+            raise TypeError("Expected a JOREK part_group_configs entry")
+        if (
+            str(group.get("coupling_scheme", "")).strip().lower() == "rep"
+            or str(group.get("init_function", "")).strip().lower() == "re_gaussian"
+        ):
+            kinetic_runaways = True
+    if kinetic_runaways:
+        raise ValueError(
+            f"Model {layout.model} cannot evolve kinetic runaway particles (rep). "
+            "Only Model 600 accepts prescribed RunawayMoments via ReducedMHD.runaways"
+        )
     for name in (
         "freeboundary",
         "freeboundary_equil",
@@ -1062,6 +1080,8 @@ def load_namelist(
         "regrid",
         "refinement",
         "use_epf",
+        "restart_particles",
+        "init_particles_only",
         "treat_axis",
         "shock_capturing",
         *(("eta_num_t_dependent", "visco_num_t_dependent") if not layout.has_parallel else ()),
