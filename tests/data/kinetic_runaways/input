@@ -1,0 +1,138 @@
+&in1
+
+ restart = .t.
+ regrid  = .f.
+ refinement=.false.
+
+ tstep_n = 0.004
+ nstep_n = 3
+
+ nout = 1
+
+ fbnd(1)   = 2.
+ fbnd(2:4) = 0.
+ mf        = 0
+
+ ellip  = 1.
+ tria_u = 0.
+ tria_l = 0.
+ quad_u = -0.
+ quad_l = -0.
+
+ freeboundary = .f.
+
+ xampl  = +0.
+ xsig   = 0.6
+ xwidth = 1.5
+ xtheta = 4.7
+ xshift = 0.0
+ xpoint = .f.
+
+ R_begin = 2.9
+ R_end   = 3.1
+ Z_begin = -0.1
+ Z_end   = 0.1
+
+ R_geo = 10.0
+ Z_geo = 0.
+
+ F0    = 10.0
+
+ amin     = 1.
+
+ n_R      = 0
+ n_Z      = 0
+ n_radial = 51
+ n_pol    = 16
+
+ n_flux   = 11
+ n_tht    = 8
+ n_open   = 0
+ n_leg    = 0
+ n_private = 0
+
+ eta   = 1.d-6
+ visco = 1.d-7
+
+ eta_num = 0.d-10
+ visco_num = 0.d0
+
+ D_par  = 0.d0
+ D_perp = 1.d-7
+
+ ZK_par  = 2.d-3
+ ZK_perp = 1.d-7
+
+ FF_0 = 1.173
+ FF_1 = 0.
+ FF_coef(1)  = -1.0
+ FF_coef(2)  = 0.d0
+ FF_coef(3)  = 0.d0
+ FF_coef(4)  = 0.03d0
+ FF_coef(5)  = 5.0d0
+ FF_coef(6)  = 1.d0
+ FF_coef(7)  = 10.d0
+ FF_coef(8)  = 1.d0
+
+ heatsource     = 0.d0
+ particlesource = 0.d0
+
+ T_0 = 1.d-6
+ T_1 = 1.d-8
+ T_coef(1) = -0.8d0
+ T_coef(2) = +0.0d0
+ T_coef(3) = 0.d0
+ T_coef(4) = 1.d0
+ T_coef(5) = 5.d0
+
+ rho_0 = 1.
+ rho_1 = 1.
+ rho_coef(1)  =  0.0
+ rho_coef(2)  =  0.0
+ rho_coef(3)  =  0.0
+ rho_coef(4)  =  1.d0
+ rho_coef(5)  =  5.d0
+
+ equil_accuracy = 1.d-11
+ iter_precon = 22
+ gmres_m = 20
+ gmres_4 = 1.d0
+ gmres_max_iter = 200
+ gmres_tol = 1.d-8
+ use_mumps = .t.
+ use_mumps_eq = .t.
+ use_mumps_prj = .t.
+ use_pastix = .f.
+ use_pastix_eq = .f.
+ use_pastix_prj = .f.
+ use_strumpack = .f.
+ use_strumpack_eq = .f.
+ use_strumpack_prj = .f.
+ central_density=.001
+ keep_current_prof=.false.
+ eta_ohmic=1.d-7
+ eta_coul_log_dep=.false.
+ restart_particles=.true.
+ init_particles_only=.false.
+ use_manual_random_seed=.true.
+ part_group_configs(1)%id='REs'
+ part_group_configs(1)%Z=-1
+ part_group_configs(1)%coupling_scheme='rep'
+ part_group_configs(1)%type='particle_kinetic_relativistic'
+ part_group_configs(1)%n_particles=24
+ part_group_configs(1)%mass=0.000548579870184805
+ part_group_configs(1)%init_function='re_gaussian'
+ part_group_configs(1)%init_pdf='RZ'
+ part_group_configs(1)%n_particles_total=3.d15
+ part_group_configs(1)%re_energy=2.1d6
+ part_group_configs(1)%re_std_energy=1.d5
+ part_group_configs(1)%re_pitch=-0.76
+ tstep_particles=1.d-12
+ nout_particles=1
+ filter_perp=1.d-4
+ filter_perp_n0=1.d-4
+ filter_hyper=1.d-9
+ filter_hyper_n0=1.d-9
+ filter_par=5.d-1
+ filter_par_n0=5.d-1
+/

@@ -1212,8 +1212,8 @@ def load_namelist(
         or any(requests_runaways(group) for _, group in _selected_particle_groups(nml))
     ):
         raise ValueError(
-            f"Model {layout.model} cannot evolve kinetic runaway particles (rep). "
-            "Only Model 600 accepts prescribed RunawayMoments via ReducedMHD.runaways"
+            "The fluid namelist does not configure kinetic runaway particles (rep). "
+            "For Model 600 use RunawayTracker or supply prescribed RunawayMoments"
         )
     for name in (
         "freeboundary",

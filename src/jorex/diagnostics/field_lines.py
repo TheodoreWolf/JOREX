@@ -41,8 +41,8 @@ def _geometry(state):
     return (state.x[state.vertex] * state.size[..., None]).reshape(-1, 16, 2)
 
 
-def _locate(geometry, rz):
-    """Invert x(s,t) on a short list of nearby elements, including seams."""
+def _locate(geometry, rz, *, allow_loss=False):
+    """Invert x(s,t) near each point. With allow_loss, return -1 for misses."""
     x = np.array([0.1, 0.5, 0.9])
     probes = _basis(np.repeat(x, 3), np.tile(x, 3))[0] @ geometry
     tree = cKDTree(probes.reshape(-1, 2))
@@ -63,11 +63,12 @@ def _locate(geometry, rz):
         step = np.stack((zt * dr - rt * dz, rs * dz - zs * dr), axis=1)
         step = np.divide(step, jac[:, None], out=np.zeros_like(step), where=jac[:, None] != 0)
         params = np.clip(params - step, 0.0, 1.0)
-    if np.any(error.min(axis=1) > 1.0e-9):
-        bad = np.flatnonzero(error.min(axis=1) > 1.0e-9)[0]
+    missed = ~(error.min(axis=1) <= 1.0e-9)
+    if not allow_loss and missed.any():
+        bad = np.flatnonzero(missed)[0]
         raise ValueError(f"Point {bad} is outside the mesh or could not be located")
     take = np.arange(len(rz)) * ind.shape[1] + np.argmin(error, axis=1)
-    return candidates.ravel()[take], params[take]
+    return np.where(missed, -1, candidates.ravel()[take]), params[take]
 
 
 def _angles(phi, state):

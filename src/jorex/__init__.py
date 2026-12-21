@@ -36,6 +36,7 @@ from .physics.cutoffs import HeatCutoffs, TransportCutoffs
 from .physics.impurities import BackgroundImpurity
 from .physics.impurity600 import Impurity600
 from .physics.impurity750 import Impurity750
+from .physics.kinetic_runaways import RunawayParticles
 from .physics.modular import FullTransport, ModularTransport
 from .physics.neutrals import FluidNeutrals, NeutralRates, neutral_rates
 from .physics.profiles import (
@@ -73,6 +74,7 @@ from .solvers.newton import NewtonOptions
 from .solvers.positivity import PositiveBounds, PositivityError, positive_bounds
 from .solvers.radial import ModeFamilies
 from .stepping.loops import while_loop_bounded, whilei_loop
+from .stepping.runaways import RunawayStep, RunawayTracker
 from .stepping.stepper import AdaptiveTime, DeviceStepper, StepRejected, prepare_stepper
 from .stepping.timestep import advance, advance_adaptive
 
@@ -122,6 +124,9 @@ __all__ = [
     "Restart",
     "RunConfiguration",
     "RunawayMoments",
+    "RunawayParticles",
+    "RunawayStep",
+    "RunawayTracker",
     "Sheath",
     "Solve",
     "SolverSession",
