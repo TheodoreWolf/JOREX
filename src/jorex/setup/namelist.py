@@ -19,7 +19,7 @@ from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import HeatCutoffs, TransportCutoffs
 from ..physics.impurities import BackgroundImpurity
 from ..physics.impurity600 import Impurity600
-from ..physics.impurity750 import Impurity750, read_ionization_energies
+from ..physics.impurity750 import Impurity750
 from ..physics.modular import FullTransport, ModularTransport
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import (
@@ -579,7 +579,7 @@ def _impurity750(nml, directory, tables, layout, gas):
     if any(_numbers(nml.pop("ns_amplitude", []))):
         raise ValueError("Model 750 impurity injection by MGI is unsupported")
     # mod_impurity initializes all tables, even with zero background densities.
-    data = [read_adas(path, symbol) for symbol in symbols]
+    data = [read_adas(path, symbol, ionization=i in (0, main)) for i, symbol in enumerate(symbols)]
     if use_adas:
         backgrounds = tuple(
             BackgroundImpurity(densities[i], data[i]) for i in range(count) if i != main
@@ -591,8 +591,6 @@ def _impurity750(nml, directory, tables, layout, gas):
         table=data[main],
         charge_table=data[0] if main else None,
         backgrounds=backgrounds,
-        ionization_energies=read_ionization_energies(path, symbols[0]),
-        main_ionization_energies=read_ionization_energies(path, symbols[main]) if main else (),
         d_perp_imp=d,
         diffusivity=profile,
         d_par_imp=_real(nml.pop("d_par_imp", 0.0), "d_par_imp"),

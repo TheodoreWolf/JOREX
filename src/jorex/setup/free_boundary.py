@@ -8,6 +8,7 @@ from scipy.sparse import coo_matrix
 
 from ..core.flux import _flux_locations, limiter_edges
 from ..core.mesh import CubicMesh, _count
+from ..io.starwall import StarwallResponse
 from ..models.model199 import ReducedMHD
 from ..physics.two_temperature import _MU_ZERO
 from ..stepping.vacuum import FreeBoundary, VacuumState, _interface
@@ -190,7 +191,7 @@ def initialize_free_boundary(
     """
     if not isinstance(physics, ReducedMHD) or physics.model != 199 or physics.linear_run:
         raise ValueError("Expected Model 199 physics with an evolving mean")
-    if not isinstance(drive, FreeBoundary):
+    if not isinstance(drive, FreeBoundary) or not isinstance(drive.response, StarwallResponse):
         raise TypeError("Expected a STARWALL FreeBoundary drive")
     if (
         isinstance(tstep, bool)

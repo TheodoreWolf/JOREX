@@ -114,7 +114,12 @@ def _interface(state, response):
     slots = np.array([physical.index(i) for i in response.i_tor])
     nodes, directions, ends, size = _boundary(state)
     if len(ends) != response.n_bnd or len(nodes) != response.n_bnd_nodes:
-        raise ValueError("Vacuum n_bnd or node count does not match mesh edges and corners")
+        source = "STARWALL" if isinstance(response, StarwallResponse) else "CARIDDI"
+        raise ValueError(
+            f"{source} n_bnd or node count does not match mesh edges and corners "
+            f"(expected {response.n_bnd} edges and {response.n_bnd_nodes} nodes, "
+            f"got {len(ends)} and {len(nodes)})"
+        )
     if state.regions is None and np.any(state.boundary == 3):
         # A raw v2 copy of a diverted grid still has the four local frames
         # at each null. Treating it as a limiter would normalize to a dome.

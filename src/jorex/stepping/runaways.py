@@ -134,6 +134,8 @@ class RunawayTracker:
             raise ValueError("Kinetic runaways require Model 600")
         if state.layout != physics.layout or state.neutrals:
             raise ValueError("Expected matching Model 600 layouts without fluid neutrals")
+        if state.refinement is not None and state.refinement.hanging:
+            raise ValueError("Runaway projection requires a mesh without hanging nodes")
         if physics.runaways is not None:
             raise ValueError("Remove prescribed RunawayMoments before kinetic tracking")
         if not np.isfinite(physics.f0) or physics.f0 == 0:

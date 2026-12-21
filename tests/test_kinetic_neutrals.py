@@ -11,9 +11,11 @@ from jorex import (
     TwoTemperature,
     load_namelist,
     polar_mesh,
+    read_ccd,
     rectangular_mesh,
     sample_fields,
 )
+from jorex.core.refinement import bezier_space
 from jorex.diagnostics.integrals import _samples
 from jorex.physics.kinetic_neutrals import (
     NeutralParticles,
@@ -208,6 +210,11 @@ def test_invalid_controls():
         evolve_neutrals(state, p, physics=physics, ccd=1e-14, uniforms=np.zeros((1, 1, 4)))
     with pytest.raises(ValueError, match="without fluid neutrals"):
         evolve_neutrals(replace(state, neutrals=True), p, physics=physics, ccd=1e-14)
+    with pytest.raises(ValueError, match="impurities"):
+        evolve_neutrals(replace(state, impurities=True), p, physics=physics, ccd=1e-14)
+    refined = bezier_space(state).refine([0]).prolong_restart(state)
+    with pytest.raises(ValueError, match="hanging nodes"):
+        evolve_neutrals(refined, p, physics=physics, ccd=1e-14)
     with pytest.raises(ValueError, match="weights"):
         replace(p, weight=[-1.0])
     with pytest.raises(ValueError, match="outside"):
@@ -263,11 +270,16 @@ def _check_fields(actual, reference):
         np.testing.assert_allclose(field, expected, atol=2e-10 * np.max(abs(expected)), rtol=0)
 
 
-def test_fortran_trajectory_and_projection():
+def test_fortran_trajectory_and_projection(tmp_path):
     state, physics, p = reference_case()
+    # Express the Fortran control's 6e-14 m³/s as a constant log₁₀ cm³/s table.
+    path = tmp_path / "ccd96_h.dat"
+    path.write_text(
+        "1 2 3 1 1\n------\n10 15\n0 2 5\n----/ Z1= 1 /\n" + " ".join([str(np.log10(6e-8))] * 6)
+    )
     with np.load(DATA / "kinetic_neutrals.npz") as ref:
         for name, ccd, smoothing in (
-            ("on", 6e-14, 1e-10),
+            ("on", read_ccd(path), 1e-10),
             ("off", None, 1e-10),
             ("mass", 6e-14, 0),
         ):

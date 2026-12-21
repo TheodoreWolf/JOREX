@@ -359,9 +359,10 @@ class ReducedMHD:
                 raise TypeError("Expected RunawayMoments for Model 600")
             self.runaways.validate()
         if self.charge_exchange is not None:
-            if self.modular is None or self.neutrals is not None:
+            if self.modular is None or self.neutrals is not None or self.impurity is not None:
                 raise ValueError(
-                    "Kinetic charge exchange requires Model 600 without fluid neutrals"
+                    "Kinetic charge exchange requires Model 600 without fluid neutrals "
+                    "or evolving fluid impurities"
                 )
             if not isinstance(self.charge_exchange, ChargeExchangeFeedback):
                 raise TypeError("Expected projected ChargeExchangeFeedback")

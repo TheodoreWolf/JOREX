@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
 from typing import NamedTuple
 
 import jax
@@ -11,34 +10,13 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 
 from ..core.layout import check_real, flatten_active_fields, unflatten_fields
-from .adas import _LOG_N, _LOG_T, _SPECIES, CoronalRadiation, _interval
+from .adas import _LOG_N, _LOG_T, CoronalRadiation, _interval
 from .impurities import BackgroundImpurity
 from .profiles import Diffusivity
 from .transport import corr_neg_temp
 from .two_temperature import _AMU, _CHARGE, _MU_ZERO
 
 _K_BOLTZ = 1.3806488e-23
-
-
-def read_ionization_energies(directory, species):
-    """Read the optional ionNN_x.dat or ion_x.dat charge ladder, in eV."""
-    suffix, charge = _SPECIES[species]
-    for name in (suffix, suffix[2:]):
-        path = Path(directory) / f"ion{name}.dat"
-        if path.is_file():
-            rows = path.read_text(encoding="ascii").replace("D", "E").replace("d", "e")
-            data = np.loadtxt(rows.splitlines(), ndmin=2)
-            if (
-                data.shape != (charge, 2)
-                or not np.array_equal(data[:, 0], np.arange(charge))
-                or not np.isfinite(data).all()
-                or np.any(data[:, 1] < 0)
-            ):
-                raise ValueError(
-                    f"Expected consecutive stages 0 to {charge - 1} and energies in {path}"
-                )
-            return tuple(map(float, data[:, 1]))
-    return ()
 
 
 @jax.tree_util.register_pytree_node_class
@@ -59,8 +37,6 @@ class Impurity750:
     backgrounds: tuple[BackgroundImpurity, ...] = ()
     charge_table: CoronalRadiation | None = None
     diffusivity: Diffusivity | None = None
-    ionization_energies: tuple[float, ...] = ()
-    main_ionization_energies: tuple[float, ...] = ()
     constant_imp_source: float = 0.0
     dn_perp_num: float = 0.0
 
@@ -80,8 +56,6 @@ class Impurity750:
                 "table",
                 "charge_table",
                 "diffusivity",
-                "ionization_energies",
-                "main_ionization_energies",
             ),
         )
 
@@ -119,16 +93,6 @@ class Impurity750:
                 raise ValueError("Model 750 uses uniform background species only")
             if item.table is None and (len(self.backgrounds) != 1 or self.table.species != "Ar"):
                 raise ValueError("The analytic argon term requires one Ar table")
-        for energies, table in (
-            (self.ionization_energies, self.charge_data),
-            (self.main_ionization_energies, self.table),
-        ):
-            if not isinstance(energies, tuple) or (
-                energies and len(energies) != table.fractions.shape[-1] - 1
-            ):
-                raise ValueError("Expected one ionization energy per charge transition")
-            for energy in energies:
-                check_real(energy, "ionization energy", nonnegative=True)
 
 
 class ChargeState(NamedTuple):
@@ -190,7 +154,7 @@ def charge_state(values, physics, *, diagnostic=False):
     temp = jnp.maximum(values[8 if separate else 7], 1.0e-12)
     te = temp / (unit if separate else 2.0 * unit)
     data = cfg.table if diagnostic else cfg.charge_data
-    energies = cfg.ionization_energies if data is cfg.charge_data else cfg.main_ionization_energies
+    energies = data.ionization or ()
     grid = jnp.asarray(_charge_grid(data, energies))
     j, w, _ = _interval(_LOG_T, jnp.log10(te))
     moments = grid[j - 1] + jnp.clip(w, 0.0, 1.0)[..., None] * (grid[j] - grid[j - 1])

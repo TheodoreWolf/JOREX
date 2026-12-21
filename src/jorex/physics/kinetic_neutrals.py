@@ -327,8 +327,10 @@ def evolve_neutrals(
     (substeps, markers, 5 or 8) and bypass the generator. Zero filter_hyper
     selects an unregularized mass projection.
     """
-    if state.model != 600 or state.neutrals or state.layout != physics.layout:
-        raise ValueError("Expected matching Model 600 plasma without fluid neutrals")
+    if state.model != 600 or state.neutrals or state.impurities or state.layout != physics.layout:
+        raise ValueError("Expected matching Model 600 plasma without fluid neutrals or impurities")
+    if state.refinement is not None and state.refinement.hanging:
+        raise ValueError("Kinetic neutral projection requires a mesh without hanging nodes")
     if physics.charge_exchange is not None:
         raise ValueError("Cannot combine kinetic and prescribed charge exchange")
     if physics.linear_run:
@@ -455,8 +457,10 @@ def advance_kinetic_neutrals(
 
 def write_kinetic_checkpoint(path, state, particles):
     """Exclusively create a JOREX plasma checkpoint with synchronized markers."""
-    if state.model != 600 or state.neutrals:
-        raise ValueError("Kinetic checkpoints require Model 600 without fluid neutrals")
+    if state.model != 600 or state.neutrals or state.impurities:
+        raise ValueError(
+            "Kinetic checkpoints require Model 600 without fluid neutrals or impurities"
+        )
     write_checkpoint(path, state)
     with h5py.File(path, "r+") as file:
         group = file.create_group("kinetic_neutrals")
@@ -470,7 +474,12 @@ def load_kinetic_checkpoint(path):
     """Return the plasma and neutral markers at a fluid step boundary."""
     state = load_restart(path)
     with h5py.File(path, "r") as file:
-        if state.model != 600 or state.neutrals or "kinetic_neutrals" not in file:
+        if (
+            state.model != 600
+            or state.neutrals
+            or state.impurities
+            or "kinetic_neutrals" not in file
+        ):
             raise ValueError("Expected a Model 600 kinetic checkpoint")
         group = file["kinetic_neutrals"]
         particles = NeutralParticles(

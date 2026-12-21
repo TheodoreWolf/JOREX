@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from jorex import (
+    ChargeExchangeFeedback,
     FieldLayout,
     Impurity600,
     JorekHistory,
@@ -95,6 +96,10 @@ def test_species_layout_startup_and_restart(tmp_path, n, combined):
         == FieldLayout.for_model(600, two_temperature=n == 2, neutrals=combined, impurities=True)
     )
     assert layout.rhoimp == layout.n_fields - 1
+    if not combined:
+        source = np.zeros_like(state.values[..., 0])
+        with pytest.raises(ValueError, match="fluid impurities"):
+            replace(cfg.physics, charge_exchange=ChargeExchangeFeedback(source, source))
     assert state.fields[-1] == "rhoimp" and ("rhon" in state.fields) == combined
     if combined:
         assert layout.rhon == layout.rhoimp - 1
@@ -208,6 +213,9 @@ def test_optional_ionization_files(tmp_path):
     _polynomial_tables(tmp_path / "adas")
     table = read_adas(tmp_path / "adas", "Ne", ionization=True)
     np.testing.assert_array_equal(table.ionization, 10 * np.arange(1, 11))
+    (tmp_path / "adas" / "ion96_ne.dat").write_text("".join(f"{q} {q + 1}D+0\n" for q in range(10)))
+    specific = read_adas(tmp_path / "adas", "Ne", ionization=True)
+    np.testing.assert_array_equal(specific.ionization, np.arange(1, 11))
     (tmp_path / "adas" / "ion96_ne.dat").write_text("1 20\n")
     with pytest.raises(ValueError, match="ionization"):
         read_adas(tmp_path / "adas", "Ne", ionization=True)

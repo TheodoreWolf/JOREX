@@ -156,7 +156,12 @@ def test_crossing_and_loss_deposit_only_live_substeps():
 
 
 def test_inputs_and_particle_restart(tmp_path):
+    from jorex.core.refinement import bezier_space
+
     state, physics = _rectangle()
+    refined = bezier_space(state).refine([0]).prolong_restart(state)
+    with pytest.raises(ValueError, match="hanging nodes"):
+        RunawayTracker(refined, physics=physics)
     with pytest.raises(ValueError, match="Model 600"):
         RunawayTracker(replace(state, model=750), physics=physics)
     with pytest.raises(ValueError, match="tstep_particles"):

@@ -10,10 +10,18 @@ import numpy as np
 import pytest
 from data.cariddi_199.generate import response, structure
 
-from jorex import harmonic_energies, load_namelist, load_restart, volume_integrals
+from jorex import (
+    ReducedMHD,
+    harmonic_energies,
+    load_namelist,
+    load_restart,
+    polar_mesh,
+    volume_integrals,
+)
 from jorex.io.cariddi import read_cariddi, wall_current_density, wall_dofs
 from jorex.io.checkpoint import write_checkpoint
 from jorex.io.starwall import read_starwall
+from jorex.setup.free_boundary import initialize_free_boundary
 from jorex.stepping.vacuum import FreeBoundary, _interface
 
 DATA = Path(__file__).parent / "data/cariddi_199"
@@ -208,6 +216,8 @@ def test_invalid_header(tmp_path, key, value, error):
 
 def test_distinct_formats_and_bad_inputs(tmp_path):
     drive = _case(tmp_path)
+    with pytest.raises(TypeError, match="STARWALL"):
+        initialize_free_boundary(polar_mesh(9, 8, 10.0, 0.0, 1.0), ReducedMHD(), drive, tstep=2.0)
     with pytest.raises(ValueError, match="iwall"):
         read_starwall(tmp_path / "starwall-response.dat")
     with pytest.raises(ValueError, match="n_tor"):

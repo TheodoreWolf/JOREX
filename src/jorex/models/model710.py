@@ -767,7 +767,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             speed2 = jnp.sum(base_fields[0, 3:6] ** 2)
         energy += added * (p.gamma - 1.0) * 0.5 * speed2
 
-        if cfg.ionization_energies:
+        if cfg.charge_data.ionization:
             # Ionization potential is carried with each density flux.
             e = charge.energy + delta * charge.denergy
             h = charge.hydrogen

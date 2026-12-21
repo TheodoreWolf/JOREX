@@ -282,14 +282,17 @@ def read_adas(directory, species: str, *, ionization=False) -> CoronalRadiation:
         for ending in (suffix, suffix[2:]):
             path = Path(directory) / f"ion{ending}.dat"
             if path.is_file():
-                data = np.loadtxt(path, ndmin=2)
+                rows = path.read_text(encoding="ascii").replace("D", "E").replace("d", "e")
+                data = np.loadtxt(rows.splitlines(), ndmin=2)
                 if (
                     data.shape != (charge, 2)
                     or not np.array_equal(data[:, 0], np.arange(charge))
                     or not np.isfinite(data).all()
                     or np.any(data[:, 1] < 0)
                 ):
-                    raise ValueError(f"Expected {charge} zero-based ionization energies in {path}")
-                energies = tuple(data[:, 1])
+                    raise ValueError(
+                        f"Expected ionization energies for consecutive stages 0 to {charge - 1} in {path}"
+                    )
+                energies = tuple(map(float, data[:, 1]))
                 break
     return CoronalRadiation(species, power, p, dp, line, continuum, energies)
