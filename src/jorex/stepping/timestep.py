@@ -88,13 +88,13 @@ _jit_reduced_batch = partial(jax.jit, static_argnames=("n_plane", "n_period", "m
 )
 
 
-def _reduced_batches(state, physics, dt_prev, batch_size):
+def _reduced_batches(state, physics, dt_prev, batch_size, *, geometry=None):
     bootstrap_table = (
         None
         if physics.bootstrap is None
         else bootstrap_surfaces(state, f0=physics.f0, options=physics.bootstrap)
     )
-    axis, bound, saddles = _profile_geometry(state)
+    axis, bound, saddles = _profile_geometry(state) if geometry is None else geometry
     ne = len(state.vertex)
     vals = jnp.asarray(state.values)
     dlts = jnp.asarray(state.deltas)

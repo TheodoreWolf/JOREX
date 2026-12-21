@@ -22,6 +22,11 @@ class VacuumOperators:
     ey: np.ndarray
     ee: np.ndarray
 
+    @property
+    def n_bnd_nodes(self):
+        """A smooth coupling contour contributes one trace node per edge."""
+        return self.n_bnd
+
     def _validate(self, source, *transforms, require_mean=True):
         slots, names = tuple(self.i_tor), tuple(self.coil_names)
         if (
@@ -37,7 +42,7 @@ class VacuumOperators:
         if not isinstance(self.n_bnd, Integral) or self.n_bnd < 3 or np.ndim(self.yy) != 1:
             raise ValueError(f"Expected a closed {source} boundary and a wall decay vector")
         wall = len(self.yy)
-        width = 2 * self.n_bnd * len(slots)
+        width = 2 * self.n_bnd_nodes * len(slots)
         for name, shape in (
             ("yy", (wall,)),
             ("ye", (wall, width)),

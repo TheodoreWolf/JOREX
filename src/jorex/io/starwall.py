@@ -7,25 +7,40 @@ import numpy as np
 
 from ..core.flux import limiter_edges
 from ..core.restart import Restart
-from ..physics.rmp import boundary_nodes
 from ._vacuum import ResponseReader, VacuumOperators
+
+
+def _node_count(edges, harmonics, width):
+    # Each corner has a separate STARWALL node for each incident tangent.
+    nodes, remainder = divmod(width, 2 * harmonics)
+    if remainder or not edges <= nodes <= 2 * edges:
+        raise ValueError("Expected two STARWALL degrees per boundary node and harmonic")
+    return nodes
 
 
 @dataclass(frozen=True, eq=False)
 class StarwallResponse(VacuumOperators):
-    """JOREK-normalized operators for a smooth boundary and PF-only coils.
+    """JOREK-normalized operators for a cubic boundary and PF-only coils.
 
     The boundary order is (node, physical harmonic slot, value or tangent).
+    n_bnd counts edges. The operators include two nodes per corner.
     Only the PF columns/rows of the wall basis transforms are needed.
     """
 
     pf_to_wall: np.ndarray
     wall_to_pf: np.ndarray
 
+    @property
+    def n_bnd_nodes(self):
+        """Number of boundary entries, including the second copy of each corner."""
+        return _node_count(self.n_bnd, len(self.i_tor), len(self.ee))
+
     def __post_init__(self):
         wall, coils = np.size(self.yy), len(self.coil_names)
         if not 1 <= coils < wall:
             raise ValueError("Expected PF coils and resistive wall modes")
+        if np.ndim(self.ee) != 2:
+            raise ValueError("Expected a STARWALL ee matrix")
         self._validate(
             "STARWALL",
             ("pf_to_wall", (wall, coils)),
@@ -62,8 +77,9 @@ def read_starwall(path: str | Path) -> StarwallResponse:
         array(name, (modes,))
 
     count = integer("n_tor")
-    if count < 1 or width != 2 * edges * count:
-        raise ValueError("Expected two STARWALL degrees per boundary node and harmonic")
+    if count < 1:
+        raise ValueError("Expected at least one STARWALL harmonic")
+    _node_count(edges, count, width)
     slots = tuple(map(int, array("i_tor", (count,), "int")))
 
     coil_triangles = integer("ntri_c")
@@ -89,39 +105,55 @@ def read_starwall(path: str | Path) -> StarwallResponse:
 
 
 def _boundary(state):
-    # mod_boundary assigns indices before sorting edges. Corner frames and
-    # multiple contours require a different mapping to the response.
-    if state.regions is not None or not np.isin(state.boundary, (0, 1, 2)).all():
-        raise ValueError("Expected a smooth limiter without corners or diverted regions")
-    nodes = boundary_nodes(state)
-    marked = state.boundary[state.vertex] != 0
+    """Build mod_boundary's node list and its separately sorted edge list."""
     edges = limiter_edges(state)
-    if not np.array_equal(edges, marked & np.roll(marked, -1, axis=1)):
-        raise ValueError("Inconsistent boundary markers on the vacuum interface")
+    labels = state.boundary_regions
+    if (state.regions is None) != (labels is None) or (
+        labels is not None and not np.array_equal(edges, labels != 0)
+    ):
+        raise ValueError("Inconsistent physical boundary regions on the vacuum interface")
     cell, side = np.where(edges)
     corners = (side[:, None] + np.arange(2)) % 4
     vertices = state.vertex[cell[:, None], corners]
-    lookup = np.full(len(state.x), -1)
-    lookup[nodes] = np.arange(len(nodes))
-    ends = lookup[vertices]
-    if not np.all(np.bincount(ends.ravel(), minlength=len(nodes)) == 2):
+    incidence = np.bincount(vertices.ravel(), minlength=len(state.x))
+    if not len(cell) or not np.array_equal(incidence, 2 * (state.boundary != 0)):
         raise ValueError("Expected a closed vacuum interface")
-    directions = np.column_stack((np.zeros_like(nodes), state.boundary[nodes]))
+
+    # Number entries on first encounter in element/side order. At marker 3
+    # the plate and the adjoining flux surface each own a different tangent.
+    entries = {}
+    incident = {}
+    ends = np.empty_like(vertices)
+    for edge, pair in enumerate(vertices):
+        for end, node in enumerate(pair):
+            key = (node, 1 + side[edge] % 2)
+            ends[edge, end] = entries.setdefault(key, len(entries))
+            incident.setdefault(node, []).append(edge)
+    nodes, tangent = np.asarray(list(entries)).T
+    if len(nodes) != len(cell) + np.count_nonzero(state.boundary == 3):
+        raise ValueError("Expected distinct s and t tangents at vacuum corners")
+    directions = np.column_stack((np.zeros_like(nodes), tangent))
     blocks = state.index[nodes[:, None], directions]
-    if np.unique(blocks).size != blocks.size:
+    if np.unique(blocks).size != len(cell) + len(nodes):
         raise ValueError("Shared boundary degrees are unsupported")
     size = state.size[cell[:, None, None], corners[:, :, None], directions[ends]]
-    # Match sort_bnd_elements, starting at the first encountered vertex.
-    # This path requires consistently oriented elements on one simple loop.
-    outgoing = np.full(len(nodes), -1)
-    outgoing[ends[:, 0]] = np.arange(len(ends))
-    if np.any(outgoing < 0):
-        raise ValueError("Expected a consistently oriented limiter")
-    order = [0]
-    for _ in range(1, len(ends)):
-        order.append(outgoing[ends[order[-1], 1]])
-    if len(set(order)) != len(ends):
-        raise ValueError("Expected one closed vacuum interface")
+
+    # sort_bnd_elements joins physical vertices, including across corners.
+    # Start each contour at the first unused edge. Bézier offsets point
+    # into their edge, so reversing it swaps endpoints without a sign flip.
+    order = []
+    used = np.zeros(len(cell), dtype=bool)
+    for first, (node, _) in enumerate(vertices):
+        edge = first
+        while not used[edge]:
+            order.append(edge)
+            used[edge] = True
+            if vertices[edge, 0] != node:
+                ends[edge] = ends[edge, ::-1]
+                size[edge] = size[edge, ::-1]
+            node = nodes[ends[edge, 1]]
+            a, b = incident[node]
+            edge = b if a == edge else a
     return nodes, directions, ends[order], size[order]
 
 

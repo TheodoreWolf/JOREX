@@ -6,11 +6,20 @@ from pathlib import Path
 
 import h5py
 import jax
+import jax.numpy as jnp
 import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import splu
 
 from ..core.elements import _cubic_line, gauss4
+from ..core.flux import (
+    _TANGENT,
+    _axis_flux,
+    _boundary_candidates,
+    _diverted_locations,
+    _profile_geometry,
+    flux_search,
+)
 from ..core.fourier import validate_spectrum
 from ..core.restart import Restart, _read, load_restart
 from ..io.cariddi import CariddiResponse
@@ -22,6 +31,58 @@ from ..solvers.linear import LinearSolveError
 from .timestep import _reduced_batches
 
 
+def _wall_minimum(psi, z, edges, saddles):
+    """Test for limiter contact between the nulls, including between vertices."""
+    (_, f1, f2), (_, t1, t2), _ = _boundary_candidates(psi, edges)
+    left = jnp.arange(4)
+    right = (left + 1) % 4
+    values = jnp.stack((psi[:, left, 0], psi[:, right, 0], f1, f2))
+    points = jnp.stack((jnp.zeros_like(t1), jnp.ones_like(t1), t1, t2))
+    nodes = jnp.stack((left, right), axis=1)
+    degrees = jnp.stack((jnp.zeros_like(left), _TANGENT), axis=1)
+    coeff = z[:, nodes[:, :, None], degrees[:, None, :]]
+    line = jax.vmap(_cubic_line)(jnp.clip(points.ravel(), 0, 1))[:, 0]
+    height = jnp.einsum("kesvd,esvd->kes", line.reshape(*points.shape, 2, 2), coeff)
+    # For a candidate below the active saddle, get_psi_n reflects flux
+    # above the separatrix on the private side of either X-point.
+    (_, zl, lower), (_, zu, upper) = saddles
+    private = ((lower != 0) & (height < zl)) | ((upper != 0) & (height > zu))
+    return jnp.min(jnp.where(edges & ~private, values, jnp.inf))
+
+
+@jax.jit
+def _diverted_fluxes(psi, rz, edges, seeds, axis_cells):
+    locations, saddles = _diverted_locations(psi, rz, seeds, include_saddles=True)
+    # Match find_axis's Gauss-point gradient ranking within the polar
+    # patch. Searching the entire grid can converge to a saddle instead.
+    axis = _axis_flux(psi[axis_cells], rz[axis_cells])
+    wall = _wall_minimum(psi, rz[..., 1], edges, saddles)
+    bound = jnp.minimum(wall, locations[3])
+    # Private-flux reflection uses each saddle in the new normalization,
+    # even if the wall has taken over as the last closed surface.
+    offset = (saddles[:, 0] - 1) * (locations[3] - locations[0])
+    normalized = (locations[3] - axis + offset) / (bound - axis)
+    return axis, bound, saddles.at[:, 0].set(normalized)
+
+
+def _vacuum_geometry(state):
+    if state.regions is None:
+        return _profile_geometry(state)
+    seeds = flux_search(state)
+    axis, bound, saddles = jax.device_get(
+        _diverted_fluxes(
+            state.values[state.vertex, 0, :, 0] * state.size,
+            state.x[state.vertex] * state.size[..., None],
+            state.boundary_regions != 0,
+            seeds,
+            seeds[seeds[:, 2] == 0, 0],
+        )
+    )
+    if not np.isfinite([axis, bound]).all() or not axis < bound:
+        raise ValueError("Expected the magnetic axis below the active boundary flux")
+    return float(axis), float(bound), saddles
+
+
 @dataclass(frozen=True, eq=False)
 class VacuumState:
     """Plasma and matching staggered JOREK wall histories after a solve."""
@@ -31,6 +92,10 @@ class VacuumState:
     dwall_curr: np.ndarray
     old_dpsibnd_vec: np.ndarray
     restart_history: bool = False
+
+    def fluxes(self):
+        """Current axis and last closed surface fluxes used for the next step."""
+        return _vacuum_geometry(self.plasma)[:2]
 
 
 def _interface(state, response):
@@ -48,8 +113,17 @@ def _interface(state, response):
         raise ValueError("Vacuum i_tor contains harmonics outside the plasma spectrum")
     slots = np.array([physical.index(i) for i in response.i_tor])
     nodes, directions, ends, size = _boundary(state)
-    if len(ends) != response.n_bnd:
-        raise ValueError("Vacuum n_bnd does not match the mesh")
+    if len(ends) != response.n_bnd or len(nodes) != response.n_bnd_nodes:
+        raise ValueError("Vacuum n_bnd or node count does not match mesh edges and corners")
+    if state.regions is None and np.any(state.boundary == 3):
+        # A raw v2 copy of a diverted grid still has the four local frames
+        # at each null. Treating it as a limiter would normalize to a dome.
+        values = state.index[:, 0]
+        corners = values[state.vertex]
+        collapsed = corners[corners == np.roll(corners, -1, axis=1)]
+        frames = np.flatnonzero(np.bincount(values) == 4)
+        if collapsed.size and np.setdiff1d(frames, collapsed).size:
+            raise ValueError("Diverted vacuum coupling requires physical region labels")
     # H1 includes the inward Bézier offsets. dA is arc length times the
     # unnormalized toroidal plane sum, with no factor of major radius.
     q, weights = gauss4()
@@ -279,7 +353,9 @@ class FreeBoundary:
         current = psi + 2 * plasma.n_tor
         free = np.concatenate((psi, current))
         diagonal = np.empty((int(plasma.index.max()) + 1, width))
-        local = _reduced_batches(plasma, physics, previous_dt, batch_size)
+        local = _reduced_batches(
+            plasma, physics, previous_dt, batch_size, geometry=_vacuum_geometry(plasma)
+        )
         matrix, rhs = assemble(
             plasma, local, fix_axis_nodes=physics.fix_axis_nodes, diagonal_out=diagonal
         )
@@ -288,14 +364,15 @@ class FreeBoundary:
         constrained[free] = diagonal.ravel()[free]
         matrix.setdiag(constrained)
 
-        # The nonlocal trace block generally extends beyond the element graph.
+        # Each corner has two trace values mapping to one plasma degree.
+        # COO sums the repeated row/column pairs. Scatter-add the load too.
         rows, cols = np.broadcast_arrays(current[:, None], psi[None, :])
         block = coo_matrix(
             (-(mass @ tangent).ravel(), (rows.ravel(), cols.ravel())), shape=matrix.shape
         )
         matrix = (matrix + block).tocsc()
         matrix.eliminate_zeros()
-        rhs[current] += mass @ load
+        np.add.at(rhs, current, mass @ load)
         if not np.isfinite(rhs).all() or not np.isfinite(matrix.data).all():
             raise LinearSolveError("Non-finite coupled free-boundary system")
         # solve_mumps_all scales each column by its largest absolute entry.
@@ -303,7 +380,12 @@ class FreeBoundary:
         scale = np.maximum(abs(matrix).max(axis=0).toarray().ravel(), 1e-20)
         matrix.data /= np.repeat(scale, np.diff(matrix.indptr))
         try:
-            lu = splu(matrix, permc_spec="NATURAL")
+            # Flux patches have nonlocal seams and place some wall nodes
+            # early in storage order. Eliminate low-degree rows first.
+            if plasma.regions is not None:
+                lu = splu(matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.01)
+            else:
+                lu = splu(matrix, permc_spec="NATURAL")
             scaled = lu.solve(rhs)
             scaled += lu.solve(rhs - matrix @ scaled)
             increment = scaled / scale
