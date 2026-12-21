@@ -1,4 +1,4 @@
-"""Pure-plasma transport for the modular JOREK models."""
+"""Plasma transport and normalization for the modular JOREK models."""
 
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -50,15 +50,26 @@ class ModularTransport:
     zk_e_perp_num: float = 0.0
     zk_i_perp_num_tanh: tuple[float, float, float] | None = None
     zk_e_perp_num_tanh: tuple[float, float, float] | None = None
+    # Model 600 atomic normalization and density cutoffs.
+    central_mass: float = 2.01410177811
+    rho_min: float = 1.0e-20
+    rn0_min: float = 1.0e-8
 
     def validate(self):
         for k in ("eta_coul_log_dep", "visco_old_setup"):
             check_bool(getattr(self, k), k)
         if self.pinch_table is not None and not isinstance(self.pinch_table, NumericalProfile):
             raise TypeError("Expected a normalized-flux profile for the pinch")
-        for k in ("central_density", "v_pinch_sig", "t_min", "t_max_visco"):
+        for k in ("central_density", "central_mass", "v_pinch_sig", "t_min", "t_max_visco"):
             check_real(getattr(self, k), k, positive=True)
-        for k in ("visco_heating", "visco_par_heating", "zk_i_perp_num", "zk_e_perp_num"):
+        for k in (
+            "visco_heating",
+            "visco_par_heating",
+            "zk_i_perp_num",
+            "zk_e_perp_num",
+            "rho_min",
+            "rn0_min",
+        ):
             check_real(getattr(self, k), k, nonnegative=True)
         for k in ("v_pinch_gauss", "v_pinch_psin"):
             check_real(getattr(self, k), k)

@@ -1,4 +1,4 @@
-"""Local reduced-MHD weak forms for cubic JOREK Models 199, 303 and 401.
+"""Local reduced-MHD weak forms for cubic JOREK Models 199, 303, 401 and 600.
 
 The configurable kernel projects plane integrals with real Fourier transforms.
 The independent direct quadrature below is useful for checking the weak form.
@@ -23,6 +23,8 @@ from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap, _bootstrap_delta
 from ..physics.cutoffs import TransportCutoffs
 from ..physics.modular import ModularPoint, ModularTransport, modular_coefficients
+from ..physics.neutral600 import NeutralPoint, neutral_coefficients, neutral_sources
+from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from ..physics.sheath import Sheath
 from ..physics.sources import sources, validate_gaussians
@@ -64,6 +66,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "two_temperature",
     "neoclassical",
     "modular",
+    "neutrals",
     "nu_phi_source",
     "cutoffs",
     "sheath",
@@ -161,7 +164,7 @@ class ParallelFlow:
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class ReducedMHD:
-    """Configurable Model 199, 303 or 401 coefficients in normalized JOREK units.
+    """Configurable Model 199, 303, 401 or 600 coefficients in normalized JOREK units.
 
     Defaults match the circular tearing case (tear_circ_199). Continuous scalar
     fields are registered as JAX pytree leaves so trajectories can be
@@ -219,6 +222,7 @@ class ReducedMHD:
     nu_phi_source: float = 0.0
     cutoffs: TransportCutoffs | None = None
     sheath: Sheath | None = None
+    neutrals: FluidNeutrals | None = None
 
     @property
     def layout(self) -> FieldLayout:
@@ -300,6 +304,12 @@ class ReducedMHD:
             if self.parallel is None or not isinstance(self.modular, ModularTransport):
                 raise ValueError("Model 600 requires ParallelFlow and ModularTransport")
             self.modular.validate()
+        if self.neutrals is not None:
+            if self.modular is None:
+                raise ValueError("Reduced fluid neutrals require Model 600")
+            if not isinstance(self.neutrals, FluidNeutrals):
+                raise TypeError("Expected FluidNeutrals settings")
+            self.neutrals.validate()
         if self.neoclassical is not None and (
             self.parallel is None or not isinstance(self.neoclassical, Neoclassical)
         ):
@@ -312,10 +322,13 @@ class ReducedMHD:
                 self.modular.validate_heat_layout(
                     self.parallel, split=self.two_temperature is not None
                 )
-            if self.parallel.tgnum is not None and len(self.parallel.tgnum) != 7 + int(
-                self.two_temperature is not None
-            ):
-                raise ValueError("Expected one tgnum coefficient per model equation")
+            if self.parallel.tgnum is not None:
+                if len(self.parallel.tgnum) != self.n_fields:
+                    raise ValueError("Expected one tgnum coefficient per model equation")
+                if self.neutrals is not None:
+                    coefficient = self.parallel.tgnum[self.layout.rhon]
+                    if not _is_jax_value(coefficient) and coefficient:
+                        raise ValueError("Neutral Taylor-Galerkin stabilization is unsupported")
         if self.two_temperature is not None:
             if self.parallel is None or not isinstance(self.two_temperature, TwoTemperature):
                 raise ValueError("Model 401 requires both ParallelFlow and TwoTemperature")
@@ -339,6 +352,7 @@ class ReducedMHD:
                 "modular",
                 "cutoffs",
                 "sheath",
+                "neutrals",
             ):
                 continue
             val = getattr(self, name)
@@ -428,6 +442,7 @@ class Profiles(NamedTuple):
     # Relaxation rate and the two element derivatives of the target u.
     potential: tuple[float, float, float] | None = None
     deta_num_dT: float | None = None
+    neutrals: NeutralPoint | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -478,6 +493,7 @@ def _point_system(change, state, previous, rz, p, profiles):
     # Fortran takes the absolute values of the background rho and T only.
     # The trial variations and spatial derivatives keep their original signs.
     flow, split = profiles.parallel, profiles.species
+    neutrals = profiles.neutrals
     base = state.at[0, 4:].set(jnp.abs(state[0, 4:])) if flow is None else state
     value, ds, dt, *hessian, dp = base + change
     dr, dz = gradient(ds, dt)
@@ -487,6 +503,7 @@ def _point_system(change, state, previous, rz, p, profiles):
     rho_hat_r = 2 * radius * value[rho] + r2 * dr[rho]
     rho_hat_z = r2 * dz[rho]
     te = 7 if split is not None else temp
+    rhon = 8 if split is not None else 7
 
     def pressure_derivative(derivative, field):
         return derivative[rho] * value[field] + value[rho] * derivative[field]
@@ -565,6 +582,8 @@ def _point_system(change, state, previous, rz, p, profiles):
         terms = (*terms, ion, v * momentum / radius)
         if split is not None:
             terms = (*terms, pressure_mass(te, split.te))
+        if neutrals is not None:
+            terms = (*terms, v * radius * increment[0, rhon])
         return jac * jnp.stack(terms, axis=-1)
 
     # Poloidal brackets are already multiplied by the signed mapping Jacobian.
@@ -636,6 +655,32 @@ def _point_system(change, state, previous, rz, p, profiles):
             loading = parallel_divergence - (rho_hat_r * dz[u] - rho_hat_z * dr[u]) / radius
         else:
             loading = profiles.particles
+        if neutrals is not None:
+            # Diffusive neutrals are stationary. Both momentum equations
+            # include the net particle loading even in conservative form.
+            production, ionization, ion_loss, electron_loss = neutral_sources(
+                neutrals,
+                value[rho],
+                value[rhon],
+                value[temp],
+                flow.density + change[0, rho],
+                change[0, rhon],
+                change[0, te],
+                separate=split is not None,
+            )
+            loading += production
+            density += v * radius * jac * production
+            gas = neutrals.gas
+            neutral = (
+                -radius
+                * jac
+                * (
+                    v * production
+                    + gas.d_neutral_x * vr * dr[rhon]
+                    + gas.d_neutral_y * vz * dz[rhon]
+                    + gas.d_neutral_p * vp * dp[rhon] / r2
+                )
+            )
         momentum += radius**3 * loading * dot_grad(u) * jac
         density -= v * radius * jac * parallel_divergence
         bp_grad = along_pressure(temp)
@@ -725,6 +770,14 @@ def _point_system(change, state, previous, rz, p, profiles):
                     - v * heat_mu * (dr[u] * stress_r + dz[u] * stress_z)
                 )
             )
+
+        if neutrals is not None:
+            friction = 0.5 * gm1 * (speed2 + velocity**2 * b2) * ionization
+            energy += v * radius * jac * (friction - ion_loss)
+            if split is None:
+                energy -= v * radius * jac * electron_loss
+            else:
+                electrons -= v * radius * jac * electron_loss
 
         if flow.tgnum is not None:
             # Taylor-Galerkin stabilization. The outer residual multiplies
@@ -822,6 +875,8 @@ def _point_system(change, state, previous, rz, p, profiles):
         terms = (induction, momentum, current, vorticity, density, energy, parallel)
         if split is not None:
             terms = (*terms, electrons)
+        if neutrals is not None:
+            terms = (*terms, neutral)
         forcing = jnp.stack(terms, axis=-1)
     zeta = p.zeta * 2 * p.dt / (p.dt + p.dt_prev)
     # The two elliptic constraints do not use the time integration factors.
@@ -1213,6 +1268,7 @@ def reduced_element_system(
         species=species,
         modular=modular,
         potential=potential,
+        neutrals=neutral_coefficients(fields, physics) if physics.neutrals is not None else None,
     )
     p, n, k, kn, rp, rk = _plane_system(
         poloidal_basis, rz, weights, state, previous, params, profiles
@@ -1250,6 +1306,9 @@ def reduced_element_system(
         for index, nu in zip(indices, coefficients, strict=True):
             p, rp = biharmonic(p, rp, index, index, nu, volume)
         p, rp = biharmonic(p, rp, 6, 6, flow.visco_par_num, volume)
+        if physics.neutrals is not None:
+            rn = physics.layout.rhon
+            p, rp = biharmonic(p, rp, rn, rn, physics.neutrals.dn_perp_num, volume)
     nn = None
     if stress is not None:
         nn = _stress_tangent(p, stress, h, coeff.visco_T, modular.heating, dt * physics.theta, nf)

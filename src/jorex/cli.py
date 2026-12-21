@@ -87,7 +87,7 @@ def _build_parser():
         "--neutrals",
         action="store_true",
         default=None,
-        help="Select Model 750 with a fluid neutral density, including raw T+rhon restarts",
+        help="Select a Model 600 or 750 fluid neutral density, including raw T+rhon restarts",
     )
     startup.add_argument("--n-tor", type=int)
     startup.add_argument("--n-plane", type=int)

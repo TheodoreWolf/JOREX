@@ -146,6 +146,8 @@ class FieldLayout:
             keys.add("phi")
         if self.model == 600:
             keys.add("v_pinch")
+            if self.neutrals:
+                keys.add("rhon")
         return frozenset(keys)
 
     @classmethod
@@ -157,9 +159,9 @@ class FieldLayout:
             raise ValueError(f"Unsupported jorek_model={model}")
         if not isinstance(neutrals, bool):
             raise TypeError("neutrals must be boolean")
-        if neutrals and model != 750:
-            raise ValueError("Fluid neutrals require Model 750")
         modular = model in (600, 750)
+        if neutrals and not modular:
+            raise ValueError("Fluid neutrals require Model 600 or 750")
         if two_temperature is None:
             two_temperature = model in (401, 750)
         elif not isinstance(two_temperature, bool):
@@ -188,20 +190,21 @@ class FieldLayout:
     def from_width(cls, model: int, n_var: int | None, *, neutrals: bool | None = None):
         """Infer a layout from JOREK's recorded model number and variable count.
 
-        Modular restarts omit build switches. When neutrals is None, a ten-field
-        Model 750 state unambiguously selects Ti, Te and rhon.
+        Modular restarts omit build switches. Among supported layouts only
+        nine fields in 600 or ten in 750 imply Ti, Te and rhon. Ambiguous
+        widths default to the pure plasma unless explicitly marked.
         """
         if neutrals is None:
-            neutrals = model == 750 and n_var == 10
+            neutrals = (model, n_var) in ((600, 9), (750, 10))
         elif not isinstance(neutrals, bool):
             raise TypeError("neutrals must be boolean")
-        if neutrals and model != 750:
-            raise ValueError("Fluid neutrals require Model 750")
+        if neutrals and model not in (600, 750):
+            raise ValueError("Fluid neutrals require Model 600 or 750")
         plasma_vars = None if n_var is None else n_var - int(neutrals)
         if model == 600:
             if plasma_vars not in (7, 8):
-                raise ValueError("Model 600 requires 7 fields or 8 with separate Ti and Te")
-            return cls.for_model(600, two_temperature=plasma_vars == 8, neutrals=False)
+                raise ValueError("Model 600 requires 7 plasma fields or 8 with separate Ti and Te")
+            return cls.for_model(600, two_temperature=plasma_vars == 8, neutrals=neutrals)
         if model == 750:
             if plasma_vars not in (8, 9):
                 raise ValueError("Model 750 requires 8 plasma fields or 9 with separate Ti and Te")

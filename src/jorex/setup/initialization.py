@@ -495,6 +495,12 @@ def initial_state(
         values[:, 0, :, layout.vpar] = _rotation_field(equilibrium, normalized_velocity_profile)
     values[:, 0, :, layout.rho] = _profile_field(equilibrium, equilibrium.profiles.density)
     values[:, 0, :, layout.ti] = _profile_field(equilibrium, equilibrium.profiles.temperature)
+    if equilibrium.profiles.neutral_density is not None:
+        if layout.rhon is None:
+            raise ValueError("A neutral density profile requires a fluid neutral field")
+        values[:, 0, :, layout.rhon] = _profile_field(
+            equilibrium, equilibrium.profiles.neutral_density
+        )
     width = equilibrium.width
     s = (equilibrium.psi[:, 0] - equilibrium.axis_flux) / width
     seed = equilibrium.psi * ((1 - 2 * s) / width)[:, None]
@@ -829,7 +835,7 @@ def initialize_from_namelist(
         amplitudes=amplitudes,
         seeds=seeds,
         random_seed=random_seed,
-        neutrals=model == 750 and physics.neutrals is not None,
+        neutrals=physics.layout.neutrals,
         normalized_velocity_profile=(
             physics.parallel.normalized_velocity_profile if model in (303, 401, 600) else True
         ),

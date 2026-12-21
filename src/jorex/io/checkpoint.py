@@ -87,7 +87,7 @@ def write_checkpoint(path: str | Path, state: Restart) -> None:
 
 def _write_state(f, state, *, compact):
     """Common state in the Fortran HDF5 layout. Full restarts use INTEGER(4)."""
-    if state.model == 750:
+    if state.model in (600, 750):
         f.attrs["jorex_neutrals"] = int(state.neutrals)
     integer = np.int64 if compact else np.int32
     for name, value in {

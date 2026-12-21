@@ -1,0 +1,13 @@
+&in1
+ restart=.false., nstep_n=3, tstep_n=0.1, nout=1
+ R_geo=10., Z_geo=0., amin=1., ellip=1., freeboundary=.false., xpoint=.false.
+ n_radial=4, n_pol=8, n_flux=0, n_R=0, n_Z=0
+ F0=10., eta=1.d-6, visco=1.d-7, D_par=0., D_perp=1.d-7
+ FF_0=1.173, FF_1=0., FF_coef=-1.,0.,0.,0.03,5.,1.,10.,1.
+ rho_coef=0.,0.,0.,1.,5., rho_0=1., rho_1=1., particlesource=0., central_density=0.09
+ rhon_0=0.015, rhon_1=0.002, rhon_coef=-0.5,0.,0.,0.15,0.8
+ D_neutral_x=0.001, D_neutral_y=0.002, D_neutral_p=0.03, Dn_perp_num=1.d-8
+ T_0=1.d-4, T_1=1.d-5, T_coef=-0.8,0.,0.,1.,5.
+ ZK_par=0.001, ZK_perp=1.d-7, heatsource=0.
+ gmres=.false., gmres_tol=1.d-10, use_mumps=.true., use_pastix=.false., use_strumpack=.false.
+/

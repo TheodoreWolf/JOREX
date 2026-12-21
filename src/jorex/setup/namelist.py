@@ -282,6 +282,7 @@ def _spectrum(
 
 _PROFILE_NAMES = {
     "rho",
+    "rhon",
     "t",
     "te",
     "ti",
@@ -310,7 +311,7 @@ def _tables(nml, directory):
             directory / name.strip(),
             neo=key == "neo",
             nonnegative=key
-            in {"t", "ti", "te", "rho", "d_perp", "zk_perp", "zk_i_perp", "zk_e_perp"},
+            in {"t", "ti", "te", "rho", "rhon", "d_perp", "zk_perp", "zk_i_perp", "zk_e_perp"},
         )
     return tables
 
@@ -349,8 +350,13 @@ def _equilibrium(nml, tables, layout: FieldLayout):
     def profile(name, core, edge, slope):
         core = _real(nml.pop(name + "_0", core), name + "_0")
         edge = _real(nml.pop(name + "_1", edge), name + "_1")
-        center = 0.0 if name == "phi" else 99.0
-        coef = _array(nml, name + "_coef", (slope, 0.0, 0.0, 1.0, center, 0.0, 0.0, 1.0, 0.0, 0.0))
+        center = 0.0 if name in ("phi", "rhon") else 99.0
+        width = 0.01 if name == "rhon" else 1.0
+        coef = _array(
+            nml, name + "_coef", (slope, 0.0, 0.0, width, center, 0.0, 0.0, width, 0.0, 0.0)
+        )
+        if name == "rhon" and coef[5:] != (0.0, 0.0, 0.01, 0.0, 0.0):
+            raise ValueError("Divertor rhon_coef(6:10) profiles are unsupported")
         table = tables.get("ffprime" if name == "ff" else name)
         peak = None
         if table is not None:
@@ -391,6 +397,7 @@ def _equilibrium(nml, tables, layout: FieldLayout):
         rotation,
         fprofile,
         potential,
+        profile("rhon", 0.0, 0.0, 0.0) if layout.model == 600 and layout.neutrals else None,
     )
 
 
@@ -498,7 +505,7 @@ def _physics(
         closed = eqdsk.closed_profiles(
             edge=eqdsk_edge, density=p.density, ion_fraction=ion_fraction, rotation=p.rotation
         )
-        p = replace(closed, potential=p.potential)
+        p = replace(closed, potential=p.potential, neutral_density=p.neutral_density)
     elif ion_fraction is not None or eqdsk_edge != 0.98:
         raise ValueError("Choose an EQDSK file before setting its flux edge or ion fraction")
     d, d_shape = _diffusivity(nml, tables, "d_perp", layout)
@@ -557,8 +564,31 @@ def _physics(
         )
     elif "neo" in tables:
         raise ValueError("neo_file requires NEO=.true.")
+    gas = None
+    if layout.neutrals:
+        gas = FluidNeutrals(
+            d_neutral_x=real("d_neutral_x", 1.0e-5),
+            d_neutral_y=real("d_neutral_y", 1.0e-5),
+            d_neutral_p=real("d_neutral_p", 1.0e-5),
+            dn_perp_num=real("dn_perp_num", 0.0),
+            ksi_ion=real("ksi_ion", 1.84e-24),
+            nimp_bg=_array(nml, "nimp_bg", (0.0,))[0],
+        )
+        if layout.model == 600:
+            for key in ("old_deuterium_atomic", "deuterium_adas", "deuterium_adas_1e20"):
+                if _logical(nml, key):
+                    raise ValueError(f"Unsupported Model 600 neutral option {key}")
+            if real("delta_n_convection", 0.0):
+                raise ValueError("Diffusive Model 600 neutrals require delta_n_convection=0")
+            if real("tgnum_rhon", 0.0):
+                raise ValueError("Neutral tgnum_rhon stabilization is unsupported")
+            if not math.isclose(real("gamma", 5.0 / 3.0), 5.0 / 3.0, rel_tol=1.0e-12):
+                raise ValueError("Model 600 neutrals require gamma=5/3")
+            if gas.nimp_bg and _numbers(nml.pop("imp_type", "Ar")) != ["Ar"]:
+                raise ValueError("The fixed Model 600 nimp_bg fit requires argon")
     common = {
         "cutoffs": _transport_cutoffs(real, layout, xpoint),
+        "neutrals": gas,
         "neoclassical": neo,
         "theta": theta,
         "zeta": zeta,
@@ -627,6 +657,9 @@ def _physics(
             extra = ModularTransport(
                 current_cutoff=cutoff,
                 central_density=central_density,
+                central_mass=central_mass,
+                rho_min=real("rho_min", 1.0e-20) if layout.neutrals else 1.0e-20,
+                rn0_min=real("rn0_min", 1.0e-8) if layout.neutrals else 1.0e-8,
                 v_pinch_gauss=real("v_pinch_gauss", 0.0),
                 v_pinch_psin=real("v_pinch_psin", 0.0),
                 v_pinch_sig=real("v_pinch_sig", 1.0),
@@ -691,19 +724,8 @@ def _physics(
             zk_i_perp_num=real("zk_i_perp_num", 0.0),
             zk_e_perp_num=real("zk_e_perp_num", 0.0),
         )
-    gas = None
-    if layout.neutrals:
-        gas = FluidNeutrals(
-            d_neutral_x=real("d_neutral_x", 1.0e-5),
-            d_neutral_y=real("d_neutral_y", 1.0e-5),
-            d_neutral_p=real("d_neutral_p", 1.0e-5),
-            dn_perp_num=real("dn_perp_num", 0.0),
-            ksi_ion=real("ksi_ion", 1.84e-24),
-            nimp_bg=_array(nml, "nimp_bg", (0.0,))[0],
-        )
     return FullMHD(
         **common,
-        neutrals=gas,
         modular=settings,
         two_temperature=split,
         # Avoid the single-temperature 750 radial-advection matrix error.
@@ -818,12 +840,16 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout
         raise TypeError("neutrals must be boolean")
     if selected is not None and selected != neutrals:
         raise ValueError("Conflicting neutral settings")
-    if neutrals and model != 750:
+    if neutrals and not modular:
         raise ValueError(f"Unsupported Model {model} build option with_neutrals")
     if state and state.neutrals != neutrals:
         raise ValueError("Neutral layout disagrees with restart")
     selected_tite = _logical(nml, "with_tite") if "with_tite" in nml else None
     if modular:
+        if model == 600:
+            for key in ("with_rho", "with_vpar"):
+                if not _logical(nml, key, True):
+                    raise ValueError(f"Model 600 requires {key}")
         for key in ("with_impurities", "with_runaways", "with_refluid", "with_re"):
             if _logical(nml, key):
                 raise ValueError(f"Unsupported Model {model} build option {key}")

@@ -27,7 +27,7 @@ _NEUTRAL_FIELDS = (
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class FluidNeutrals:
-    """Neutral transport coefficients in the units of a Model 750 namelist.
+    """Neutral transport coefficients in the units of a Model 600 or 750 namelist.
 
     x, y and p refer to R, Z and the toroidal direction. ksi_ion is
     the normalized ionization energy per particle. nimp_bg sets the

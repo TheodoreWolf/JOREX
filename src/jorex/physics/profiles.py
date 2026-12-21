@@ -206,6 +206,8 @@ class EquilibriumProfiles:
     # Reduced MHD uses Phi = F0 u. This target sets the initial flow but
     # does not contribute to the static Grad–Shafranov force balance.
     potential: FluxProfile | None = None
+    # Initial density only. Diffusive neutrals have no equilibrium pressure.
+    neutral_density: FluxProfile | None = None
 
     def magnetic_drive(self, normalized, width, *, xp=jnp, curvature=False):
         """Evaluate the signed Grad–Shafranov drive −F dF/dψ.

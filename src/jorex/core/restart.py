@@ -144,8 +144,8 @@ def _restart_tstep(file, index_now, t_now, tstep):
 def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
     """Read a cubic, axisymmetric-geometry restart on the host.
 
-    For an unmarked nine-field Model 750 file, pass neutrals=True if
-    the last two fields are T and rhon. The default is Ti and Te.
+    For unmarked eight-field Model 600 or nine-field Model 750 files,
+    pass neutrals=True for a shared T and rhon. The default is Ti and Te.
     """
     with h5py.File(path, "r") as file:
 
@@ -159,12 +159,13 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
         width = metadata("n_var")
         marker = file.attrs.get("jorex_neutrals")
         if neutrals is None:
-            neutrals = bool(marker) if marker is not None else model == 750 and width == 10
+            neutrals = bool(marker) if marker is not None else None
         elif not isinstance(neutrals, bool):
             raise TypeError("neutrals must be boolean")
         elif marker is not None and bool(marker) != neutrals:
             raise ValueError("Neutral layout disagrees with checkpoint")
         layout = FieldLayout.from_width(model, width, neutrals=neutrals)
+        neutrals = layout.neutrals
         fields = layout.fields
         required = {
             "n_order": 3,
