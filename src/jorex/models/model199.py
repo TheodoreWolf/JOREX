@@ -1,4 +1,4 @@
-"""Local reduced-MHD weak forms for cubic JOREK Models 199, 303, 401 and 600.
+"""Local reduced-MHD weak forms for JOREK Models 199, 303, 401 and 600.
 
 The configurable kernel projects plane integrals with real Fourier transforms.
 The independent direct quadrature below is useful for checking the weak form.
@@ -1267,11 +1267,11 @@ def _laplacian(h, rz):
 
 def _plane_system(h, rz, weights, state, previous, params, profiles):
     """Form one fixed-size linearization per plane, independent of slot count."""
-    n_plane = state.shape[1]
-    width = 16 * state.shape[-1]
+    points, n_plane = state.shape[:2]
+    width = h.shape[-1] * state.shape[-1]
 
     def on_grid(a):
-        return jnp.broadcast_to(jnp.asarray(a, jnp.float64), (16, n_plane))
+        return jnp.broadcast_to(jnp.asarray(a, jnp.float64), (points, n_plane))
 
     point = jax.jacfwd(_point_system, has_aux=True)
     planes = jax.vmap(point, in_axes=(0, 0, 0, None, 0, 0))
@@ -1360,8 +1360,6 @@ def reduced_element_system(
     For global runaway moments pass the four node indices in ``vertex``.
     Without indices the moments must already be local to this element.
     """
-    flow = physics.parallel
-    split = physics.two_temperature
     nf = physics.n_fields
     if values.ndim != 4 or values.shape[0] != 4 or values.shape[2:] != (4, nf):
         raise ValueError(f"Expected values (4, harmonics, 4, {nf})")
@@ -1376,12 +1374,57 @@ def reduced_element_system(
     h = jax.vmap(cubic_basis)(jnp.repeat(points, 4), jnp.tile(points, 4))
     h = (h * size).reshape(16, 6, 16)
     rz = h @ x.reshape(16, 2)
+    return _reduced_from_quad(
+        values,
+        deltas,
+        h,
+        rz,
+        weights,
+        psi_axis,
+        psi_bnd,
+        dt,
+        dt_prev,
+        physics,
+        n_plane=n_plane,
+        n_period=n_period,
+        modes=modes,
+        bootstrap_table=bootstrap_table,
+        saddles=saddles,
+        vertex=vertex,
+    )
+
+
+def _reduced_from_quad(
+    values,
+    deltas,
+    h,
+    rz,
+    weights,
+    psi_axis,
+    psi_bnd,
+    dt,
+    dt_prev,
+    physics,
+    *,
+    n_plane,
+    n_period,
+    modes,
+    bootstrap_table=None,
+    saddles=None,
+    vertex=None,
+):
+    """Assemble with scaled field basis h and independently tabulated geometry rz."""
+    flow = physics.parallel
+    split = physics.two_temperature
+    nf = physics.n_fields
+    n_tor = values.shape[1]
+    blocks = h.shape[-1]
     poloidal_basis = h[:, :3]
     if flow is not None and flow.tau_ic is not None:
         poloidal_basis = jnp.concatenate((poloidal_basis, _poloidal_hessian(h, rz)), axis=1)
 
     def sample(a):
-        coeff = a.transpose(0, 2, 3, 1).reshape(16, nf, n_tor)
+        coeff = a.transpose(0, 2, 3, 1).reshape(blocks, nf, n_tor)
         slots = jnp.einsum("qci,ifh->qcfh", poloidal_basis, coeff)
         poloidal = synthesize(slots, n_plane, n_period, modes=modes)
         phi = synthesize(slots[:, :1], n_plane, n_period, modes=modes, derivative=1)
@@ -1547,7 +1590,7 @@ def reduced_element_system(
     if physics.equilibrium is not None and physics.equilibrium.potential is not None:
         # A flux-surface target is axisymmetric even with perturbed psi.
         # Interpolate only the mean, avoiding a plane-dependent forcing.
-        flux, flux_s, flux_t = (h[:, :3] @ values[:, 0, :, 0].reshape(16)).T
+        flux, flux_s, flux_t = (h[:, :3] @ values[:, 0, :, 0].reshape(blocks)).T
         width = psi_bnd - psi_axis
         _, slope = physics.equilibrium.potential.evaluate((flux - psi_axis) / width, width)
         du = slope / physics.f0
@@ -1579,7 +1622,7 @@ def reduced_element_system(
     lap, jac = _laplacian(h, rz)
 
     def biharmonic(matrix, load, row, col, coefficient, measure):
-        field = values[..., col].transpose(0, 2, 1).reshape(16, n_tor)
+        field = values[..., col].transpose(0, 2, 1).reshape(blocks, n_tor)
         if jnp.ndim(coefficient) == 2:
             # Multiply on physical planes so a perturbed coefficient couples
             # harmonics. Only the diffused field varies in the implicit solve.

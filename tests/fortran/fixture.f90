@@ -5,10 +5,32 @@ module data_structure
   use gauss
   implicit none
   type type_element
-    real(8) :: size(4,4)
+    real(8) :: size(4,n_degrees)
+    integer :: vertex(4)
   end type
   type type_node
-    real(8) :: x(1,4,2), values(n_tor,4,n_var), deltas(n_tor,4,n_var)
+    real(8) :: x(1,n_degrees,2), values(n_tor,n_degrees,n_var), deltas(n_tor,n_degrees,n_var)
+    integer :: index(n_degrees), boundary, parent_elem, parents(2)
+    logical :: constrained=.false., axis_node=.false.
+    real(8) :: ref_lambda, ref_mu
+  end type
+  ! Lists for the optional fixed-wall and update_values comparison.
+  type type_element_list
+    integer :: n_elements
+    type(type_element), allocatable :: element(:)
+  end type
+  type type_node_list
+    integer :: n_nodes
+    type(type_node), allocatable :: node(:)
+  end type
+  type type_bnd_node_list
+  end type
+  type type_SP_MATRIX
+    integer :: i_tor_min=1, i_tor_max=n_tor
+    real(8), allocatable :: dense(:,:)
+  end type
+  type type_RHS
+    real(8), allocatable :: val(:)
   end type
   type workspace
     real(8), dimension(n_plane,n_var,n_gauss,n_gauss) :: &
@@ -23,7 +45,9 @@ module phys_module
   integer :: mode(n_tor) = [0,1,1], mode_coord(1) = 0
   real(8) :: tstep, tstep_prev, time_evol_theta, time_evol_zeta, F0
   real(8) :: eta, eta_num, visco, eta_ohmic, D_par, D_perp, ZK_par, ZK_perp
-  real(8), parameter :: gamma=5d0/3d0, visco_num=0d0
+  real(8), parameter :: gamma=5d0/3d0
+  real(8) :: visco_num=0d0
+  logical, parameter :: keep_n0_const=.false., treat_axis=.false.
   logical, parameter :: keep_current_prof=.false., eta_T_dependent=.false., visco_T_dependent=.false.
   ! Temperature dependence stays off. The optional X-point test straddles
   ! both thresholds on the synthetic element.
