@@ -449,6 +449,13 @@ def _transport_cutoffs(real, layout, xpoint):
     return TransportCutoffs(**settings)
 
 
+def _hyper_tanh(nml, name):
+    amplitude = _real(nml.pop(name, 0.0), name)
+    center = _real(nml.pop(name + "_psin", 0.3), name + "_psin")
+    width = _real(nml.pop(name + "_sig", 0.1), name + "_sig")
+    return (amplitude, center, width) if amplitude else None
+
+
 def _physics(
     nml,
     layout: FieldLayout,
@@ -596,6 +603,8 @@ def _physics(
                 tau_ic=real("tauic", 0.0) or None,
                 wdia=_logical(nml, "wdia"),
                 visco_par_num=real("visco_par_num", 0.0),
+                eta_num_t_dependent=_logical(nml, "eta_num_t_dependent"),
+                visco_num_t_dependent=_logical(nml, "visco_num_t_dependent"),
                 d_perp_num=real("d_perp_num", 0.0),
                 zk_perp_num=real("zk_perp_num", 0.0),
                 zk_par_max=k_max,
@@ -614,6 +623,7 @@ def _physics(
                     real("keep_current_psin_sig", 0.01),
                     real("keep_current_z_sig", 0.02),
                 )
+            eta_profile = _array(nml, "eta_num_prof", (0.8, 0.03) + (0.0,) * 8)
             extra = ModularTransport(
                 current_cutoff=cutoff,
                 central_density=central_density,
@@ -627,6 +637,13 @@ def _physics(
                 visco_old_setup=_logical(nml, "visco_old_setup"),
                 t_max_visco=real("t_max_visco", 1.0e99),
                 t_min=real("t_min", 1.0e-20),
+                eta_num_prof=eta_profile[:2] if _logical(nml, "eta_num_psin_dependent") else None,
+                d_perp_num_tanh=_hyper_tanh(nml, "d_perp_num_tanh"),
+                zk_perp_num_tanh=_hyper_tanh(nml, "zk_perp_num_tanh"),
+                zk_i_perp_num=real("zk_i_perp_num", 0.0),
+                zk_e_perp_num=real("zk_e_perp_num", 0.0),
+                zk_i_perp_num_tanh=_hyper_tanh(nml, "zk_i_perp_num_tanh"),
+                zk_e_perp_num_tanh=_hyper_tanh(nml, "zk_e_perp_num_tanh"),
             )
         return ReducedMHD(
             modular=extra,
@@ -748,6 +765,10 @@ _SPECIES_TEMPERATURE_KEYS = frozenset(
 )
 _MODEL600_SPECIES_KEYS = frozenset(
     {
+        "zk_i_perp_num",
+        "zk_e_perp_num",
+        "zk_i_perp_num_tanh",
+        "zk_e_perp_num_tanh",
         "heatsource_i_psin",
         "heatsource_e_psin",
         "heatsource_i_sig",
@@ -816,6 +837,8 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout
         )
         species_keys = bool(allowed_species.intersection(nml))
         single_keys = bool(_SINGLE_TEMPERATURE_KEYS.intersection(nml))
+        if model == 600:
+            single_keys |= "zk_perp_num" in nml or "zk_perp_num_tanh" in nml
         if two_temperature is None:
             if state is not None:
                 two_temperature = state.layout.two_temperature
@@ -945,12 +968,18 @@ def load_namelist(
         "use_epf",
         "treat_axis",
         "shock_capturing",
-        "eta_num_t_dependent",
-        "visco_num_t_dependent",
+        *(("eta_num_t_dependent", "visco_num_t_dependent") if not layout.has_parallel else ()),
+        *(("eta_num_psin_dependent",) if layout.model != 600 else ()),
     ):
         if _logical(nml, name):
             raise ValueError(f"Unsupported enabled JOREK option {name}")
     for name in (
+        *(
+            ("d_perp_num_tanh", "zk_perp_num_tanh", "zk_i_perp_num_tanh", "zk_e_perp_num_tanh")
+            if layout.model != 600
+            else ()
+        ),
+        *(("zk_i_perp_num", "zk_e_perp_num") if not layout.modular else ()),
         *(("visco_heating", "visco_par_heating", "v_pinch_gauss") if layout.model != 600 else ()),
         *(("tgnum",) if layout.full_mhd or not layout.has_parallel else ()),
         "v_pinch",

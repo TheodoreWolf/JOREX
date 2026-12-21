@@ -1,4 +1,4 @@
-"""Model 199 transport coefficients and their prescribed matrix linearization."""
+"""Reduced MHD transport coefficients and their prescribed matrix linearization."""
 
 from typing import NamedTuple
 
@@ -27,6 +27,62 @@ def corr_neg_temp(value, *, t_1=1e-8, t_min_neg=-1e12, corr_neg_temp_coef=(0.5, 
     # produce nonfinite gradients in the hot core.
     offset = jnp.minimum(value - threshold, 0.0) / jnp.where(width == 0, 1.0, width)
     return jnp.where(value < threshold, floor + width * jnp.exp(offset), value)
+
+
+def reduced_temperature(raw, physics):
+    """Temperature used for viscosity and hyperdiffusion in the flow models."""
+    # Model 600 continues each species on the combined temperature scale.
+    scale = 2.0 if physics.modular is not None and physics.two_temperature is not None else 1.0
+    return (
+        corr_neg_temp(
+            scale * raw,
+            t_1=physics.t_1,
+            t_min_neg=physics.t_min_neg,
+            corr_neg_temp_coef=physics.corr_neg_temp_coef,
+        )
+        / scale
+    )
+
+
+def core_tanh(flux, center, width):
+    return 0.5 * (1.0 - jnp.tanh((flux - center) / width))
+
+
+def hyper_coefficients(raw, flux, physics):
+    """Return eta_num, its implicit temperature slope and visco_num per plane.
+
+    JOREK freezes hyperviscosity in all three flow models and both coefficients
+    in 303. The outer derivative of a step still sees the background profiles.
+    """
+    flow, m, split = physics.parallel, physics.modular, physics.two_temperature
+    eta, visco = physics.eta_num, physics.visco_num
+    slope = None
+    if flow is None:
+        return eta, slope, visco
+    eta_temp = flow.eta_num_t_dependent
+    if m is not None and m.eta_num_prof is not None:
+        eta = eta * core_tanh(flux, *m.eta_num_prof)
+        eta_temp = False
+    if eta_temp or flow.visco_num_t_dependent:
+        t = reduced_temperature(raw, physics)
+        axis = physics.t_0 if split is None else split.electron.t_0
+        if m is None and split is None:
+            # Model 303 uses T_max_eta for both numerical coefficients.
+            factor = (jnp.minimum(t, physics.t_max_eta) / axis) ** -1.5
+        else:
+            limits = m if m is not None else physics.cutoffs
+            if limits is not None:
+                t = jnp.where(raw < limits.t_min, limits.t_min, t)
+            factor = (t / axis) ** -3
+            if eta_temp:
+                slope = -3.0 * eta * factor / t
+                if limits is not None:
+                    slope = jnp.where(raw < limits.t_min, 0.0, slope)
+        if eta_temp:
+            eta = eta * factor
+        if flow.visco_num_t_dependent:
+            visco = visco * factor
+    return eta, slope, visco
 
 
 def transport(

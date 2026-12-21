@@ -26,7 +26,7 @@ from ..physics.modular import ModularPoint, ModularTransport, modular_coefficien
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from ..physics.sheath import Sheath
 from ..physics.sources import sources, validate_gaussians
-from ..physics.transport import corr_neg_temp, transport
+from ..physics.transport import corr_neg_temp, hyper_coefficients, reduced_temperature, transport
 from ..physics.two_temperature import TwoTemperature, _SpeciesPoint, species_coefficients
 
 _REDUCED_DYNAMIC_FIELDS = (
@@ -85,7 +85,7 @@ _REDUCED_STATIC_FIELDS = (
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class ParallelFlow:
-    """Parallel velocity and pressure transport for Models 303 and 401.
+    """Parallel velocity and pressure transport for Models 303, 401 and 600.
 
     Vpar is the coefficient of B in the parallel velocity. The heat
     equation advances pressure through the variations of both rho and T.
@@ -107,6 +107,8 @@ class ParallelFlow:
     wdia: bool = field(default=False, metadata={"static": True})
     # Taylor-Galerkin coefficients in the model's equation order.
     tgnum: tuple[float, ...] | None = None
+    eta_num_t_dependent: bool = field(default=False, metadata={"static": True})
+    visco_num_t_dependent: bool = field(default=False, metadata={"static": True})
 
     def validate(self):
         if (
@@ -123,7 +125,13 @@ class ParallelFlow:
             )
         ):
             raise ValueError("Expected nonnegative Taylor-Galerkin coefficients")
-        for key in ("zkpar_t_dependent", "normalized_velocity_profile", "wdia"):
+        for key in (
+            "zkpar_t_dependent",
+            "normalized_velocity_profile",
+            "wdia",
+            "eta_num_t_dependent",
+            "visco_num_t_dependent",
+        ):
             if not isinstance(getattr(self, key), bool):
                 raise TypeError(f"{key} must be boolean")
         for key in (
@@ -300,6 +308,10 @@ class ReducedMHD:
             if not isinstance(self.parallel, ParallelFlow):
                 raise TypeError("Expected ParallelFlow settings for Model 303")
             self.parallel.validate()
+            if self.modular is not None:
+                self.modular.validate_heat_layout(
+                    self.parallel, split=self.two_temperature is not None
+                )
             if self.parallel.tgnum is not None and len(self.parallel.tgnum) != 7 + int(
                 self.two_temperature is not None
             ):
@@ -415,6 +427,7 @@ class Profiles(NamedTuple):
     modular: ModularPoint | None = None
     # Relaxation rate and the two element derivatives of the target u.
     potential: tuple[float, float, float] | None = None
+    deta_num_dT: float | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -485,6 +498,9 @@ def _point_system(change, state, previous, rz, p, profiles):
         pt += pressure_derivative(dt, te)
     b2 = (p.f0**2 + dr[psi] ** 2 + dz[psi] ** 2) / r2
     eta = p.eta + profiles.deta_dT * change[0, te]
+    eta_num = p.eta_num
+    if profiles.deta_num_dT is not None:
+        eta_num += profiles.deta_num_dT * change[0, te]
     viscosity = p.visco + profiles.dvisco_dT * change[0, te]
     ohmic = p.eta_ohmic + profiles.deta_ohmic_dT * change[0, te]
     modular = profiles.modular
@@ -556,7 +572,7 @@ def _point_system(change, state, previous, rz, p, profiles):
         v * eta * (value[j] - profiles.current) / radius * jac
         + v * bracket(psi, u)
         - v * p.f0 / radius * dp[u] * jac
-        + p.eta_num * dot_grad(j) * jac
+        + eta_num * dot_grad(j) * jac
     )
     speed2 = r2 * (dr[u] ** 2 + dz[u] ** 2)
     # The default modular viscosity uses the full cylindrical stress. Its
@@ -1040,8 +1056,9 @@ def reduced_element_system(
     fields = state[:, :, 0]
     radius = rz[:, 0, 0]
     cutoffs = physics.cutoffs
+    raw = fields[..., 5 if split is None else 7]
     coeff = transport(
-        fields[..., 5 if split is None else 7],
+        raw,
         signed=flow is not None,
         t_min=cutoffs.t_min if cutoffs is not None and physics.model in (303, 401) else None,
         eta=physics.eta,
@@ -1062,10 +1079,11 @@ def reduced_element_system(
     # samples the local flux on every plane, including the private regions.
     norm = (fields[..., 0] - psi_axis) / (psi_bnd - psi_axis)
     z = rz[:, 0, 1]
-    flux = profile_flux(norm, z[:, None], saddles)
-    particles, heat = sources(flux.source[:, 0], physics)
+    coordinates = profile_flux(norm, z[:, None], saddles)
+    particles, heat = sources(coordinates.source[:, 0], physics)
     if physics.modular is not None and physics.modular.current_cutoff is not None:
         current *= physics.modular.current_mask(norm[:, 0], z, saddles)
+    eta_num, deta_num, visco_num = hyper_coefficients(raw, coordinates.diffusion, physics)
     current = current[:, None]
     if physics.bootstrap is not None:
         current = current + _bootstrap_delta(
@@ -1073,9 +1091,9 @@ def reduced_element_system(
         )
     d, k = physics.d_perp, physics.zk_perp
     if physics.particle_diffusivity is not None:
-        d = physics.particle_diffusivity.evaluate(flux.diffusion, d)
+        d = physics.particle_diffusivity.evaluate(coordinates.diffusion, d)
     if physics.heat_diffusivity is not None:
-        k = physics.heat_diffusivity.evaluate(flux.diffusion, k)
+        k = physics.heat_diffusivity.evaluate(coordinates.diffusion, k)
     d_par = physics.d_par
     if cutoffs is not None:
         # Model 199 takes magnitudes of the background, unlike the flow models.
@@ -1093,7 +1111,9 @@ def reduced_element_system(
     species = (
         None
         if split is None
-        else species_coefficients(fields, flux.diffusion, physics, source_flux=flux.source)
+        else species_coefficients(
+            fields, coordinates.diffusion, physics, source_flux=coordinates.source
+        )
     )
     modular = stress = None
     if flow is not None:
@@ -1109,7 +1129,7 @@ def reduced_element_system(
             coeff, modular = modular_coefficients(
                 fields,
                 density,
-                flux.diffusion,
+                coordinates.diffusion,
                 psi_bnd - psi_axis,
                 coeff,
                 physics,
@@ -1152,12 +1172,7 @@ def reduced_element_system(
             gradient = flow.visco_par * scale * dv
         curvature = None
         if flow.tau_ic is not None and flow.wdia:
-            temperature = corr_neg_temp(
-                fields[..., 5 if split is None else 7],
-                t_1=physics.t_1,
-                t_min_neg=physics.t_min_neg,
-                corr_neg_temp_coef=physics.corr_neg_temp_coef,
-            )
+            temperature = reduced_temperature(raw, physics)
             curvature = -2.5 * coeff.dvisco_dT / temperature
         parallel = _ParallelPoint(
             density, slope, viscosity, radial, neo, gradient, flow.tau_ic, curvature, flow.tgnum
@@ -1169,7 +1184,7 @@ def reduced_element_system(
         zeta=physics.zeta,
         f0=physics.f0,
         eta=coeff.eta_T,
-        eta_num=physics.eta_num,
+        eta_num=eta_num,
         visco=coeff.visco_T,
         eta_ohmic=coeff.eta_T_ohm,
         d_par=d_par,
@@ -1191,6 +1206,7 @@ def reduced_element_system(
         particles=particles[:, None],
         heat=heat[:, None],
         deta_dT=coeff.deta_dT,
+        deta_num_dT=deta_num,
         dvisco_dT=coeff.dvisco_dT,
         deta_ohmic_dT=coeff.deta_dT_ohm,
         parallel=parallel,
@@ -1203,19 +1219,37 @@ def reduced_element_system(
     )
     lap, jac = _laplacian(h, rz)
 
-    def biharmonic(matrix, load, row, col, coefficient):
-        hyper = (lap.T * (weights * jac * dt * coefficient)) @ lap
+    def biharmonic(matrix, load, row, col, coefficient, measure):
         field = values[..., col].transpose(0, 2, 1).reshape(16, n_tor)
+        if jnp.ndim(coefficient) == 2:
+            # Multiply on physical planes so a perturbed coefficient couples
+            # harmonics. Only the diffused field varies in the implicit solve.
+            hyper = jnp.einsum("qi,qp,qj->pij", lap, measure[:, None] * coefficient, lap)
+            planes = synthesize(field, n_plane, n_period, modes=modes)
+            force = jnp.einsum("pij,jp->pi", hyper, planes)
+        else:
+            hyper = (lap.T * (measure * coefficient)) @ lap
+            force = synthesize(hyper @ field, n_plane, n_period, modes=modes).T
         matrix = matrix.at[:, row::nf, col::nf].add(physics.theta * hyper)
-        load = load.at[:, row::nf].add(-synthesize(hyper @ field, n_plane, n_period, modes=modes).T)
+        load = load.at[:, row::nf].add(-force)
         return matrix, load
 
-    p, rp = biharmonic(p, rp, 1, 3, physics.visco_num)
+    measure = weights * jac * dt
+    p, rp = biharmonic(p, rp, 1, 3, visco_num, measure)
     if flow is not None:
-        for index, nu in enumerate((flow.d_perp_num, flow.zk_perp_num, flow.visco_par_num), 4):
-            p, rp = biharmonic(p, rp, index, index, radius * nu)
-        if split is not None:
-            p, rp = biharmonic(p, rp, 7, 7, radius * flow.zk_perp_num)
+        if physics.modular is None:
+            coefficients = (flow.d_perp_num, flow.zk_perp_num)
+            if split is not None:
+                coefficients += (flow.zk_perp_num,)
+        else:
+            coefficients = physics.modular.perpendicular_hyperdiffusion(
+                coordinates.diffusion, flow, split=split is not None
+            )
+        volume = measure * radius
+        indices = (4, 5) if split is None else (4, 5, 7)
+        for index, nu in zip(indices, coefficients, strict=True):
+            p, rp = biharmonic(p, rp, index, index, nu, volume)
+        p, rp = biharmonic(p, rp, 6, 6, flow.visco_par_num, volume)
     nn = None
     if stress is not None:
         nn = _stress_tangent(p, stress, h, coeff.visco_T, modular.heating, dt * physics.theta, nf)

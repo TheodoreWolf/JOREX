@@ -6,9 +6,15 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from ..core.layout import check_bool, check_real, flatten_active_fields, unflatten_fields
+from ..core.layout import (
+    check_bool,
+    check_real,
+    flatten_active_fields,
+    is_jax_value,
+    unflatten_fields,
+)
 from .profiles import NumericalProfile
-from .transport import corr_neg_temp
+from .transport import core_tanh, reduced_temperature
 from .two_temperature import _CHARGE, _MU_ZERO
 
 
@@ -35,6 +41,15 @@ class ModularTransport:
     pinch_table: NumericalProfile | None = field(default=None, metadata={"static": True})
     # None maintains the equilibrium current on open field lines as well.
     current_cutoff: tuple[float, float, float] | None = None
+    # eta_num_prof supplies (center, width) for a multiplicative profile.
+    # Perpendicular profiles add (amplitude, center, width) to their bases.
+    eta_num_prof: tuple[float, float] | None = None
+    d_perp_num_tanh: tuple[float, float, float] | None = None
+    zk_perp_num_tanh: tuple[float, float, float] | None = None
+    zk_i_perp_num: float = 0.0
+    zk_e_perp_num: float = 0.0
+    zk_i_perp_num_tanh: tuple[float, float, float] | None = None
+    zk_e_perp_num_tanh: tuple[float, float, float] | None = None
 
     def validate(self):
         for k in ("eta_coul_log_dep", "visco_old_setup"):
@@ -43,10 +58,41 @@ class ModularTransport:
             raise TypeError("Expected a normalized-flux profile for the pinch")
         for k in ("central_density", "v_pinch_sig", "t_min", "t_max_visco"):
             check_real(getattr(self, k), k, positive=True)
-        for k in ("visco_heating", "visco_par_heating"):
+        for k in ("visco_heating", "visco_par_heating", "zk_i_perp_num", "zk_e_perp_num"):
             check_real(getattr(self, k), k, nonnegative=True)
         for k in ("v_pinch_gauss", "v_pinch_psin"):
             check_real(getattr(self, k), k)
+        for key in (
+            "eta_num_prof",
+            "d_perp_num_tanh",
+            "zk_perp_num_tanh",
+            "zk_i_perp_num_tanh",
+            "zk_e_perp_num_tanh",
+        ):
+            shape = getattr(self, key)
+            if shape is None:
+                continue
+            size = 2 if key == "eta_num_prof" else 3
+            if not isinstance(shape, tuple) or len(shape) != size:
+                raise ValueError(f"Expected {size} coefficients for {key}")
+            if size == 3:
+                check_real(shape[0], key)
+            check_real(shape[-2], key)
+            check_real(shape[-1], f"{key} width", positive=True)
+
+    def validate_heat_layout(self, flow, *, split):
+        """Avoid accepting coefficients that the selected heat equations ignore."""
+        if split:
+            if self.zk_perp_num_tanh is not None or (
+                not is_jax_value(flow.zk_perp_num) and flow.zk_perp_num
+            ):
+                raise ValueError("Use zk_i_perp_num and zk_e_perp_num for split Model 600")
+        elif (
+            self.zk_i_perp_num_tanh is not None
+            or self.zk_e_perp_num_tanh is not None
+            or any(not is_jax_value(x) and x for x in (self.zk_i_perp_num, self.zk_e_perp_num))
+        ):
+            raise ValueError("Use zk_perp_num for single-temperature Model 600")
 
         if self.current_cutoff is not None:
             if not isinstance(self.current_cutoff, tuple) or len(self.current_cutoff) != 3:
@@ -76,6 +122,24 @@ class ModularTransport:
         else:
             speed = self.pinch_table.sample(normalized)
         return jnp.sign(width) * speed
+
+    def perpendicular_hyperdiffusion(self, flux, flow, *, split):
+        """Density and heat coefficients in field order, before the R weight."""
+
+        def evaluate(base, shape):
+            if shape is None:
+                return base
+            amplitude, center, width = shape
+            return base + amplitude * core_tanh(flux, center, width)
+
+        density = evaluate(flow.d_perp_num, self.d_perp_num_tanh)
+        if split:
+            return (
+                density,
+                evaluate(self.zk_i_perp_num, self.zk_i_perp_num_tanh),
+                evaluate(self.zk_e_perp_num, self.zk_e_perp_num_tanh),
+            )
+        return density, evaluate(flow.zk_perp_num, self.zk_perp_num_tanh)
 
 
 class ModularPoint(NamedTuple):
@@ -109,22 +173,24 @@ def coulomb_log(density, temperature, central_density, *, separate):
     )
 
 
+def viscosity_temperature(raw, corrected, settings):
+    """JOREK compares the raw T or Te to the limits, retaining equality."""
+    return jnp.where(
+        raw < settings.t_min,
+        settings.t_min,
+        jnp.where(raw > settings.t_max_visco, settings.t_max_visco, corrected),
+    )
+
+
 def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
     """Include the viscosity limits, heating and normalized Spitzer correction."""
     m = physics.modular
     split = physics.two_temperature
     raw = fields[..., 5 if split is None else 7]
     axis = physics.t_0 if split is None else split.electron.t_0
-    corrected = corr_neg_temp(
-        raw,
-        t_1=physics.t_1,
-        t_min_neg=physics.t_min_neg,
-        corr_neg_temp_coef=physics.corr_neg_temp_coef,
-    )
+    corrected = reduced_temperature(raw, physics)
     if physics.visco_t_dependent:
-        temperature = jnp.where(
-            raw < m.t_min, m.t_min, jnp.where(raw > m.t_max_visco, m.t_max_visco, corrected)
-        )
+        temperature = viscosity_temperature(raw, corrected, m)
         factor = (temperature / axis) ** -1.5
         slope = jnp.where((raw < m.t_min) | (raw > m.t_max_visco), 0.0, -1.5 * factor / temperature)
     else:

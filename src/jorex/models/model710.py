@@ -24,7 +24,7 @@ from ..core.layout import is_active as _is_active
 from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import TransportCutoffs
-from ..physics.modular import FullTransport, full_resistivity
+from ..physics.modular import FullTransport, full_resistivity, viscosity_temperature
 from ..physics.neutrals import FluidNeutrals, neutral_sources
 from ..physics.ohmic import heating, second_phi
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
@@ -551,13 +551,14 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
         mu = p.viscosity
         if p.viscosity_t_dependent:
             mu_axis = p.profile.t0 if split is None else split.electron.t_0
-            t_mu = _transport_temperature(electron, p)
+            if implicit and p.jorek_linearization:
+                # Only the trial derivative ignores the 1e-12 continuation.
+                base = background[0, te]
+                t_mu = jnp.maximum(base, 1.0e-12) + (electron - base)
+            else:
+                t_mu = jnp.maximum(electron, 1.0e-12)
             if p.modular is not None:
-                t_mu = jnp.where(
-                    electron < p.modular.t_min,
-                    p.modular.t_min,
-                    jnp.minimum(t_mu, p.modular.t_max_visco),
-                )
+                t_mu = viscosity_temperature(electron, t_mu, p.modular)
             elif p.cutoffs is not None:
                 t_mu = jnp.where(electron < p.cutoffs.t_min, p.cutoffs.t_min, t_mu)
             t_mu = t_mu / mu_axis
