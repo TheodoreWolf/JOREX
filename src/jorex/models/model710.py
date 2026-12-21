@@ -26,7 +26,7 @@ from ..physics.modular import FullTransport, full_resistivity
 from ..physics.neutrals import FluidNeutrals, neutral_sources
 from ..physics.ohmic import heating, second_phi
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
-from ..physics.sources import heat_source, sources, validate_gaussians
+from ..physics.sources import sources, validate_gaussians
 from ..physics.two_temperature import TwoTemperature, electron_ion_exchange
 from . import model710_tangents as tangents
 from .reference.kink import CircularProfile
@@ -197,6 +197,8 @@ class FullMHD:
             raise TypeError("ff_coef6 must be a real coefficient")
         if not isinstance(self.profile, (CircularProfile, EquilibriumProfiles)):
             raise TypeError("Expected a circular Model 710 equilibrium profile")
+        if isinstance(self.profile, EquilibriumProfiles) and self.profile.potential is not None:
+            raise ValueError("Phi profiles require a reduced model with a stream function")
         if self.two_temperature is not None:
             if not isinstance(self.two_temperature, TwoTemperature):
                 raise TypeError("Expected TwoTemperature for separate species")
@@ -620,9 +622,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             if _is_active(settings.heat) or settings.gaussians:
                 if psi_norm is None:
                     raise ValueError("Species heating requires normalized flux")
-                term += v * heat_source(
-                    psi_norm, settings.heat, p.heat_center, p.heat_width, settings.gaussians
-                )
+                term += v * settings.source(psi_norm, p)
             return diffuse(index, perp, parallel, term, zero)
 
         energy, energy_k = heat_flux(7, split.ion, energy)
@@ -991,13 +991,17 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
 
 def _element_system(element, dt, physics, cardinal, gear=None):
     terms = plane_integrals(element, dt, physics, gear=gear)
-    modes = element.get("spectrum", Spectrum())
+    spectrum = element.get("spectrum", Spectrum())
     if cardinal:
-        if modes != Spectrum() or terms[0].shape[0] != 4 or len(terms) != 6:
+        if spectrum != Spectrum() or terms[0].shape[0] != 4 or len(terms) != 6:
             raise ValueError("Cardinal projection requires n=0,1 on four planes without heating")
         return cardinal_sum(*terms)
     return combine(
-        *terms, n_tor=modes.n_tor, n_period=modes.n_period, packed=physics.modular is not None
+        *terms,
+        n_tor=spectrum.n_tor,
+        n_period=spectrum.n_period,
+        modes=spectrum.modes,
+        packed=physics.modular is not None,
     )
 
 

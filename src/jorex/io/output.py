@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 
 from ..core.flux import limiter_edges
+from ..core.fourier import physical_modes
 from ..core.restart import Restart, load_restart
 from ..diagnostics.energies import harmonic_energies
 from ..diagnostics.integrals import volume_integrals
@@ -209,6 +210,10 @@ class JorekHistory:
 
     def __init__(self, initial: Restart, config=None, *, source=None, physics=None):
         _validate(initial)
+        if initial.mode_numbers != physical_modes(initial.n_tor, initial.n_period):
+            raise ValueError("Sparse modes require compact output. JOREK assumes consecutive modes")
+        if initial.regions is not None:
+            raise ValueError("Diverted meshes require compact output to retain physical regions")
         if config is not None and physics is not None:
             raise ValueError("Choose either a RunConfiguration or explicit physics")
         self._meta, self._options = _parameters(initial, physics, config)
@@ -271,6 +276,9 @@ class JorekHistory:
             "n_tor",
             "n_plane",
             "n_period",
+            "mode_numbers",
+            "regions",
+            "boundary_regions",
             "index",
             "vertex",
             "size",

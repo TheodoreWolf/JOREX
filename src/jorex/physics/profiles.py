@@ -203,6 +203,9 @@ class EquilibriumProfiles:
     # Direct R B_phi versus normalized flux. The edge fixes the reference
     # field unless a separate normalization is supplied in the namelist.
     fprofile: NumericalProfile | None = None
+    # Reduced MHD uses Phi = F0 u. This target sets the initial flow but
+    # does not contribute to the static Grad–Shafranov force balance.
+    potential: FluxProfile | None = None
 
     def magnetic_drive(self, normalized, width, *, xp=jnp, curvature=False):
         """Evaluate the signed Grad–Shafranov drive −F dF/dψ.

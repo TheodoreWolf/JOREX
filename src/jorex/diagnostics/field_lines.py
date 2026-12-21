@@ -29,7 +29,7 @@ class FieldSample:
 
 
 def _validate(state, f0):
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     if state.full_mhd:
         if state.fprof_eq is None or f0 is not None:
             raise ValueError("Model 710 requires Fprof_eq instead of f0")
@@ -70,10 +70,10 @@ def _locate(geometry, rz):
     return candidates.ravel()[take], params[take]
 
 
-def _angles(phi, n_tor, n_period):
-    k = np.arange(1, n_tor // 2 + 1) * n_period
+def _angles(phi, state):
+    k = np.asarray(state.mode_numbers[1:])
     phase = phi[..., None] * k
-    modes = np.ones((*phi.shape, n_tor))
+    modes = np.ones((*phi.shape, state.n_tor))
     derivative = np.zeros_like(modes)
     modes[..., 1::2], modes[..., 2::2] = np.cos(phase), np.sin(phase)
     derivative[..., 1::2], derivative[..., 2::2] = -k * modes[..., 2::2], k * modes[..., 1::2]
@@ -113,7 +113,7 @@ def _sample(state, cells, uv, phi, f0, flux_range=None):
         # have no unique local inverse. Retain the nodal fields and only
         # contributions independent of that inverse at such points.
         inv = np.divide(1.0, jac, out=np.zeros_like(jac), where=jac > 1.0e-14)[:, None]
-        modes, derivative = _angles(phi[idx], state.n_tor, state.n_period)
+        modes, derivative = _angles(phi[idx], state)
         coeff = (
             state.values[vertex]
             .transpose(0, 1, 3, 2, 4)
@@ -172,7 +172,7 @@ def _points(points, phi):
 def sample_fields(state: Restart, points, *, f0=None, phi=None) -> FieldSample:
     """Evaluate the full toroidal spectrum at physical points. Angles are radians.
 
-    psi_n uses the current mean-field axis and limiter. It is NaN if
+    psi_n uses the current mean-field axis and separatrix or limiter. It is NaN if
     there is no closed core with a minimum of the mean poloidal flux.
     """
     _validate(state, f0)
@@ -188,6 +188,8 @@ class FieldLines:
     Each input row represents a line. Unreached samples beyond a limiter
     intersection are NaN. end contains (R,Z,phi) in metres and radians,
     and length is the integrated physical distance along each line.
+    hit_region gives a BoundaryRegion label on tagged meshes, zero for
+    unreached targets. It is None on untagged meshes.
     """
 
     r: np.ndarray
@@ -197,6 +199,7 @@ class FieldLines:
     end: np.ndarray
     hit_wall: np.ndarray
     samples_per_period: int
+    hit_region: np.ndarray | None = None
 
     @property
     def poincare(self):
@@ -350,7 +353,7 @@ def trace_field_lines(
         raise ValueError("Expected direction +1 or -1")
     period = 2.0 * math.pi / state.n_period
     if max_step is None:
-        max_step = period / max(32, 4 * state.n_tor)
+        max_step = period / max(32, 4 + 8 * (state.mode_numbers[-1] // state.n_period))
     for name, v in (("rtol", rtol), ("max_step", max_step)):
         if isinstance(v, bool) or not isinstance(v, Real) or not np.isfinite(v) or v <= 0:
             raise ValueError(f"Expected positive finite {name}")
@@ -359,7 +362,7 @@ def trace_field_lines(
     # The value DOF identifies tied vertices across patch seams.
     adjacency = _neighbours(state.index[state.vertex, 0])
     patches = _line_patches(state)
-    modes = np.arange(1, state.n_tor // 2 + 1) * state.n_period
+    modes = np.asarray(state.mode_numbers[1:])
     offsets = np.linspace(0.0, period * periods, samples_per_period * periods + 1)
     coords = np.full((len(cells), len(offsets), 3), np.nan)
     coords[:, 0, :2] = rz
@@ -367,6 +370,7 @@ def trace_field_lines(
     end = np.empty((len(cells), 3))
     lengths = np.empty(len(cells))
     hit_wall = np.zeros(len(cells), dtype=bool)
+    hit_region = None if state.boundary_regions is None else np.zeros(len(cells), dtype=np.int32)
 
     for i, element in enumerate(cells):
         start = angles[i]
@@ -409,6 +413,8 @@ def trace_field_lines(
             element_index, new_side = adjacency[element, side]
             if element_index < 0:
                 hit_wall[i] = True
+                if hit_region is not None:
+                    hit_region[i] = state.boundary_regions[element, side]
                 break
             repeated = repeated + 1 if abs(angle - previous) < 1.0e-13 else 0
             if repeated > 4:
@@ -418,4 +424,6 @@ def trace_field_lines(
         end[i, :2] = _poly(patches[element], *y[:2])[0][:2]
         end[i, 2] = angle
         lengths[i] = y[2]
-    return FieldLines(*np.moveaxis(coords, -1, 0), lengths, end, hit_wall, samples_per_period)
+    return FieldLines(
+        *np.moveaxis(coords, -1, 0), lengths, end, hit_wall, samples_per_period, hit_region
+    )

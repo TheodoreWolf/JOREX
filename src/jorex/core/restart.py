@@ -6,6 +6,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .fourier import physical_modes, validate_spectrum
 from .layout import (
     FIELDS,
     FULL_FIELDS,
@@ -14,6 +15,7 @@ from .layout import (
     field_layout,
     thermal_indices,
 )
+from .mesh import _validate_regions
 
 __all__ = [
     "FIELDS",
@@ -51,6 +53,18 @@ class Restart:
     # timestamps. Save this difference only if it differs from tstep.
     restart_tstep: float | None = None
     neutrals: bool = False
+    modes: tuple[int, ...] | None = None  # physical numbers including zero, or consecutive
+    regions: np.ndarray | None = None  # element
+    boundary_regions: np.ndarray | None = None  # element, directed edge
+
+    def __post_init__(self):
+        # JAX requires hashable static metadata even for manually built states.
+        if self.modes is not None and not isinstance(self.modes, tuple):
+            object.__setattr__(self, "modes", tuple(self.modes))
+
+    @property
+    def mode_numbers(self) -> tuple[int, ...]:
+        return physical_modes(self.n_tor, self.n_period, self.modes)
 
     @property
     def layout(self) -> FieldLayout:
@@ -175,6 +189,15 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
             raise ValueError("n_tor must be positive and odd")
         if min(nodes, elements, n_period, n_plane) < 1:
             raise ValueError("Mesh counts, n_period and n_plane must be positive")
+        modes = None
+        if "jorex_modes" in file:
+            modes = tuple(map(int, _read(file, "jorex_modes", (n_tor // 2 + 1,), integer=True)))
+            validate_spectrum(n_tor, n_plane, n_period, modes)
+        regions = boundary_regions = None
+        if "jorex_regions" in file or "jorex_boundary_regions" in file:
+            regions = _read(file, "jorex_regions", (elements,), integer=True)
+            boundary_regions = _read(file, "jorex_boundary_regions", (elements, 4), integer=True)
+            _validate_regions(elements, regions, boundary_regions)
 
         vertex = _read(file, "vertex", (elements, 4), integer=True)
         if vertex.min() < 1 or vertex.max() > nodes:
@@ -213,4 +236,7 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
             tstep=tstep,
             restart_tstep=restart_tstep,
             neutrals=neutrals,
+            modes=modes,
+            regions=regions,
+            boundary_regions=boundary_regions,
         )

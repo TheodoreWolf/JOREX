@@ -7,7 +7,15 @@ _config.update("jax_enable_x64", True)
 
 from .core.flux import fixed_boundary_fluxes
 from .core.layout import FieldLayout
-from .core.mesh import CubicMesh, GridSpacing, polar_mesh, rectangular_mesh, square_polar_mesh
+from .core.mesh import (
+    BoundaryRegion,
+    CellRegion,
+    CubicMesh,
+    GridSpacing,
+    polar_mesh,
+    rectangular_mesh,
+    square_polar_mesh,
+)
 from .core.restart import Restart, load_restart
 from .diagnostics.energies import harmonic_energies, modal_energies
 from .diagnostics.field_lines import FieldLines, FieldSample, sample_fields, trace_field_lines
@@ -35,6 +43,7 @@ from .physics.profiles import (
 from .physics.rmp import RMP, boundary_nodes
 from .physics.two_temperature import SpeciesHeat, TwoTemperature, electron_ion_exchange
 from .setup.device_equilibrium import EquilibriumSolution
+from .setup.diverted import diverted_equilibrium
 from .setup.eqdsk import GEQDSK, read_eqdsk
 from .setup.initialization import (
     Equilibrium,
@@ -65,6 +74,8 @@ __all__ = [
     "AdaptiveTime",
     "Bootstrap",
     "BootstrapSurfaces",
+    "BoundaryRegion",
+    "CellRegion",
     "CircularProfile",
     "CubicMesh",
     "DeviceStepper",
@@ -109,6 +120,7 @@ __all__ = [
     "compare_physics",
     "compare_step",
     "compare_trajectory",
+    "diverted_equilibrium",
     "electron_ion_exchange",
     "fixed_boundary_fluxes",
     "flux_aligned_mesh",

@@ -20,6 +20,8 @@ python -m jorex --namelist "$D/wave_303/startup.input" --model 303 \
 
 This builds the mesh, solves Grad–Shafranov, seeds two toroidal modes and evolves a parallel pressure wave. The seed entries are the cosine and sine coefficients of each successive mode. Five stored coefficients include the mean. With `--n-period 2` they represent physical modes 0, 2 and 4.
 
+To keep selected harmonics, replace `--n-tor 5 --n-plane 8` above with `--modes 0 2 6 --n-period 2`. This selection stores five coefficients and uses twelve planes by default. The equivalent namelist entries are `modes=0,2,6` and `n_period=2` in `&in1`. See the [startup guide](docs/startup.md) for sampling, seed order and tabulated boundaries.
+
 To continue an existing tearing-mode restart with a nonlinear implicit solve, run
 
 ```bash
@@ -32,14 +34,16 @@ The Newton convergence test is `newton_relative_residual`. The separately report
 ## Supported simulations
 
 - Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. The pure-plasma [Model 600](tests/data/trajectories/README.md#modular-reduced-mhd) builds add conservative momentum, pinch and viscous heating. Model 710 evolves compressible full MHD. [Model 750](tests/data/trajectories/README.md#modular-full-mhd) supports one or two temperatures in full MHD, with optional diffusive hydrogenic neutrals (`FluidNeutrals` / `--neutrals`). Model 600 currently assumes a pure plasma.
-- Start from a JOREK restart, generate an analytic fixed boundary or import the closed core of an EQDSK equilibrium. Meshes are unrefined, axisymmetric cubic Bézier quadrilaterals.
+- Start from a JOREK restart, an analytic equilibrium, a tabulated isoflux boundary or the closed core of an EQDSK equilibrium. Meshes are unrefined, axisymmetric cubic Bézier quadrilaterals.
+- Generate [single- or double-null grids](docs/diverted.md) with open and private flux, divertor targets and optional wall layers. These grids use an analytic Solov'ev family with fixed boundary constraints. Field-line tracing reports which physical boundary was hit. Use compact checkpoints for these grids and for sparse mode lists.
+- Supply `Fprofile_file` in all six models and `Phi_file` in reduced MHD. Positive `nu_phi_source` relaxes the flow toward the potential target. The [profile guide](tests/data/trajectories/PROFILES.md) covers the reduced-model extensions, species heating and the `with_TiTe` layout flag.
 - Models 303, 401 and 710 support the Sauter bootstrap current on closed flux surfaces. Use `--bootstrap sauter` with a namelist for resolved pitch integrals. See [bootstrap conventions](tests/data/trajectories/README.md#bootstrap-current-and-controls) for replay and the effective radius.
 - Apply a fixed-wall resonant perturbation with `RMP` or `RMP_on` and the two JOREK profile files. The [drive guide](tests/data/trajectories/README.md#driven-boundary-tests) covers harmonic order, timing and ramp choices.
-- Select `--krylov gmres` (default), `fgmres` or `bicgstab`. For a wide mesh graph, try `--dissection-leaf-size 40`. See the [solver comparisons](tests/data/trajectories/README.md#krylov-solvers) for accuracy, memory and compilation costs.
+- Select `--krylov gmres` (default), `fgmres` or `bicgstab`. For a wide graph, try `--dissection-leaf-size 40`. To bound local factor sizes, try [restricted additive Schwarz](docs/subdomains.md) with `--subdomain-size 16 --subdomain-overlap 48 --check-linear-residual`. Larger timesteps may require larger patches. See the [solver comparisons](tests/data/trajectories/README.md#krylov-solvers) for accuracy, memory and compilation costs.
 - `prepare_stepper` provides differentiable steps, adaptive retries and rollouts. `prepare_equilibrium` provides a differentiable equilibrium solve. Mesh construction and file I/O run on the host.
 - `modal_energies`, `volume_integrals`, `flux_surfaces` and `compare_trajectory` expose physical diagnostics.
 
-Check the reported unused namelist keys before interpreting a new input. Diverted open field lines, free boundaries and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
+Check the reported unused namelist keys before interpreting a new input. Diverted EQDSK reconstruction, sheath physics, free boundaries and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
 
 ## Batch independent trajectories on one GPU
 

@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..core.flux import _circular_fluxes_device, limiter_edges
+from ..core.flux import _circular_fluxes_device, flux_search
 from ..core.fourier import synthesize, validate_spectrum
 from ..core.layout import FieldLayout
 from ..core.ordered_inputs import _quadrature, ordered_inputs_device
@@ -38,7 +38,9 @@ from ..solvers.radial import ModeFamilies, _build_families, partition
 from .loops import while_loop_bounded, whilei_loop
 
 
-def _is_positive_device(values, vertex, size, n_plane, layout: FieldLayout | int):
+def _is_positive_device(
+    values, vertex, size, n_plane, layout: FieldLayout | int, n_period=1, modes=None
+):
     """Check positive density and temperature at all Gauss points across all planes."""
     if not isinstance(layout, FieldLayout):
         layout = FieldLayout.for_model(layout)
@@ -50,7 +52,7 @@ def _is_positive_device(values, vertex, size, n_plane, layout: FieldLayout | int
     selected = values[..., cols]
     rt = selected[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, values.shape[1], len(cols))
     coeff = rt * size_flat[:, :, None, None]
-    samples = synthesize(jnp.einsum("eihf,qi->eqfh", coeff, h), n_plane)
+    samples = synthesize(jnp.einsum("eihf,qi->eqfh", coeff, h), n_plane, n_period, modes=modes)
     return jnp.all(samples > 0.0)
 
 
@@ -73,6 +75,7 @@ def _assemble_199_general_device(
     n_tor,
     n_plane,
     n_period,
+    modes=None,
     batch_size,
 ):
     axis, bound, has_outer = _circular_fluxes_device(values, x, vertex, size, boundary)
@@ -106,6 +109,7 @@ def _assemble_199_general_device(
             bootstrap_table=bootstrap_table,
             n_plane=n_plane,
             n_period=n_period,
+            modes=modes,
         ),
         per_element,
         block_schedule,
@@ -123,7 +127,7 @@ def _assemble_199_general_device(
 
 _jit_assemble_199_general = partial(
     jax.jit,
-    static_argnames=("n_blocks", "n_rows", "n_tor", "n_plane", "n_period", "batch_size"),
+    static_argnames=("n_blocks", "n_rows", "n_tor", "n_plane", "n_period", "modes", "batch_size"),
 )(_assemble_199_general_device)
 
 
@@ -191,6 +195,7 @@ def _assemble_710_device(
     linear_stride,
     n_plane,
     n_period,
+    modes=None,
 ):
     second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
     history = bool(_is_active(physics.zeta))
@@ -216,6 +221,7 @@ def _assemble_710_device(
         keep_current=physics.keep_current,
         n_plane=n_plane,
         n_period=n_period,
+        modes=modes,
     )
     if physics.modular is not None:
         # Model 750 has one current drive per point. Remove the broadcast
@@ -246,6 +252,7 @@ _jit_assemble_710 = partial(
         "linear_stride",
         "n_plane",
         "n_period",
+        "modes",
     ),
 )(_assemble_710_device)
 
@@ -276,7 +283,7 @@ class StepRejected(RuntimeError):
 
 def _mesh_structure(state: Restart):
     """Keep the cheap radial ordering only when every element respects it."""
-    edges = limiter_edges(state)
+    edges = flux_search(state)
     if not edges.any():
         raise ValueError("A circular or shaped mesh needs marked exterior boundary edges")
     wall = int(np.count_nonzero(state.boundary == 2))
@@ -310,7 +317,7 @@ def _resolve_step_setup(
     rmp: RMP | None,
 ):
     """Validate restart, spectrum, physics, mesh structure, and boundary drive once."""
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     if state.values.shape[1] != state.n_tor or state.deltas.shape != state.values.shape:
         raise ValueError("Restart fields do not match n_tor")
     # A block width can admit several field layouts. The restart knows
@@ -398,6 +405,7 @@ class DeviceStepper:
     initial_index: int = 0
     n_plane: int = 4
     n_period: int = 1
+    modes: tuple[int, ...] | None = None
     iter_precon: int | None = None
     max_steps_no_update: int = 10_000_000
     mode_families: ModeFamilies | None = None
@@ -483,6 +491,7 @@ class DeviceStepper:
                 linear_stride=self.linear_stride,
                 n_plane=self.n_plane,
                 n_period=self.n_period,
+                modes=self.modes,
             )
             return blocks, jnp.where(_ve & _ho & _vf & _vg, rhs, jnp.nan), init_out
         if isinstance(phys, ReducedMHD):
@@ -505,6 +514,7 @@ class DeviceStepper:
                 n_tor=self.n_tor,
                 n_plane=self.n_plane,
                 n_period=self.n_period,
+                modes=self.modes,
                 batch_size=self.batch_size,
             )
             return blocks, jnp.where(_ve & _ho & _vf, rhs, jnp.nan), init_width
@@ -672,7 +682,9 @@ class DeviceStepper:
                 & jnp.all(jnp.isfinite(d))
             )
             if control.require_positive:
-                ok = ok & _is_positive_device(v, self.vertex, self.size, self.n_plane, self.layout)
+                ok = ok & _is_positive_device(
+                    v, self.vertex, self.size, self.n_plane, self.layout, self.n_period, self.modes
+                )
             return (v, d, w, length, ok, i + jnp.int32(1)), stats
 
         initial = (values, deltas, width, dt, jnp.bool_(False), jnp.int32(0))
@@ -1033,7 +1045,9 @@ def prepare_stepper(
             raise ValueError("Model 710 requires Fprof_eq")
         if state.initial_flux_width is None and state.index_now != 0:
             raise ValueError("Missing initial flux width")
-        grid_dev, y_dev, dy_dev = _table_device(physics.profile, physics.ff_coef6)
+        grid_dev, y_dev, dy_dev = _table_device(
+            physics.profile, physics.ff_coef6, diverted=state.regions is not None
+        )
         second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
         history = bool(_is_active(physics.zeta))
         linear_stride = state.n_tor if linear_run else 0
@@ -1114,6 +1128,7 @@ def prepare_stepper(
         initial_index=int(state.index_now),
         n_plane=int(state.n_plane),
         n_period=int(state.n_period),
+        modes=state.modes,
         iter_precon=iter_precon,
         max_steps_no_update=int(max_steps_no_update),
         newton=newton,

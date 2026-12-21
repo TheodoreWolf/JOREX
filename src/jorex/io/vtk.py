@@ -40,7 +40,12 @@ def _poloidal_grid(state, n):
     if np.any(counts < 3):
         raise ValueError("Element has fewer than three distinct corners")
     triangles = cells[keep & (counts == 3)[:, None]].reshape(-1, 3)
-    return elements, uv, triangles, cells[counts == 4]
+    regions = None
+    if state.regions is not None:
+        # Subcells are emitted in two groups, each swept around the torus.
+        labels = np.repeat(state.regions, n * n)
+        regions = labels[counts == 3], labels[counts == 4]
+    return elements, uv, triangles, cells[counts == 4], regions
 
 
 def _cartesian(cylindrical, phi):
@@ -109,7 +114,7 @@ def write_vtk(path, state: Restart, *, f0=None, subdivisions=2, planes=1, phi=0.
         raise ValueError("Use one poloidal section or at least three planes")
     if isinstance(phi, bool) or not isinstance(phi, Real) or not np.isfinite(phi):
         raise ValueError("Expected a finite toroidal angle in radians")
-    elements, uv, triangles, quads = _poloidal_grid(state, subdivisions)
+    elements, uv, triangles, quads, regions = _poloidal_grid(state, subdivisions)
     size = len(elements)
     total = planes * size
     flux_range = _flux_range(state)
@@ -124,6 +129,15 @@ def write_vtk(path, state: Restart, *, f0=None, subdivisions=2, planes=1, phi=0.
             points = stream.tell()
             stream.seek(24 * total, 1)
             _cells(stream, size, planes, triangles, quads)
+            if regions is not None:
+                count = planes * (len(triangles) + len(quads))
+                stream.write(
+                    f"\nCELL_DATA {count}\nSCALARS cell_region int\nLOOKUP_TABLE default\n".encode()
+                )
+                for group in regions:
+                    block = _binary(group, ">i4")
+                    for _ in range(planes):
+                        stream.write(block)
             stream.write(f"\nPOINT_DATA {total}".encode())
             # VTK stores each array contiguously. Reserve these blocks once
             # and fill each with one plane at a time.
@@ -191,4 +205,7 @@ def write_field_lines(path, lines: FieldLines):
         stream.write(_binary(lines.length))
         stream.write(b"\nSCALARS hit_wall int\nLOOKUP_TABLE default\n")
         stream.write(_binary(lines.hit_wall, ">i4"))
+        if lines.hit_region is not None:
+            stream.write(b"\nSCALARS hit_region int\nLOOKUP_TABLE default\n")
+            stream.write(_binary(lines.hit_region, ">i4"))
         stream.write(b"\n")

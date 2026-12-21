@@ -32,7 +32,7 @@ def _dot(a, b):
     return products[..., 0] + products[..., 1] + products[..., 2]
 
 
-def _terms(coeff, f, basis, r, xs, xt, ys, yt, jac, w, n_period):
+def _terms(coeff, f, basis, r, xs, xt, ys, yt, jac, w, n_period, modes):
     h, hs, ht = basis
     full = f is not None
     count = 3 if full else 2
@@ -48,7 +48,7 @@ def _terms(coeff, f, basis, r, xs, xt, ys, yt, jac, w, n_period):
         return mag, kin, None
 
     v = _sample(coeff, h)
-    dp = differentiate(v[..., 1:3].swapaxes(-1, -2), n_period).swapaxes(-1, -2)
+    dp = differentiate(v[..., 1:3].swapaxes(-1, -2), n_period, modes=modes).swapaxes(-1, -2)
     br = (dz[..., 0] - dp[..., 1]) / r
     bz = (dp[..., 0] - dr[..., 0]) / r
     bp = dr[..., 2] - dz[..., 1]
@@ -71,7 +71,7 @@ def _total_device(terms):
     return result.at[1:].multiply(0.5)
 
 
-def _harmonic_energies_device(values, x, vertex, size, fprof_eq, basis, n_period=1):
+def _harmonic_energies_device(values, x, vertex, size, fprof_eq, basis, n_period=1, modes=None):
     n = vertex.shape[0]
     size_flat = size.reshape(n, 16)
     rz = x[vertex].reshape(n, 16, 2) * size_flat[..., None]
@@ -102,6 +102,7 @@ def _harmonic_energies_device(values, x, vertex, size, fprof_eq, basis, n_period
         jac[:, :, None, None],
         w,
         n_period,
+        modes,
     )
     if extra is not None:
         kin = jnp.stack((kin, extra), axis=-2)
@@ -109,7 +110,7 @@ def _harmonic_energies_device(values, x, vertex, size, fprof_eq, basis, n_period
     return energy, valid_geom
 
 
-_jit_harmonic_energies = jax.jit(_harmonic_energies_device)
+_jit_harmonic_energies = jax.jit(_harmonic_energies_device, static_argnames=("n_period", "modes"))
 
 
 def harmonic_energies(state: Restart) -> np.ndarray:
@@ -120,7 +121,7 @@ def harmonic_energies(state: Restart) -> np.ndarray:
     This uses the normalizations of the circular JOREK models, which
     differ between reduced and full MHD.
     """
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     if state.model not in (199, 303, 401, 600, 710, 750) or state.values.shape[1:] != (
         state.n_tor,
         4,
@@ -137,7 +138,14 @@ def harmonic_energies(state: Restart) -> np.ndarray:
     basis = _quadrature()[1][:3]
     energy, valid_geom = jax.device_get(
         _jit_harmonic_energies(
-            state.values, state.x, state.vertex, state.size, fprof, basis, state.n_period
+            state.values,
+            state.x,
+            state.vertex,
+            state.size,
+            fprof,
+            basis,
+            state.n_period,
+            state.modes,
         )
     )
     if not bool(valid_geom):
@@ -148,6 +156,6 @@ def harmonic_energies(state: Restart) -> np.ndarray:
 
 
 def modal_energies(state: Restart) -> np.ndarray:
-    """Sum the real cosine/sine pairs into energies at n=0, period, 2*period, ..."""
+    """Sum the real cosine/sine pairs into energies in state.mode_numbers order."""
     result = harmonic_energies(state)
     return np.column_stack((result[:, 0], result[:, 1::2] + result[:, 2::2]))

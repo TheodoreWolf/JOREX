@@ -5,6 +5,8 @@ from operator import index
 import jax
 import jax.numpy as jnp
 
+from .fourier import physical_modes
+
 
 def gauss4() -> tuple[jax.Array, jax.Array]:
     """Return JOREK's four Gauss nodes and weights on [0, 1]."""
@@ -57,10 +59,12 @@ def fourier_basis(
     n_period: int = 1,
     *,
     coordinates: bool = False,
+    modes: tuple[int, ...] | None = None,
 ) -> jax.Array:
     """Return values and first and second phi derivatives, shape (3, n_tor).
 
-    Columns are 1, cos(k phi), sin(k phi), ... for k = n_period, 2*n_period, ...
+    Columns are 1, cos(k phi), sin(k phi), ... for the specified physical modes
+    (including zero), or successive multiples of n_period by default.
     For mesh coordinates pass n_coord_tor, n_coord_period and coordinates=True
     to negate the sine columns. Keep n_tor static under jit. For multiple
     planes use e.g. jax.vmap(lambda phi: fourier_basis(phi, 3))(angles).
@@ -72,10 +76,12 @@ def fourier_basis(
     if phi.ndim:
         raise ValueError("phi must be a scalar. Use vmap for multiple planes.")
     k = jnp.arange(1, n_tor // 2 + 1, dtype=jnp.float64) * n_period
+    if modes is not None:
+        k = jnp.asarray(physical_modes(n_tor, n_period, modes)[1:], dtype=jnp.float64)
     angle = k * phi
     c, s = jnp.cos(angle), jnp.sin(angle)
     cosine = jnp.stack((c, -k * s, -(k**2) * c))
     sine = jnp.stack((s, k * c, -(k**2) * s)) * jnp.where(coordinates, -1.0, 1.0)
-    modes = jnp.stack((cosine, sine), axis=-1).reshape(3, n_tor - 1)
+    pairs = jnp.stack((cosine, sine), axis=-1).reshape(3, n_tor - 1)
     constant = jnp.array([[1.0], [0.0], [0.0]], dtype=jnp.float64)
-    return jnp.concatenate((constant, modes), axis=1)
+    return jnp.concatenate((constant, pairs), axis=1)

@@ -1,10 +1,35 @@
 """Initial, axisymmetric cubic Bézier grids for fixed-boundary equilibria."""
 
 from dataclasses import dataclass
+from enum import IntEnum
 from numbers import Integral
 
 import numpy as np
 from scipy.interpolate import CubicSpline
+
+
+class CellRegion(IntEnum):
+    """Flux domains of the initial axisymmetric grid."""
+
+    CORE = 1
+    SOL = 2
+    LOWER_PRIVATE = 3
+    UPPER_PRIVATE = 4
+    WALL_EXTENSION = 5
+
+
+class BoundaryRegion(IntEnum):
+    """Physical edges, independent of the fixed-degree bit mask at nodes."""
+
+    INTERIOR = 0
+    INNER_WALL = 1
+    OUTER_WALL = 2
+    LOWER_INNER_TARGET = 3
+    LOWER_OUTER_TARGET = 4
+    UPPER_INNER_TARGET = 5
+    UPPER_OUTER_TARGET = 6
+    LOWER_DOME = 7
+    UPPER_DOME = 8
 
 
 @dataclass(frozen=True)
@@ -16,6 +41,8 @@ class CubicMesh:
     size: np.ndarray
     index: np.ndarray
     boundary: np.ndarray
+    regions: np.ndarray | None = None
+    boundary_regions: np.ndarray | None = None
 
     def __post_init__(self):
         n, ne = len(self.x), len(self.vertex)
@@ -46,6 +73,23 @@ class CubicMesh:
         indices = np.unique(self.index)
         if not np.array_equal(indices, np.arange(len(indices))):
             raise ValueError("Expected consecutive zero-based degree indices")
+        _validate_regions(ne, self.regions, self.boundary_regions)
+
+
+def _validate_regions(elements, regions, boundary_regions):
+    if regions is None and boundary_regions is None:
+        return
+    for values, shape, names in (
+        (regions, (elements,), CellRegion),
+        (boundary_regions, (elements, 4), BoundaryRegion),
+    ):
+        if (
+            not isinstance(values, np.ndarray)
+            or values.shape != shape
+            or values.dtype.kind not in "iu"
+            or not np.isin(values, list(names)).all()
+        ):
+            raise ValueError(f"Invalid {names.__name__} labels")
 
 
 @dataclass(frozen=True)
@@ -144,11 +188,35 @@ def _radial_coefficients(ellip, tria_u, tria_l, quad_u, quad_l):
         raise ValueError("The polar boundary must be single valued in geometric angle")
     radius = np.hypot(r, z)
     radius[-1] = radius[0]
+    return _radius_spectrum(theta, radius)
+
+
+def _radius_spectrum(theta, radius):
     spline = CubicSpline(theta, radius, bc_type="periodic")
     sample = spline(2 * np.pi * np.arange(256) / 256)
     modes = np.fft.rfft(sample, norm="forward")[:-1]
     modes[1:] *= 2
     return modes
+
+
+def _contour_coefficients(contour, r_geo, z_geo):
+    """Periodic R,Z samples in either winding direction about the grid center."""
+    points = np.asarray(contour, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
+        raise ValueError("Expected finite R,Z boundary points")
+    if len(points) > 1 and np.allclose(points[0], points[-1], rtol=0, atol=1e-12):
+        points = points[:-1]
+    if len(points) < 4 or np.any(points[:, 0] <= 0):
+        raise ValueError("Expected at least four distinct boundary points with positive R")
+    r, z = (points - [r_geo, z_geo]).T
+    angle = np.unwrap(np.arctan2(z, r))
+    radius = np.hypot(r, z)
+    if angle[1] < angle[0]:
+        angle, radius = angle[::-1], radius[::-1]
+    theta = np.r_[angle, angle[0] + 2 * np.pi]
+    if np.any(radius == 0) or np.any(np.diff(theta) <= 0) or np.any(np.diff(theta) >= np.pi):
+        raise ValueError("Expected an ordered star-shaped boundary enclosing R_geo,Z_geo")
+    return _radius_spectrum(theta, np.r_[radius, radius[0]])
 
 
 def _polar_mesh(x, n_pol, fix_axis_nodes):
@@ -175,8 +243,9 @@ def polar_mesh(
     n_pol,
     r_geo,
     z_geo,
-    amin,
+    amin=None,
     *,
+    contour=None,
     ellip=1.0,
     tria_u=0.0,
     tria_l=0.0,
@@ -190,7 +259,14 @@ def polar_mesh(
 
     The number of radial nodes includes the axis and wall. Derivative
     coefficients are inward Bézier offsets after applying the element signs.
+    Supply an ordered star-shaped (R,Z) contour in place of amin and shaping.
     """
+    if contour is not None:
+        if amin is not None or (ellip, tria_u, tria_l, quad_u, quad_l) != (1, 0, 0, 0, 0):
+            raise ValueError("Choose either a contour or analytic polar shaping")
+        amin = 1.0  # the tabulated radii already carry physical units
+    elif amin is None:
+        raise ValueError("Expected amin or a polar contour")
     x = _polar_geometry(
         n_radial,
         n_pol,
@@ -204,6 +280,7 @@ def polar_mesh(
         quad_l,
         radial_spacing,
         poloidal_spacing,
+        contour=contour,
     )
     return _polar_mesh(x, n_pol, fix_axis_nodes)
 
@@ -224,12 +301,17 @@ def _polar_geometry(
     *,
     inner=0.0,
     angle_start=0.0,
+    contour=None,
 ):
     _count(n_radial, "n_radial", 3)
     _count(n_pol, "n_pol", 4)
     if not (amin > 0 and ellip > 0):
         raise ValueError("Expected positive minor radius and elongation")
-    c = _radial_coefficients(ellip, tria_u, tria_l, quad_u, quad_l)
+    c = (
+        _radial_coefficients(ellip, tria_u, tria_l, quad_u, quad_l)
+        if contour is None
+        else _contour_coefficients(contour, r_geo, z_geo)
+    )
     theta, dtheta = poloidal_spacing.points(n_pol + 1)
     theta = angle_start + theta[:-1] * 2 * np.pi
     rho, drho = radial_spacing.points(n_radial)

@@ -62,22 +62,25 @@ def _circle(modes, n):
     samples are at most 2/n radians apart. Use exact integer powers until
     the final division, avoiding assumptions about libm trig rounding.
     """
-    table = np.empty((2 * modes, 4 * n))
+    table = np.empty((2 * len(modes), 4 * n))
     for i, j in enumerate(range(-n, n)):
         x, y, d = n * n - j * j, 2 * n * j, n * n + j * j
         a, b, c = 1, 0, 1
-        for k in range(modes):
-            a, b, c = a * x - b * y, a * y + b * x, c * d
+        prev = 0
+        for k, mode in enumerate(modes):
+            for _ in range(prev, mode):
+                a, b, c = a * x - b * y, a * y + b * x, c * d
             table[2 * k, i], table[2 * k + 1, i] = a / c, b / c
-    sign = np.repeat((-1.0) ** np.arange(1, modes + 1), 2)
+            prev = mode
+    sign = np.repeat((-1.0) ** np.asarray(modes), 2)
     table[:, 2 * n :] = table[:, : 2 * n] * sign[:, None]
     return _down(table), _up(table)
 
 
-def _angular_bounds(lo, hi, curvature, n):
+def _angular_bounds(lo, hi, curvature, n, modes):
     """Bound the minimum on the whole torus and at the sampled angles."""
     # lo and hi are (control, slot). Limit temporary storage for large meshes.
-    grid_lo, grid_hi = _circle(lo.shape[1] // 2, n)
+    grid_lo, grid_hi = _circle(modes, n)
     lower, upper = np.empty(len(lo)), np.empty(len(lo))
     for start in range(0, len(lo), 128):
         s = slice(start, start + 128)
@@ -95,7 +98,7 @@ def _angular_bounds(lo, hi, curvature, n):
     return lower, upper
 
 
-def _minima(lo, hi):
+def _minima(lo, hi, modes):
     mean = lo[..., 0, :]
     upper = hi[..., 0, :].copy()
     if lo.shape[-2] == 1:
@@ -109,7 +112,7 @@ def _minima(lo, hi):
         raise PositivityError("Unable to enclose the harmonic amplitudes")
     lower = mean.copy()
     curvature = np.zeros_like(mean)
-    for k, amplitude in enumerate(np.moveaxis(radius, -2, 0), 1):
+    for k, amplitude in zip(modes, np.moveaxis(radius, -2, 0), strict=True):
         lower = _down(lower - amplitude)
         curvature = _up(curvature + _up(k * k * amplitude))
     if lo.shape[-2] == 3:
@@ -125,15 +128,15 @@ def _minima(lo, hi):
             if not bad.any():
                 break
             left, right = _angular_bounds(
-                lo.swapaxes(-1, -2)[bad], hi.swapaxes(-1, -2)[bad], curvature[bad], n
+                lo.swapaxes(-1, -2)[bad], hi.swapaxes(-1, -2)[bad], curvature[bad], n, modes
             )
             lower[bad] = np.maximum(lower[bad], left)
             upper[bad] = np.minimum(upper[bad], right)
     return lower.min(axis=(1, 2)), upper
 
 
-def _check(lo, hi, ids, level, s, t):
-    lower, upper = _minima(lo, hi)
+def _check(lo, hi, ids, level, s, t, modes):
+    lower, upper = _minima(lo, hi, modes)
     needs = (lower <= 0).any(axis=1)
     if not needs.any():
         return lower.min(axis=0)
@@ -161,7 +164,7 @@ def _check(lo, hi, ids, level, s, t):
     h = 2.0 ** (-level - 1)
     for i, (l, u) in enumerate(zip(_bisect(lo, 1, _down), _bisect(hi, 1, _up), strict=True)):
         for j, (v, w) in enumerate(zip(_bisect(l, 2, _down), _bisect(u, 2, _up), strict=True)):
-            child = _check(v, w, ids, level + 1, s + i * h, t + j * h)
+            child = _check(v, w, ids, level + 1, s + i * h, t + j * h, modes)
             result = np.minimum(result, child)
     return result
 
@@ -196,7 +199,10 @@ def positive_bounds(state: Restart) -> PositiveBounds:
     try:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
             c = values[state.vertex].transpose(0, 1, 3, 2, 4) * state.size[..., None, None]
-            bounds = _check(_controls(c, _down), _controls(c, _up), np.arange(len(c)), 0, 0.0, 0.0)
+            modes = tuple(k // state.n_period for k in state.mode_numbers[1:])
+            bounds = _check(
+                _controls(c, _down), _controls(c, _up), np.arange(len(c)), 0, 0.0, 0.0, modes
+            )
     except FloatingPointError as exc:
         raise PositivityError("Unable to enclose density and temperature") from exc
     return PositiveBounds(float(bounds[0]), float(bounds[1:].min()))

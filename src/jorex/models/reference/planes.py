@@ -219,8 +219,13 @@ def plane_integrals(inputs, *, xp=jnp):
 
 
 def ordered_element(inputs):
-    modes = inputs.get("spectrum", Spectrum())
-    return combine(*plane_integrals(inputs), n_tor=modes.n_tor, n_period=modes.n_period)
+    spectrum = inputs.get("spectrum", Spectrum())
+    return combine(
+        *plane_integrals(inputs),
+        n_tor=spectrum.n_tor,
+        n_period=spectrum.n_period,
+        modes=spectrum.modes,
+    )
 
 
 _ORDERED_KEYS = (
@@ -265,7 +270,7 @@ def ordered_batches(state, batch_size=32):
         raise ValueError("Expected a positive timestep and batch size")
     data = ordered_inputs(state)
     constants = {k: data[k] for k in ("H", "H_s", "H_t")}
-    constants["spectrum"] = Spectrum(state.n_tor, state.n_period)
+    constants["spectrum"] = Spectrum(state.n_tor, state.n_period, state.modes)
     if state.tstep != 3000.0:
         constants["tstep"] = state.tstep
     ne = len(state.vertex)

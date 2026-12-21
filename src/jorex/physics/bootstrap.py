@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..core.elements import cubic_basis, gauss4
-from ..core.flux import _flux_locations, limiter_edges
+from ..core.flux import _flux_locations, flux_search
 from .transport import corr_neg_temp
 
 
@@ -278,6 +278,10 @@ class BootstrapSurfaces(NamedTuple):
 
 
 def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
+    if edges.ndim == 2 and edges.shape[1] == 3:
+        # The local source is a function of psi alone. Below the
+        # separatrix that would also drive current in the private legs.
+        raise ValueError("Bootstrap current requires nested surfaces without private flux")
     axis, r0, z0, bound, *_ = _flux_locations(psi, rz, edges)
     width = bound - axis
     origin = jnp.stack([r0, z0])
@@ -364,7 +368,7 @@ def bootstrap_surfaces(state, *, f0, options=Bootstrap()):
     table = _jit_bootstrap_surfaces(
         state.values[state.vertex, 0, :, 0] * state.size,
         state.x[state.vertex] * state.size[..., None],
-        limiter_edges(state),
+        flux_search(state),
         f0,
         options,
         None if not state.full_mhd else state.fprof_eq[state.vertex] * state.size,

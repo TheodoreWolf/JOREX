@@ -5,7 +5,7 @@ from numbers import Integral, Real
 
 import numpy as np
 
-from ..core.flux import _flux_locations, limiter_edges
+from ..core.flux import _flux_locations, flux_search
 from ..core.ordered_inputs import _basis, _intersections, _surface_tree
 from ..core.restart import Restart
 
@@ -65,7 +65,7 @@ def flux_surfaces(state: Restart, psi_n, *, f0=None, n_theta=128) -> FluxSurface
     vertex = state.vertex
     psi = state.values[vertex, 0, :, 0] * state.size
     rz = state.x[vertex] * state.size[..., None]
-    axis, ra, za, wall, _, _ = np.asarray(_flux_locations(psi, rz, limiter_edges(state)))
+    axis, ra, za, wall, _, _ = np.asarray(_flux_locations(psi, rz, flux_search(state)))
     if not np.isfinite([axis, ra, za, wall]).all() or axis >= wall:
         raise ValueError("Expected a magnetic axis below the limiter flux")
     width = wall - axis
@@ -88,7 +88,9 @@ def flux_surfaces(state: Restart, psi_n, *, f0=None, n_theta=128) -> FluxSurface
         idx = np.arange(start, min(start + 256, size))
         i, j = np.divmod(idx, n_theta)
         direction = rays[j]
-        data, cell, uv = _intersections(coeff, tree, center, direction, fraction[i], width)
+        data, cell, uv = _intersections(
+            coeff, tree, center, direction, fraction[i], width, outward=state.regions is not None
+        )
         value, ds, dt = data[:3]
         pos = value[:, :2]
         points[idx] = pos

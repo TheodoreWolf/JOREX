@@ -2,13 +2,15 @@
 
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import f90nml
 import numpy as np
 
+from ..core.fourier import physical_modes, resolve_spectrum
 from ..core.layout import SUPPORTED_MODELS, FieldLayout
+from ..core.mesh import CellRegion
 from ..core.restart import Restart
 from ..models.model199 import ParallelFlow, ReducedMHD
 from ..models.model710 import FullMHD
@@ -228,6 +230,54 @@ def _group(path):
     return dict(groups["in1"])
 
 
+def _spectrum(
+    nml, *, n_tor=None, n_plane=None, n_period=None, modes=None, state=None, startup=False
+):
+    """Merge the startup arguments or restart metadata with the &in1 spectrum."""
+
+    def setting(key, requested):
+        if requested is not None:
+            _integer(requested, key, 1)
+        if state is not None:
+            stored = getattr(state, key)
+            if requested is not None and requested != stored:
+                raise ValueError(f"{key} disagrees with restart")
+            requested = stored
+        if key not in nml:
+            return requested
+        value = _integer(nml.pop(key), key, 1)
+        if requested is not None and value != requested:
+            raise ValueError(
+                f"{key} disagrees with " + ("restart" if state else "the requested spectrum")
+            )
+        return value
+
+    n_tor = setting("n_tor", n_tor)
+    n_period = setting("n_period", n_period) or 1
+    n_plane = setting("n_plane", n_plane)
+
+    def checked(items):
+        if not items:
+            raise ValueError("modes must include the mean")
+        return physical_modes(n_tor or 2 * len(items) - 1, n_period, items)
+
+    if modes is not None:
+        modes = checked(tuple(modes))
+    if "modes" in nml:
+        specified = checked(_numbers(nml.pop("modes")))
+        if modes is not None and modes != specified:
+            raise ValueError("modes disagrees with the requested spectrum")
+        modes = specified
+    if state is not None:
+        if modes is not None and modes != state.mode_numbers:
+            raise ValueError("Physical modes disagree with restart")
+        modes = state.modes
+    if not startup and n_tor is None and modes is None:
+        # A standalone physics input can omit the compile-time Fourier width.
+        return None, n_plane, n_period, None
+    return resolve_spectrum(n_tor, n_plane, n_period, modes)
+
+
 _PROFILE_NAMES = {
     "rho",
     "t",
@@ -272,11 +322,33 @@ def read_profile_files(path):
     return _tables(_group(path), Path(path).parent)
 
 
+def _diverted_defaults(nml, layout, r_geo):
+    """Use the same analytical source for fresh grids and continuation."""
+    from .diverted import _profiles, _Solution
+
+    amin = _real(nml.pop("amin", 1.0), "amin")
+    ellip = _real(nml.pop("ellip", 1.5), "ellip")
+    width = _real(nml.pop("flux_width", 0.1), "flux_width")
+    xcase = _integer(nml.get("xcase", 1), "xcase", 1)
+    if min(amin, ellip, width) <= 0 or xcase > 3:
+        raise ValueError("Expected positive amin, ellip, flux_width and xcase 1, 2 or 3")
+    solution = _Solution(r_geo, 0.0, amin, amin * ellip, width, xcase)
+    profiles = _profiles(solution, _real(nml.get("f0", 10.0), "F0"))
+    nml.setdefault("ff_0", profiles.ffprime.core)
+    nml.setdefault("ff_1", profiles.ffprime.edge)
+    nml.setdefault("ff_coef", list(profiles.ffprime.coefficients))
+    species = ("ti", "te") if layout.two_temperature else ("t",)
+    for key in species:
+        nml.setdefault(key + "_0", profiles.temperature.core / len(species))
+        nml.setdefault(key + "_1", profiles.temperature.edge / len(species))
+
+
 def _equilibrium(nml, tables, layout: FieldLayout):
     def profile(name, core, edge, slope):
         core = _real(nml.pop(name + "_0", core), name + "_0")
         edge = _real(nml.pop(name + "_1", edge), name + "_1")
-        coef = _array(nml, name + "_coef", (slope, 0.0, 0.0, 1.0, 99.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        center = 0.0 if name == "phi" else 99.0
+        coef = _array(nml, name + "_coef", (slope, 0.0, 0.0, 1.0, center, 0.0, 0.0, 1.0, 0.0, 0.0))
         table = tables.get("ffprime" if name == "ff" else name)
         peak = None
         if table is not None:
@@ -293,6 +365,11 @@ def _equilibrium(nml, tables, layout: FieldLayout):
         if layout.model == 199:
             raise ValueError("Model 199 has no parallel or toroidal velocity")
         rotation = FluxProfile(core, edge, coef, table=tables.get("rot"))
+    potential = None
+    if "phi" in tables or any(k in nml for k in ("phi_0", "phi_1", "phi_coef")):
+        if layout.full_mhd:
+            raise ValueError("Phi profiles require a reduced model with a stream function")
+        potential = profile("phi", 0.0, 0.0, 0.0)
     fprofile = tables.get("fprofile")
     default_field = 10.0
     if fprofile is not None:
@@ -311,6 +388,7 @@ def _equilibrium(nml, tables, layout: FieldLayout):
         profile("te", 5e-7, 5e-9, -1.0) if layout.two_temperature else None,
         rotation,
         fprofile,
+        potential,
     )
 
 
@@ -369,9 +447,10 @@ def _physics(
             raise ValueError("An ion fraction applies only to a two-temperature model")
         if layout.two_temperature and ion_fraction is None:
             ion_fraction = 0.5
-        p = eqdsk.closed_profiles(
+        closed = eqdsk.closed_profiles(
             edge=eqdsk_edge, density=p.density, ion_fraction=ion_fraction, rotation=p.rotation
         )
+        p = replace(closed, potential=p.potential)
     elif ion_fraction is not None or eqdsk_edge != 0.98:
         raise ValueError("Choose an EQDSK file before setting its flux edge or ion fraction")
     d, d_shape = _diffusivity(nml, tables, "d_perp", layout)
@@ -380,13 +459,22 @@ def _physics(
     )
     split = None
     if layout.two_temperature:
-        centers = _array(nml, "heatsource_gauss_psin", (0.9,) * 5)
-        widths = _array(nml, "heatsource_gauss_sig", (0.1,) * 5)
+        if layout.model != 600:
+            centers = _array(nml, "heatsource_gauss_psin", (0.9,) * 5)
+            widths = _array(nml, "heatsource_gauss_sig", (0.1,) * 5)
 
         def species(label, profile):
             base, shape = _diffusivity(nml, tables, f"zk_{label}_perp", layout)
             amps = _array(nml, f"heatsource_gauss_{label}", (0.0,) * 5)
-            peaks = tuple(v for v in zip(amps, centers, widths, strict=True) if v[0])
+            if layout.model == 600:
+                x = _array(nml, f"heatsource_gauss_{label}_psin", (0.9,) * 5)
+                sig = _array(nml, f"heatsource_gauss_{label}_sig", (0.1,) * 5)
+                center = real(f"heatsource_{label}_psin", 1.0)
+                width = real(f"heatsource_{label}_sig", 0.1)
+            else:
+                x, sig = centers, widths
+                center = width = None
+            peaks = tuple(v for v in zip(amps, x, sig, strict=True) if v[0])
             return SpeciesHeat(
                 profile.core,
                 real(f"zk_{label}_par", 1.0),
@@ -394,6 +482,8 @@ def _physics(
                 real(f"heatsource_{label}", 5.0e-8),
                 peaks,
                 shape,
+                heat_center=center,
+                heat_width=width,
             )
 
         split = TwoTemperature(
@@ -440,13 +530,20 @@ def _physics(
         "edge_particles": real("edgeparticlesource", 0.0),
         "particle_center": real("particlesource_psin", 100.0 if not layout.full_mhd else 1.0),
         "particle_width": real("particlesource_sig", 0.1),
-        "heat_center": real("heatsource_psin", 1.0),
-        "heat_width": real("heatsource_sig", 0.1),
+        "heat_center": 1.0
+        if (layout.model == 600 and layout.two_temperature)
+        else real("heatsource_psin", 1.0),
+        "heat_width": 0.1
+        if (layout.model == 600 and layout.two_temperature)
+        else real("heatsource_sig", 0.1),
         "edge_center": real("edgeparticlesource_psin", 0.98),
         "edge_width": real("edgeparticlesource_sig", 0.01),
         "particle_gaussians": _gaussians(nml, "particlesource_gauss"),
         "heat_gaussians": () if layout.two_temperature else _gaussians(nml, "heatsource_gauss"),
     }
+    nu_phi_source = real("nu_phi_source", 0.0)
+    if layout.full_mhd and nu_phi_source:
+        raise ValueError("nu_phi_source requires a reduced model with a stream function")
     if not layout.full_mhd:
         parallel = None
         if layout.has_parallel:
@@ -488,6 +585,7 @@ def _physics(
             two_temperature=split,
             **common,
             equilibrium=p,
+            nu_phi_source=nu_phi_source,
             f0=p.f0,
             ff_coef=p.ffprime.core,
             t_0=p.t0,
@@ -563,6 +661,56 @@ def _physics(
     )
 
 
+_SINGLE_TEMPERATURE_KEYS = frozenset(
+    {
+        "t_0",
+        "t_1",
+        "t_coef",
+        "t_file",
+        "zk_par",
+        "zk_perp",
+        "zk_perp_file",
+        "heatsource",
+        "heatsource_gauss",
+    }
+)
+_SPECIES_TEMPERATURE_KEYS = frozenset(
+    {
+        "ti_0",
+        "ti_1",
+        "ti_coef",
+        "ti_file",
+        "te_0",
+        "te_1",
+        "te_coef",
+        "te_file",
+        "zk_i_par",
+        "zk_e_par",
+        "zk_i_perp",
+        "zk_e_perp",
+        "zk_i_perp_file",
+        "zk_e_perp_file",
+        "heatsource_i",
+        "heatsource_e",
+        "heatsource_gauss_i",
+        "heatsource_gauss_e",
+    }
+)
+_MODEL600_SPECIES_KEYS = frozenset(
+    {
+        "heatsource_i_psin",
+        "heatsource_e_psin",
+        "heatsource_i_sig",
+        "heatsource_e_sig",
+        "heatsource_gauss_i_psin",
+        "heatsource_gauss_e_psin",
+        "heatsource_gauss_i_sig",
+        "heatsource_gauss_e_sig",
+    }
+)
+_MODEL750_SPECIES_KEYS = frozenset({"zk_i_perp_num", "zk_e_perp_num"})
+
+
 def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout:
     if model not in SUPPORTED_MODELS or nml.pop("jorek_model", model) != model:
         raise ValueError("Expected matching Model 199, 303, 401, 600, 710 or 750")
@@ -578,23 +726,39 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout
         raise ValueError(f"Unsupported Model {model} build option with_neutrals")
     if state and state.neutrals != neutrals:
         raise ValueError("Neutral layout disagrees with restart")
+    selected_tite = _logical(nml, "with_tite") if "with_tite" in nml else None
     if modular:
         for key in ("with_impurities", "with_runaways", "with_refluid", "with_re"):
             if _logical(nml, key):
                 raise ValueError(f"Unsupported Model {model} build option {key}")
-        species_keys = any(k.startswith(("ti_", "te_", "zk_i_", "zk_e_")) for k in nml)
+        if selected_tite is not None:
+            if two_temperature is None:
+                two_temperature = selected_tite
+            elif selected_tite != two_temperature:
+                raise ValueError("Conflicting with_TiTe and two_temperature settings")
+        allowed_species = _SPECIES_TEMPERATURE_KEYS | (
+            _MODEL600_SPECIES_KEYS if model == 600 else _MODEL750_SPECIES_KEYS
+        )
+        species_keys = bool(allowed_species.intersection(nml))
+        single_keys = bool(_SINGLE_TEMPERATURE_KEYS.intersection(nml))
         if two_temperature is None:
-            two_temperature = state.layout.two_temperature if state else species_keys
+            if state is not None:
+                two_temperature = state.layout.two_temperature
+            elif species_keys and single_keys:
+                raise ValueError("Modular temperature profiles disagree with the field layout")
+            else:
+                two_temperature = species_keys
         if not isinstance(two_temperature, bool):
             raise TypeError("two_temperature must be boolean")
         if state and two_temperature != state.layout.two_temperature:
             raise ValueError("Modular temperature layout disagrees with restart")
-        if (species_keys and not two_temperature) or (
-            two_temperature and "t_0" in nml and not species_keys
-        ):
+        if (species_keys and not two_temperature) or (two_temperature and single_keys):
             raise ValueError("Modular temperature profiles disagree with the field layout")
-    elif two_temperature is not None:
-        raise ValueError("two_temperature selects the Model 600 or 750 build only")
+    else:
+        if two_temperature is not None:
+            raise ValueError("two_temperature selects the Model 600 or 750 build only")
+        if selected_tite is not None and selected_tite != (model == 401):
+            raise ValueError(f"Unsupported Model {model} build option with_TiTe")
     return FieldLayout.for_model(model, two_temperature=two_temperature, neutrals=neutrals)
 
 
@@ -603,6 +767,9 @@ def load_namelist(
     model: int | Restart,
     *,
     n_tor=None,
+    n_plane=None,
+    n_period=None,
+    modes=None,
     eqdsk=None,
     eqdsk_edge=0.98,
     ion_fraction=None,
@@ -621,19 +788,36 @@ def load_namelist(
     nml = _group(path)
     state = model if isinstance(model, Restart) else None
     layout = _resolve_layout(nml, state.model if state else model, state, two_temperature, neutrals)
-    specified = nml.get("n_tor", state.n_tor if state else None)
-    if n_tor is not None and specified is not None and n_tor != specified:
-        raise ValueError("n_tor disagrees with the requested spectrum")
-    n_tor = specified if n_tor is None else n_tor
-    if n_tor is not None and _integer(n_tor, "n_tor", 1) % 2 != 1:
-        raise ValueError("n_tor must be odd")
-    for name in ("n_tor", "n_period", "n_plane"):
-        if name in nml:
-            value = _integer(nml.pop(name), name, 1)
-            if state and value != getattr(state, name):
-                raise ValueError(f"{name} disagrees with restart")
+    n_tor, _, _, _ = _spectrum(
+        nml, n_tor=n_tor, n_plane=n_plane, n_period=n_period, modes=modes, state=state
+    )
+    diverted = state is not None and state.regions is not None
+    xpoint = _logical(nml, "xpoint", diverted)
+    if state is not None and xpoint != diverted:
+        raise ValueError("xpoint disagrees with restart topology")
+    if diverted:
+        lower = CellRegion.LOWER_PRIVATE in state.regions
+        upper = CellRegion.UPPER_PRIVATE in state.regions
+        xcase = int(lower) + 2 * int(upper)
+        if _integer(nml.setdefault("xcase", xcase), "xcase", 1) != xcase:
+            raise ValueError("xcase disagrees with restart topology")
+    if xpoint:
+        wall_file = nml.pop("wall_file", "none")
+        if not isinstance(wall_file, str):
+            raise TypeError("Expected a filename for wall_file")
+        if (
+            _integer(nml.pop("n_wall_blocks", 0), "n_wall_blocks")
+            or _integer(nml.pop("n_limiter", 0), "n_limiter")
+            or wall_file.strip().lower() not in ("", "none")
+        ):
+            raise ValueError("Analytic xpoint grids do not accept external walls or limiter tables")
+        if not diverted:
+            for key in ("n_open", "n_leg", "n_private"):
+                if _integer(nml.get(key, 0), key) == 0:
+                    raise ValueError(f"xpoint requires positive {key}")
+    if _logical(nml, "grid_to_wall") and not xpoint:
+        raise ValueError("grid_to_wall requires xpoint")
     for name in (
-        "xpoint",
         "freeboundary",
         "freeboundary_equil",
         "resistive_wall",
@@ -641,7 +825,6 @@ def load_namelist(
         "regrid",
         "refinement",
         "use_epf",
-        "grid_to_wall",
         "treat_axis",
         "bc_natural_open",
         "shock_capturing",
@@ -680,6 +863,13 @@ def load_namelist(
         raise ValueError("r_geo must be positive")
     if central_density <= 0 or central_mass <= 0:
         raise ValueError("central_density and central_mass must be positive")
+    if xpoint:
+        if eqdsk is not None:
+            raise ValueError(
+                "xpoint grids require an analytic equilibrium, incompatible with EQDSK"
+            )
+        _diverted_defaults(nml, layout, r_geo)
+        nml.pop("xcase", None)
     physics = _physics(
         nml,
         layout,

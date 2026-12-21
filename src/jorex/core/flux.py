@@ -86,6 +86,151 @@ def limiter_edges(state: Restart) -> np.ndarray:
     return exterior & ((state.boundary[a] & state.boundary[b] & _TANGENT) != 0)
 
 
+def flux_search(state: Restart) -> np.ndarray:
+    """Static search data for limiter contact or diverted critical points.
+
+    On a diverted grid the physical wall includes private flux, whose
+    minimum is *below* the separatrix. Identify sectors incident on the
+    collapsed axis or an X-point by their tied value degrees of freedom.
+    The latter have four frames, with no collapsed edge.
+    """
+    wall = limiter_edges(state)
+    if state.regions is None:
+        return wall
+    if not np.array_equal(wall, state.boundary_regions != 0):
+        raise ValueError("Inconsistent physical boundary regions")
+    values = state.index[:, 0]
+    tied = np.bincount(values)[values] > 1
+    corners = values[state.vertex]
+    collapsed = corners == np.roll(corners, -1, axis=1)
+    axis = np.isin(corners, corners[collapsed])
+    saddle = tied[state.vertex] & ~axis
+    if not np.any(axis) or not np.any(saddle):
+        raise ValueError("Expected a collapsed magnetic axis and shared X-point vertices")
+    # (element, corner, group) seeds. Group zero identifies the axis,
+    # and all eight sectors at each X-point share a positive group ID.
+    cell, corner = np.where(collapsed | saddle)
+    groups = np.unique(corners[saddle])
+    if len(groups) > 2:
+        raise ValueError("Expected a single- or double-null mesh")
+    group = np.where(saddle[cell, corner], 1 + np.searchsorted(groups, corners[cell, corner]), 0)
+    return np.column_stack((cell, corner, group)).astype(np.int32)
+
+
+def _seam_candidates(psi, rz, corner):
+    """Find 1D stationary points on the two edges incident on each corner.
+
+    Four cubic frames meet at an X-point with C0 continuity across radial
+    seams. When a perturbation moves the saddle onto a seam crease, 2D Newton
+    clips against the edge; checking the 1D quadratic roots of the tangential
+    derivative recovers the saddle location and flux along the seam.
+    """
+    uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])[corner]
+    u0, v0 = uv[:, 0], uv[:, 1]
+
+    def roots_1d(y0, y1, d0, d1):
+        a = 2.0 * (y0 - y1) + d0 + d1
+        b = 3.0 * (y1 - y0) - 2.0 * d0 - d1
+        c = d0
+        a3 = 3.0 * a
+        disc = b * b - a3 * c
+        pos = disc > 0.0
+        sq = jnp.where(pos, jnp.sqrt(jnp.where(pos, disc, 1.0)), 0.0)
+        q = -(b + jnp.where(b >= 0.0, sq, -sq))
+        r1 = q / jnp.where(a3 == 0.0, 1.0, a3)
+        r2 = c / jnp.where(q == 0.0, 1.0, q)
+        ok1 = pos & (a3 != 0.0) & (r1 > 0.0) & (r1 < 1.0)
+        ok2 = pos & (q != 0.0) & (r2 > 0.0) & (r2 < 1.0)
+        return jnp.stack((r1, r2), axis=-1), jnp.stack((ok1, ok2), axis=-1)
+
+    b_s0 = jax.vmap(cubic_basis)(jnp.zeros_like(v0), v0)
+    b_s1 = jax.vmap(cubic_basis)(jnp.ones_like(v0), v0)
+    sr, sok = roots_1d(
+        jnp.einsum("nvd,nvd->n", b_s0[:, 0], psi),
+        jnp.einsum("nvd,nvd->n", b_s1[:, 0], psi),
+        jnp.einsum("nvd,nvd->n", b_s0[:, 1], psi),
+        jnp.einsum("nvd,nvd->n", b_s1[:, 1], psi),
+    )
+    b_t0 = jax.vmap(cubic_basis)(u0, jnp.zeros_like(u0))
+    b_t1 = jax.vmap(cubic_basis)(u0, jnp.ones_like(u0))
+    tr, tok = roots_1d(
+        jnp.einsum("nvd,nvd->n", b_t0[:, 0], psi),
+        jnp.einsum("nvd,nvd->n", b_t1[:, 0], psi),
+        jnp.einsum("nvd,nvd->n", b_t0[:, 2], psi),
+        jnp.einsum("nvd,nvd->n", b_t1[:, 2], psi),
+    )
+    pts = jnp.concatenate(
+        (
+            jnp.stack((sr, jnp.broadcast_to(v0[:, None], sr.shape)), axis=-1),
+            jnp.stack((jnp.broadcast_to(u0[:, None], tr.shape), tr), axis=-1),
+        ),
+        axis=1,
+    )
+    valid = jnp.concatenate((sok, tok), axis=1)
+    pts_safe = jnp.clip(pts, 0.0, 1.0)
+    bas = jax.vmap(jax.vmap(cubic_basis))(pts_safe[..., 0], pts_safe[..., 1])
+    val, ds, dt, st, ss, tt = jnp.einsum("nkcvd,nvd->cnk", bas, psi)
+    det = ss * tt - st * st
+    is_s = jnp.array([True, True, False, False])[None, :]
+    d_in = jnp.where(
+        is_s,
+        dt * jnp.where(v0 == 0.0, 1.0, -1.0)[:, None],
+        ds * jnp.where(u0 == 0.0, 1.0, -1.0)[:, None],
+    )
+    d2_t = jnp.where(is_s, ss, tt)
+    rs, zs = jnp.einsum("nkvd,nvdj->jnk", bas[:, :, 1], rz)
+    rt, zt = jnp.einsum("nkvd,nvdj->jnk", bas[:, :, 2], rz)
+    jac = rs * zt - rt * zs
+    safe_jac = jnp.where(jac != 0.0, jac, 1.0)
+    pr = (ds * zt - dt * zs) / safe_jac
+    pz = (dt * rs - ds * rt) / safe_jac
+    cand_ok = valid & (jac > 0.0) & (det < 0.0) & (d_in * d2_t <= 0.0)
+    score = jnp.where(cand_ok, pr * pr + pz * pz, jnp.inf)
+    best = jnp.argmin(score, axis=1)
+    idx = jnp.arange(len(corner))
+    return val[idx, best], pts_safe[idx, best], cand_ok[idx, best], score[idx, best]
+
+
+def _diverted_locations(psi, rz, seeds):
+    """Refine critical points in their incident patches on the evolving grid.
+
+    The active separatrix is the lower of the two saddle fluxes if the
+    double null becomes unbalanced. When a displaced saddle falls on a C0
+    sector seam where 2D Newton clips against the edge, fall back to the
+    incident-edge 1D saddle root before retaining the shared vertex value.
+    """
+    cell, corner, group = seeds.T
+    saddle = group > 0
+    uv = jnp.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])[corner]
+    start = jnp.where(saddle[:, None], uv, jnp.array([0.1, 0.5]))
+    flux, converged, point = jax.vmap(_stationary_point)(psi[cell], start)
+    basis = jax.vmap(cubic_basis)(*point.T)
+    _, ds, dt, st, ss, tt = jnp.einsum("ncvd,nvd->cn", basis, psi[cell])
+    det = ss * tt - st * st
+    ok = converged & jnp.where(saddle, det < 0, (det > 0) & (ss > 0))
+    ok &= jnp.abs(ds) + jnp.abs(dt) < 1e-10
+    # A polar axis has a singular chart, and hence a singular Hessian,
+    # at s=0. Compare possible interior minima with the collapsed edge.
+    vertex = psi[cell, corner, 0]
+    located = jnp.zeros(3, dtype=bool).at[group].max(ok)
+    seam_val, seam_pt, seam_ok, seam_score = _seam_candidates(psi[cell], rz[cell], corner)
+    seam_ok = saddle & seam_ok & ~located[group]
+    seam_located = jnp.zeros(3, dtype=bool).at[group].max(seam_ok)
+    best_score = jnp.full(3, jnp.inf).at[group].min(jnp.where(seam_ok, seam_score, jnp.inf))
+    seam_best = seam_ok & (seam_score <= best_score[group])
+    use_root = ok & (saddle | (flux < vertex))
+    use_seam = seam_best & ~ok
+    position = jnp.where(use_root[:, None], point, jnp.where(use_seam[:, None], seam_pt, uv))
+    value = jnp.where(use_root, flux, jnp.where(use_seam, seam_val, vertex))
+    coords = jnp.einsum("nvd,nvdj->nj", jax.vmap(cubic_basis)(*position.T)[:, 0], rz[cell])
+    axis = jnp.argmin(jnp.where(saddle, jnp.inf, value))
+    # Exclude failed sector searches when another sector of the *same*
+    # saddle found a root, even if that root is above the old vertex.
+    candidate = saddle & (ok | seam_best | ~(located[group] | seam_located[group]))
+    xpoint = jnp.argmin(jnp.where(candidate, value, jnp.inf))
+    return jnp.array([value[axis], *coords[axis], value[xpoint], *coords[xpoint]])
+
+
 def _boundary_candidates(psi, boundary):
     """Minimum on marked cubic edges, including extrema between vertices."""
     if boundary.dtype == jnp.bool_:
@@ -125,7 +270,9 @@ def _boundary_flux_device(psi, boundary):
 
 @jax.jit
 def _flux_locations(psi, rz, edges):
-    """Flux and physical coordinates at the magnetic axis and limiter contact."""
+    """Flux and coordinates at the axis and active X-point or limiter."""
+    if edges.shape[1] == 3:
+        return _diverted_locations(psi, rz, edges)
     axis, cell, uv = _axis_location(psi, rz)
     axis_rz = jnp.einsum("vd,vdj->j", cubic_basis(*uv)[0], rz[cell])
     values, positions, _ = _boundary_candidates(psi, edges)
@@ -150,6 +297,9 @@ def _circular_fluxes_device(values, x, vertex, size, boundary):
     psi = values[vertex, 0, :, 0] * size
     rz = x[vertex] * size[..., None]
     edges = boundary[vertex] if boundary.ndim == 1 else boundary
+    if edges.shape[1] == 3:
+        locations = _diverted_locations(psi, rz, edges)
+        return locations[0], locations[3], jnp.array(True)
     bound, has_outer = _boundary_flux_device(psi, edges)
     axis = _axis_flux(psi, rz)
     return axis, bound, has_outer
@@ -162,12 +312,11 @@ _jit_circular_fluxes = jax.jit(_circular_fluxes_device)
 def fixed_boundary_fluxes(state: Restart) -> tuple[float, float]:
     """Find (psi_axis, psi_bnd) from the present n=0 field.
 
-    This assumes a minimum on the magnetic axis and an outer limiter without
-    X-points or private flux regions. The stored diagnostic histories lag the
-    restart by one step and cannot supply the fluxes for the next assembly.
+    Use the active saddle for a diverted mesh and the limiter minimum
+    otherwise. The stored diagnostic histories lag the restart by one step.
     """
     axis, boundary, has_outer = jax.device_get(
-        _jit_circular_fluxes(state.values, state.x, state.vertex, state.size, limiter_edges(state))
+        _jit_circular_fluxes(state.values, state.x, state.vertex, state.size, flux_search(state))
     )
     if not bool(has_outer):
         raise ValueError("Expected at least one marked exterior boundary edge")

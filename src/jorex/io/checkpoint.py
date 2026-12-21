@@ -5,6 +5,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from ..core.fourier import validate_spectrum
+from ..core.mesh import _validate_regions
 from ..core.restart import Restart
 from ..diagnostics.magnetic import first_harmonic_norms
 
@@ -21,6 +23,7 @@ def _validate(state: Restart) -> None:
             raise ValueError(f"Invalid {name}={v}")
     if state.n_tor % 2 == 0:
         raise ValueError("n_tor must be odd")
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     if state.x.ndim != 3 or state.vertex.ndim != 2:
         raise ValueError("Expected x and vertex shapes (nodes, 4, 2) and (elements, 4)")
     nodes, elements = len(state.x), len(state.vertex)
@@ -28,6 +31,7 @@ def _validate(state: Restart) -> None:
         raise ValueError("Expected a nonempty mesh")
     fields = (nodes, state.n_tor, 4, len(state.fields))
     extra = {}
+    _validate_regions(elements, state.regions, state.boundary_regions)
     if state.restart_tstep is not None:
         if state.index_now < 2:
             raise ValueError("restart_tstep requires at least two steps")
@@ -111,6 +115,11 @@ def _write_state(f, state, *, compact):
             f["initial_flux_width"] = [state.initial_flux_width]
     if compact and state.restart_tstep is not None:
         f["restart_tstep"] = [state.restart_tstep]
+    if compact and state.modes is not None:
+        f["jorex_modes"] = np.asarray(state.modes, dtype=integer)
+    if compact and state.regions is not None:
+        f["jorex_regions"] = state.regions.T
+        f["jorex_boundary_regions"] = state.boundary_regions.T
     f["x"] = state.x[:, None, :, :].T
     for name in ("vertex", "index"):
         f[name] = np.asarray(getattr(state, name), dtype=integer).T + 1
@@ -128,7 +137,7 @@ def compare_step(
 ) -> dict[str, float]:
     """Check the mesh, metadata, values, increments and optionally B1.
 
-    b1_rtol tests the unaligned n=1 magnetic field norm.
+    b1_rtol tests the unaligned first nonzero stored magnetic mode.
     """
     if not np.isfinite(atol) or atol < 0:
         raise ValueError("atol must be finite and nonnegative")
@@ -140,7 +149,9 @@ def compare_step(
         a, b = getattr(actual, name), getattr(expected, name)
         if a != b:
             raise ValueError(f"{name}: got {a}, expected {b}")
-    for name in (*_MESH, "fprof_eq"):
+    if actual.mode_numbers != expected.mode_numbers:
+        raise ValueError("Physical modes disagree")
+    for name in (*_MESH, "fprof_eq", "regions", "boundary_regions"):
         if not np.array_equal(getattr(actual, name), getattr(expected, name)):
             raise ValueError(f"Mesh mismatch in {name}")
     with np.errstate(over="ignore"):
@@ -163,7 +174,7 @@ def compare_step(
         norms = first_harmonic_norms(actual, expected)
         if norms.relative > b1_rtol:
             raise AssertionError(
-                f"n=1 magnetic field relative error {norms.relative:.17g} exceeds b1_rtol={b1_rtol:.17g} "
+                f"n={actual.mode_numbers[1]} magnetic field relative error {norms.relative:.17g} exceeds b1_rtol={b1_rtol:.17g} "
                 f"(absolute error {norms.absolute:.17g})"
             )
         maxima.update(b1_absolute=norms.absolute, b1_relative=norms.relative)

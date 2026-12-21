@@ -15,12 +15,15 @@ def boundary_nodes(state):
     grids/mod_boundary.f90 assigns a boundary index on first encounter,
     scanning the four directed sides of each element. Node storage order
     need not follow the limiter, particularly on a rectangular grid.
+    For a tagged mesh, traverse physical edges across all regions together.
     """
     nodes = {}
     wall = state.boundary != 0
-    for vertices in state.vertex:
+    for cell, vertices in enumerate(state.vertex):
         for i, a in enumerate(vertices):
             b = vertices[(i + 1) % 4]
+            if state.boundary_regions is not None and not state.boundary_regions[cell, i]:
+                continue
             if wall[a] and wall[b]:
                 nodes[a] = nodes[b] = None
     if not nodes or len(nodes) != np.count_nonzero(wall):
@@ -42,12 +45,12 @@ def _read_table(path):
 
 @dataclass(frozen=True, eq=False)
 class RMP:
-    """Boundary flux values and physical derivatives for consecutive modes.
+    """Boundary flux values and physical derivatives for consecutive stored pairs.
 
     Each cosine and sine array has shape (modes, boundary nodes, 3) with
     columns (psi, dpsi/dR, dpsi/dZ) in boundary_nodes order. One mode can
     omit the first dimension. first_mode=1 drives the first Fourier pair,
-    whose physical toroidal mode number is n_period.
+    whose physical toroidal mode number is state.mode_numbers[1].
 
     The default sigmoid runs from zero to exactly one over ramp_up_time.
     The 'linear' ramp has constant slope. The 'jorek' option reproduces

@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .compensated import determinant, rounded
-from .flux import _axis_flux, _boundary_flux_device, limiter_edges
+from .flux import _axis_flux, _boundary_flux_device, _diverted_locations, flux_search
 from .fourier import Spectrum, synthesize, validate_spectrum
 from .restart import Restart
 
@@ -178,16 +178,16 @@ def _quadrature():
 
 
 @lru_cache(maxsize=32)
-def _plane_basis(n_tor=3, n_plane=4, n_period=1):
+def _plane_basis(n_tor=3, n_plane=4, n_period=1, modes=None):
     """Tabulate a mean and real cosine/sine pairs over one toroidal period."""
-    validate_spectrum(n_tor, n_plane, n_period)
+    numbers = validate_spectrum(n_tor, n_plane, n_period, modes)
     if (n_tor, n_plane, n_period) != (3, 4, 1):
-        modes = np.arange(1, n_tor // 2 + 1)[:, None]
-        phase = (2 * np.pi / n_plane) * modes * np.arange(n_plane)
+        k = np.asarray(numbers[1:])[:, None]
+        phase = (2 * np.pi / n_plane) * (k // n_period) * np.arange(n_plane)
         hz = np.ones((n_tor, n_plane))
         hp = np.zeros_like(hz)
         hz[1::2], hz[2::2] = np.cos(phase), np.sin(phase)
-        hp[1::2], hp[2::2] = -(modes * n_period) * hz[2::2], (modes * n_period) * hz[1::2]
+        hp[1::2], hp[2::2] = -k * hz[2::2], k * hz[1::2]
         return hz, hp
     angle = math.pi * np.arange(4) / 2
     c = np.array([math.cos(a) for a in angle], dtype=np.float64)
@@ -248,19 +248,19 @@ def _current_device(r, psi, axis, boundary):
     return ffprime - r * r * (derivative * attenuation + profile * d_attenuation)
 
 
-def _sample_planes(coeff, basis, n_plane, n_period, derivative=0):
+def _sample_planes(coeff, basis, n_plane, n_period, derivative=0, modes=None):
     slots = jnp.einsum("...qi,eihf->...eqfh", basis, coeff)
-    return synthesize(slots, n_plane, n_period, derivative=derivative).swapaxes(-1, -2)
+    return synthesize(slots, n_plane, n_period, derivative=derivative, modes=modes).swapaxes(-1, -2)
 
 
 def interpolate_planes_device(
-    values, x, vertex, size, boundary, *, second=False, n_plane=4, n_period=1
+    values, x, vertex, size, boundary, *, second=False, n_plane=4, n_period=1, modes=None
 ):
     """Pure-JAX point data in (element, ms*4+mt, plane, field) order."""
     n = vertex.shape[0]
     basis = jnp.asarray(_quadrature()[1])
     n_tor = values.shape[1]
-    hz_np, hp_np = _plane_basis(n_tor, n_plane, n_period)
+    hz_np, hp_np = _plane_basis(n_tor, n_plane, n_period, modes)
     hz = jnp.asarray(hz_np)
     hp = jnp.asarray(hp_np)
 
@@ -269,14 +269,19 @@ def interpolate_planes_device(
     rz_flat = rz_grid.reshape(n, 16, 2)
     psi_grid = values[vertex, 0, :, 0] * size
     edges = boundary[vertex] if boundary.ndim == 1 else boundary
-    bound, has_outer = _boundary_flux_device(psi_grid, edges)
-    if (n_tor, n_plane, n_period) == (3, 4, 1):
+    if edges.shape[1] == 3:
+        locations = _diverted_locations(psi_grid, rz_grid, edges)
+        axis, bound, has_outer = locations[0], locations[3], jnp.array(True)
+    else:
+        bound, has_outer = _boundary_flux_device(psi_grid, edges)
+        axis = None
+    if axis is None and (n_tor, n_plane, n_period) == (3, 4, 1):
         # Keep ordered arithmetic for the original four-plane captures.
         axis = _axis_flux_device(
             psi_grid.reshape(n, 16), rz_flat, jnp.asarray(_quadrature()[0]), basis
         )
         axis = jax.lax.cond(jnp.isfinite(axis), lambda: axis, lambda: _axis_flux(psi_grid, rz_grid))
-    else:
+    elif axis is None:
         axis = _axis_flux(psi_grid, rz_grid)
     valid_flux = jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
 
@@ -293,6 +298,8 @@ def interpolate_planes_device(
 
     if second:
         mode = (jnp.arange(n_tor) + 1) // 2 * n_period
+        if modes is not None:
+            mode = jnp.asarray(modes)[(jnp.arange(n_tor) + 1) // 2]
         hpp = -hz * (mode[:, None] ** 2)
         geom_names = ("g", "s", "t", "st", "ss", "tt")
         geom_basis = basis
@@ -319,39 +326,49 @@ def interpolate_planes_device(
         for idx, name in enumerate(field_names):
             out["eq_" + name] = eq_all[idx]
     else:
-        samples = _sample_planes(coeff, geom_basis, n_plane, n_period)
+        samples = _sample_planes(coeff, geom_basis, n_plane, n_period, modes=modes)
         for idx, name in enumerate(geom_names):
             out["eq_" + name] = samples[idx]
         if second:
             out["eq_p"], out["eq_sp"], out["eq_tp"] = _sample_planes(
-                coeff, basis[:3], n_plane, n_period, 1
+                coeff, basis[:3], n_plane, n_period, 1, modes=modes
             )
-            out["eq_pp"] = _sample_planes(coeff, basis[0], n_plane, n_period, 2)
+            out["eq_pp"] = _sample_planes(coeff, basis[0], n_plane, n_period, 2, modes=modes)
         else:
-            out["eq_p"] = _sample_planes(coeff, basis[0], n_plane, n_period, 1)
+            out["eq_p"] = _sample_planes(coeff, basis[0], n_plane, n_period, 1, modes=modes)
 
     out["xjac"] = determinant(out["x_s"], out["x_t"], out["y_s"], out["y_t"])
     return out, has_outer, valid_flux
 
 
-def ordered_inputs_device(values, x, vertex, size, boundary, *, n_plane=4, n_period=1):
+def ordered_inputs_device(values, x, vertex, size, boundary, *, n_plane=4, n_period=1, modes=None):
     """Pure-JAX fixed Model 199 transport coefficients and equilibrium current."""
     out, has_outer, valid_flux = interpolate_planes_device(
-        values, x, vertex, size, boundary, second=False, n_plane=n_plane, n_period=n_period
+        values,
+        x,
+        vertex,
+        size,
+        boundary,
+        second=False,
+        n_plane=n_plane,
+        n_period=n_period,
+        modes=modes,
     )
     out["current_source"] = _current_device(
         out["x_g"], out["eq_g"][:, :, 0, 0], out["psi_axis"], out["psi_bnd"]
     )
     out.update(_transport_device(out["eq_g"][..., 5]))
-    if (values.shape[1], n_period) != (3, 1):
-        out["spectrum"] = Spectrum(values.shape[1], n_period)
+    if (values.shape[1], n_period) != (3, 1) or modes is not None:
+        out["spectrum"] = Spectrum(values.shape[1], n_period, modes)
     return out, has_outer, valid_flux
 
 
-_jit_interpolate_planes = partial(jax.jit, static_argnames=("second", "n_plane", "n_period"))(
-    interpolate_planes_device
+_jit_interpolate_planes = partial(
+    jax.jit, static_argnames=("second", "n_plane", "n_period", "modes")
+)(interpolate_planes_device)
+_jit_ordered_inputs = jax.jit(
+    ordered_inputs_device, static_argnames=("n_plane", "n_period", "modes")
 )
-_jit_ordered_inputs = jax.jit(ordered_inputs_device, static_argnames=("n_plane", "n_period"))
 
 
 def interpolate_planes(state: Restart, *, second=False) -> dict[str, np.ndarray]:
@@ -361,16 +378,17 @@ def interpolate_planes(state: Restart, *, second=False) -> dict[str, np.ndarray]
     Model 199 current profile samples the first plane including perturbations.
     Model 710 optionally needs the Hessian for the curl of the magnetic field.
     """
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     out, has_outer, valid_flux = _jit_interpolate_planes(
         state.values,
         state.x,
         state.vertex,
         state.size,
-        limiter_edges(state),
+        flux_search(state),
         second=second,
         n_plane=state.n_plane,
         n_period=state.n_period,
+        modes=state.modes,
     )
     has_outer_val, valid_flux_val = jax.device_get((has_outer, valid_flux))
     if not bool(has_outer_val):
@@ -384,15 +402,16 @@ def ordered_inputs(state: Restart) -> dict[str, np.ndarray]:
     """Prepare the fixed model 199 transport coefficients and equilibrium current."""
     if state.model != 199:
         raise ValueError("Expected model 199")
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     out, has_outer, valid_flux = _jit_ordered_inputs(
         state.values,
         state.x,
         state.vertex,
         state.size,
-        limiter_edges(state),
+        flux_search(state),
         n_plane=state.n_plane,
         n_period=state.n_period,
+        modes=state.modes,
     )
     has_outer_val, valid_flux_val = jax.device_get((has_outer, valid_flux))
     if not bool(has_outer_val):
@@ -412,16 +431,18 @@ def _surface_tree(coeff, center, axis_flux, width):
     return cKDTree(offset * (rho / np.maximum(1.0e-20, np.linalg.norm(offset, axis=1)))[:, None])
 
 
-def _intersections(coeff, tree, center, direction, fraction, width):
+def _intersections(coeff, tree, center, direction, fraction, width, *, outward=False):
     """Intersect radial rays with the bicubic isoflux curves.
 
     Newton's equations in (s,t) fix flux and the displacement perpendicular
     to the ray. Trying adjacent elements handles roots at a seam without
-    extrapolating an element polynomial beyond its domain.
+    extrapolating an element polynomial beyond its domain. With outward=True,
+    keep only intersections where flux increases along the ray and select the
+    innermost crossing, excluding disconnected private-flux branches.
     """
     target = fraction[:, None] * direction
     normal = direction[:, ::-1] * np.array([-1.0, 1.0])
-    _, candidates = tree.query(target, k=min(len(coeff), 12))
+    _, candidates = tree.query(target, k=min(len(coeff), 24 if outward else 12))
     candidates = candidates.reshape(len(target), -1)
     nc = candidates.shape[1]
     patches = coeff[candidates.ravel()]
@@ -435,8 +456,17 @@ def _intersections(coeff, tree, center, direction, fraction, width):
         error = value[:, 2] - psi
         offset = ((value[:, :2] - center) * side).sum(axis=1)
         along = ((value[:, :2] - center) * ray).sum(axis=1)
-        residual = np.where(along > 0, np.hypot(error / width, offset), np.inf).reshape(-1, nc)
-        if iteration == 15 or np.all(residual.min(axis=1) < 1.0e-12):
+        valid = along > 0
+        if outward:
+            rs, zs, ps = ds.T
+            rt, zt, pt = dt.T
+            jac = rs * zt - rt * zs
+            radial = ((ps * zt - pt * zs) * ray[:, 0] + (pt * rs - ps * rt) * ray[:, 1]) / np.where(
+                jac > 0, jac, 1.0
+            )
+            valid = valid & (jac > 0) & (radial > 0)
+        residual = np.where(valid, np.hypot(error / width, offset), np.inf).reshape(-1, nc)
+        if iteration == 15 or (not outward and np.all(residual.min(axis=1) < 1.0e-12)):
             break
         us = (ds[:, :2] * side).sum(axis=1)
         ut = (dt[:, :2] * side).sum(axis=1)
@@ -446,5 +476,9 @@ def _intersections(coeff, tree, center, direction, fraction, width):
         point = np.clip(point + np.clip(delta, -0.5, 0.5), 0.0, 1.0)
     if np.any(residual.min(axis=1) > 1.0e-8):
         raise ValueError("Could not find closed flux surfaces on all rays")
-    take = np.arange(len(target)) * nc + np.argmin(residual, axis=1)
+    if outward:
+        choice = np.argmin(np.where(residual < 1.0e-8, along.reshape(-1, nc), np.inf), axis=1)
+    else:
+        choice = np.argmin(residual, axis=1)
+    take = np.arange(len(target)) * nc + choice
     return data[:, take], candidates.ravel()[take], point[take]

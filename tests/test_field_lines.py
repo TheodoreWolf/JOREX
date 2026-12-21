@@ -6,7 +6,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jorex import load_namelist, load_restart, sample_fields, trace_field_lines, write_vtk
+from jorex import (
+    BoundaryRegion,
+    CellRegion,
+    diverted_equilibrium,
+    initial_state,
+    load_namelist,
+    load_restart,
+    sample_fields,
+    trace_field_lines,
+    write_field_lines,
+    write_vtk,
+)
 from jorex.diagnostics.field_lines import _sample
 from jorex.io.vtk import _poloidal_grid
 
@@ -82,7 +93,8 @@ def test_volume_against_jorek(tmp_path, folder):
     out = tmp_path / "torus.vtk"
     write_vtk(out, state, planes=12, f0=f0)
     data = out.read_bytes()
-    elements, uv, triangles, quads = _poloidal_grid(state, 2)
+    elements, uv, triangles, quads, regions = _poloidal_grid(state, 2)
+    assert regions is None
     centres = np.flatnonzero((uv == 0.5).all(axis=1))
     np.testing.assert_array_equal(elements[centres], np.arange(len(state.vertex)))
     total = 12 * len(elements)
@@ -111,6 +123,31 @@ def test_volume_against_jorek(tmp_path, folder):
         assert np.all(np.diff(np.sort(group[:, :, 1:], axis=-1), axis=-1) > 0)
     with pytest.raises(FileExistsError):
         write_vtk(out, state, planes=12, f0=f0)
+
+
+def test_diverted_vtk_labels(tmp_path):
+    eq = diverted_equilibrium(6, 16, 2, 2, 4, xcase=3, n_wall=1)
+    state = initial_state(eq, tstep=1e-4, seeds={}, n_tor=1)
+    grid = tmp_path / "diverted.vtk"
+    write_vtk(grid, state, planes=3, subdivisions=2, f0=eq.profiles.f0)
+    n = 3 * 4 * len(state.vertex)
+    data = grid.read_bytes()
+    labels = _read_array(data, b"SCALARS cell_region int\nLOOKUP_TABLE default\n", (n,), ">i4")
+    types = _read_array(data, f"CELL_TYPES {n}\n".encode(), (n,), ">i4")
+    assert np.all(labels[types == 13] == CellRegion.CORE)
+    np.testing.assert_array_equal(np.bincount(labels), 12 * np.bincount(state.regions))
+    hex_labels = labels[types == 12].reshape(3, -1)
+    np.testing.assert_array_equal(hex_labels, np.tile(hex_labels[0], (3, 1)))
+
+    lines = trace_field_lines(state, [(10.5, 0), (11.0, 0)], f0=eq.profiles.f0, periods=8)
+    path = tmp_path / "targets.vtk"
+    write_field_lines(path, lines)
+    labels = _read_array(
+        path.read_bytes(), b"SCALARS hit_region int\nLOOKUP_TABLE default\n", (2,), ">i4"
+    )
+    np.testing.assert_array_equal(
+        labels, [BoundaryRegion.INTERIOR, BoundaryRegion.LOWER_OUTER_TARGET]
+    )
 
 
 def test_slice_and_arguments(tmp_path):

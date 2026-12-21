@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...core.compensated import determinant, rounded, two_product
-from ...core.flux import limiter_edges
+from ...core.flux import flux_search
 from ...core.fourier import Spectrum, validate_spectrum
 from ...core.ordered_inputs import _interpolate_device, _sample_planes, interpolate_planes_device
 from ...core.restart import Restart
@@ -55,12 +55,14 @@ class CircularProfile(Enum):
 
 
 @lru_cache(maxsize=32)
-def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
+def _table(profile=CircularProfile.KINK, ff_coef6=1.0, *, diverted=False):
     """Integrate (F²)' = 2FF' on normalized flux and impose F(1) = F0.
 
     The denormalized edge perturbation uses FF_coef(9) = 1. Apply the
     midpoint test in mod_F_profile, including its retries before the first
     accepted sample. JOREK extrapolates to zero from the first two samples.
+    On diverted grids integrate continuously across the separatrix up to
+    normalized flux 2 instead of clamping F to F0 in the SOL.
     """
 
     if isinstance(profile, EquilibriumProfiles) and profile.fprofile is not None:
@@ -75,18 +77,23 @@ def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
         cosh = math.cosh(s - 10.0)
         return -(2.0 * (1.0 + profile.slope * s) + ff_coef6 / (cosh * cosh) / 2.0)
 
+    limit = 2.0 if diverted else 1.0
     x, f2 = [], []
     flux, value = 0.0, profile.f0**2
+    value_at_one = value
     step = 1e-6
     last = derivative(flux)
     reference = max(abs(last - derivative(1.0)), 1e-3)
-    while flux < 1:
+    if diverted:
+        reference = max(reference, abs(derivative(limit) - derivative(1.0)))
+    while flux < limit:
+        target = 1.0 if flux < 1.0 else limit
         edge = flux + step
-        if edge > 1:
-            edge, step = 1.0, 1.0 - flux
+        if edge > target:
+            edge, step = target, target - flux
         current = derivative(edge)
         ff = derivative(edge - 0.5 * step)
-        if edge < 1:
+        if edge < target:
             error = abs(ff - (current + last) / 2) / reference
             if error > 0.005 and step / 2 >= 1e-7:
                 step /= 2
@@ -96,29 +103,35 @@ def _table(profile=CircularProfile.KINK, ff_coef6=1.0):
                 continue
         flux, last = edge, current
         value += 2 * ff * step
+        if flux == 1.0:
+            value_at_one = value
+            if diverted:
+                step = 1e-6
         x.append(flux)
         f2.append(value)
     x = np.array(x)
-    square = np.array(f2) + (profile.f0**2 - value)
+    square = np.array(f2) + (profile.f0**2 - value_at_one)
     if not np.all(np.isfinite(square) & (square > 0)):
         raise ValueError("The integrated F profile must have positive finite F²")
     f = np.sqrt(square)
-    grid = 1.5 * np.arange(300) / 299
+    grid = (2.0 * np.arange(400) / 399) if diverted else (1.5 * np.arange(300) / 299)
     j = np.searchsorted(x, grid, side="right").clip(1, len(x) - 1)
     weight = (x[j] - grid) / (x[j] - x[j - 1])
-    y = np.where(grid > 1, f[-1], f[j] + (f[j - 1] - f[j]) * weight)
+    y = f[j] + (f[j - 1] - f[j]) * weight
+    if not diverted:
+        y = np.where(grid > 1, f[-1], y)
     return grid, y, _derivative(grid, y)
 
 
 @lru_cache(maxsize=32)
-def _table_device_for(profile, ff_coef6, device):
-    return jax.device_put(_table(profile, ff_coef6))
+def _table_device_for(profile, ff_coef6, diverted, device):
+    return jax.device_put(_table(profile, ff_coef6, diverted=diverted))
 
 
-def _table_device(profile=CircularProfile.KINK, ff_coef6=1.0):
+def _table_device(profile=CircularProfile.KINK, ff_coef6=1.0, *, diverted=False):
     """Cached device copy of the integrated F(psi_N) table."""
     target = jax.config.jax_default_device or jax.devices()[0]
-    return _table_device_for(profile, ff_coef6, target)
+    return _table_device_for(profile, ff_coef6, diverted, target)
 
 
 def _profile_device(norm, width, grid, y, dy, f0):
@@ -197,9 +210,10 @@ def current_source(
     *,
     profile=CircularProfile.KINK,
     ff_coef6=1.0,
+    diverted=False,
 ):
     """Evaluate the equilibrium current in (R,Z,phi) order, with Jp scaled by R."""
-    grid, y, dy = _table(profile, ff_coef6)
+    grid, y, dy = _table(profile, ff_coef6, diverted=diverted)
     return np.asarray(
         _current_drive(
             jnp.asarray(r),
@@ -302,11 +316,20 @@ def kink_inputs_device(
     keep_current=True,
     n_plane=4,
     n_period=1,
+    modes=None,
 ):
     """Pure-JAX point values, spatial derivatives, basis functions and frozen drive."""
     n_tor = values.shape[1]
     g, has_outer, valid_flux = interpolate_planes_device(
-        values, x, vertex, size, boundary, second=second, n_plane=n_plane, n_period=n_period
+        values,
+        x,
+        vertex,
+        size,
+        boundary,
+        second=second,
+        n_plane=n_plane,
+        n_period=n_period,
+        modes=modes,
     )
     r, jac = g["x_g"], g["xjac"]
     valid_geom = jnp.all(r > 0) & jnp.all(jac > 0)
@@ -384,14 +407,14 @@ def kink_inputs_device(
             )
     legacy = (n_tor, n_plane, n_period) == (3, 4, 1)
     if not legacy:
-        data["spectrum"] = Spectrum(n_tor, n_period)
+        data["spectrum"] = Spectrum(n_tor, n_period, modes)
     if history:
         coeff = deltas[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, n_tor, values.shape[-1])
         coeff = coeff * size_flat[:, :, None, None]
         data["previous"] = (
             _interpolate_device(coeff, g["H"], g["HZ"])
             if legacy
-            else _sample_planes(coeff, g["H"], n_plane, n_period)
+            else _sample_planes(coeff, g["H"], n_plane, n_period, modes=modes)
         )
     if second:
         keys = ("ss", "st", "tt")
@@ -430,6 +453,7 @@ _jit_kink_inputs = partial(
         "keep_current",
         "n_plane",
         "n_period",
+        "modes",
     ),
 )(kink_inputs_device)
 
@@ -447,11 +471,11 @@ def kink_inputs(
     """Prepare point values, spatial derivatives, basis functions and frozen drive."""
     if not state.full_mhd or state.fprof_eq is None:
         raise ValueError("Model 710 requires Fprof_eq")
-    validate_spectrum(state.n_tor, state.n_plane, state.n_period)
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     initial = state.initial_flux_width
     if initial is None and state.index_now != 0:
         raise ValueError("Missing initial flux width")
-    grid, y, dy = _table(profile, ff_coef6)
+    grid, y, dy = _table(profile, ff_coef6, diverted=state.regions is not None)
     data, init_out, has_outer, valid_flux, valid_geom = _jit_kink_inputs(
         state.values,
         state.deltas,
@@ -459,7 +483,7 @@ def kink_inputs(
         state.fprof_eq,
         state.vertex,
         state.size,
-        limiter_edges(state),
+        flux_search(state),
         jnp.float64(0.0 if initial is None else initial),
         grid,
         y,
@@ -474,6 +498,7 @@ def kink_inputs(
         keep_current=keep_current,
         n_plane=state.n_plane,
         n_period=state.n_period,
+        modes=state.modes,
     )
     has_outer_val, valid_flux_val, valid_geom_val, init_val = jax.device_get(
         (has_outer, valid_flux, valid_geom, init_out)

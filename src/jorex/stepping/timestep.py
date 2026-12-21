@@ -56,6 +56,7 @@ def _reduced_batch(
     n_plane,
     n_period,
     bootstrap_table=None,
+    modes=None,
 ):
     return jax.vmap(
         lambda v, d, coords, sz: reduced_element_system(
@@ -71,11 +72,14 @@ def _reduced_batch(
             bootstrap_table=bootstrap_table,
             n_plane=n_plane,
             n_period=n_period,
+            modes=modes,
         )
     )(values, deltas, x, size)
 
 
-_jit_reduced_batch = partial(jax.jit, static_argnames=("n_plane", "n_period"))(_reduced_batch)
+_jit_reduced_batch = partial(jax.jit, static_argnames=("n_plane", "n_period", "modes"))(
+    _reduced_batch
+)
 
 
 def _reduced_batches(state, physics, dt_prev, batch_size):
@@ -109,6 +113,7 @@ def _reduced_batches(state, physics, dt_prev, batch_size):
             state.n_plane,
             state.n_period,
             bootstrap_table,
+            modes=state.modes,
         )
         count = min(batch_size, ne - start)
         yield start, a[:count], b[:count]
@@ -156,7 +161,9 @@ def _step_system(
             )
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
             x_dev, vertex_dev, size_dev, edges_dev, fprof_dev = _get_device_mesh(state, edges)
-            grid, y, dy = _table_device(physics.profile, physics.ff_coef6)
+            grid, y, dy = _table_device(
+                physics.profile, physics.ff_coef6, diverted=state.regions is not None
+            )
             blocks, rhs, valid_elem, has_outer, valid_flux, valid_geom, init_out = (
                 _jit_assemble_710(
                     state.values,
@@ -182,6 +189,7 @@ def _step_system(
                     linear_stride=state.n_tor if linear_run else 0,
                     n_plane=state.n_plane,
                     n_period=state.n_period,
+                    modes=state.modes,
                 )
             )
             has_outer_v, valid_flux_v, valid_geom_v, valid_elem_v, init_val = jax.device_get(
@@ -242,6 +250,7 @@ def _step_system(
                 n_tor=state.n_tor,
                 n_plane=state.n_plane,
                 n_period=state.n_period,
+                modes=state.modes,
                 batch_size=int(batch_size),
             )
             has_outer_v, valid_flux_v, valid_elem_v = jax.device_get(

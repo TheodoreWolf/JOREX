@@ -204,7 +204,7 @@ def test_prescribed_toroidal_field_validation(tmp_path):
     (tmp_path / "f.dat").write_text("0.1 4.5\n0.9 4.1\n")
     with pytest.raises(ValueError, match="span normalized"):
         load_namelist(path, 710)
-    with pytest.raises(ValueError, match="cannot evolve"):
+    with pytest.raises(ValueError, match="span normalized"):
         load_namelist(path, 303)
     (tmp_path / "f.dat").write_text("0 4.5\n1 4.1\n")
     with pytest.raises(ValueError, match="either"):

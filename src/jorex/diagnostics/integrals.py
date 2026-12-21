@@ -3,7 +3,8 @@
 import numpy as np
 
 from ..core.elements import gauss4
-from ..core.flux import _flux_locations, limiter_edges
+from ..core.flux import _flux_locations, flux_search
+from ..core.mesh import CellRegion
 from ..core.ordered_inputs import _plane_basis, _quadrature
 from ..physics.two_temperature import _MU_ZERO
 
@@ -34,7 +35,7 @@ def _samples(state):
     """Use the same 4x4 rule on each plane as mod_integrals3D.f90."""
     basis = _quadrature()[1]
     w = np.asarray(gauss4()[1])
-    plane = _plane_basis(state.n_tor, state.n_plane, state.n_period)[0]
+    plane = _plane_basis(state.n_tor, state.n_plane, state.n_period, state.modes)[0]
     fields = len(state.fields)
     # Bound temporary storage even on a many-plane production mesh.
     chunk = max(1, 8192 // state.n_plane)
@@ -65,13 +66,13 @@ def _samples(state):
             current = _full_current(r, geometry, d)[:, None]
         else:
             current = values[2]
-        yield r[:, None], z[:, None], area[:, None], values, dr, dz, current
+        yield start, r[:, None], z[:, None], area[:, None], values, dr, dz, current
 
 
 def volume_integrals(
     state, *, f0, central_density=1.0, r_geo=10.0, gamma=5.0 / 3.0, flux_state=None
 ):
-    """JOREK integral histories for an unrefined grid inside a single limiter.
+    """JOREK integral histories for an unrefined fixed-wall grid.
 
     Particle counts are in particles, energies in joules and current in A.
     Wmag_tot uses the poloidal flux gradient. JOREK's reduced-flow integrals
@@ -82,7 +83,7 @@ def volume_integrals(
     # fields together. During an advance the flux surface is one step older.
     equilibrium = state if flux_state is None else flux_state
     vertex = equilibrium.vertex
-    edges = limiter_edges(equilibrium)
+    edges = flux_search(equilibrium)
     psi = equilibrium.values[vertex, 0, :, 0] * equilibrium.size
     rz = equilibrium.x[vertex] * equilibrium.size[..., None]
     axis, ra, za, bnd, rb, zb = np.asarray(_flux_locations(psi, rz, edges))
@@ -95,7 +96,7 @@ def volume_integrals(
 
     layout = state.layout
     full = layout.full_mhd
-    for r, z, area, v, dr, dz, current in _samples(state):
+    for start, r, z, area, v, dr, dz, current in _samples(state):
         psi = v[0]
         rho = v[layout.rho]
         if layout.two_temperature:
@@ -103,6 +104,12 @@ def volume_integrals(
         else:
             ti = te = 0.5 * v[layout.ti]
         inside = psi.mean(axis=1, keepdims=True) <= bnd if full else psi <= bnd
+        if state.regions is not None:
+            # Private contours also have ψ < ψ_sep but no connection to
+            # the core. Keep their contribution to whole-domain totals.
+            regions = state.regions[start : start + len(area) // 16]
+            private = np.isin(regions, (CellRegion.LOWER_PRIVATE, CellRegion.UPPER_PRIVATE))
+            inside &= ~np.repeat(private, 16)[:, None]
         dv = 2 * np.pi * r * area / state.n_plane
         dmag = dv * (dr[0] ** 2 + dz[0] ** 2) / (2 * _MU_ZERO * r**2)
         dpart = dv * rho * central_density * 1e20

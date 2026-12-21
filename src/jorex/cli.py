@@ -93,6 +93,9 @@ def _build_parser():
     startup.add_argument("--n-plane", type=int)
     startup.add_argument("--n-period", type=int)
     startup.add_argument(
+        "--modes", type=int, nargs="+", help="Physical toroidal modes in order, including 0"
+    )
+    startup.add_argument(
         "--amplitudes",
         type=float,
         nargs="+",
@@ -204,7 +207,7 @@ def _build_parser():
     parser.add_argument(
         "--b1-rtol",
         type=float,
-        help="Also require this relative error bound on the unaligned n=1 magnetic field",
+        help="Also bound the unaligned magnetic error of the first nonzero stored mode",
     )
     parser.add_argument(
         "--mesh-atol", type=float, help="Absolute coordinate tolerance for matching mesh nodes"
@@ -220,6 +223,18 @@ def _build_parser():
         type=int,
         metavar="N",
         help="Use nested dissection with target leaves of N field-block rows",
+    )
+    parser.add_argument(
+        "--subdomain-size",
+        type=int,
+        metavar="N",
+        help="Use restricted additive Schwarz with at most N core field-block rows per patch",
+    )
+    parser.add_argument(
+        "--subdomain-overlap",
+        type=int,
+        metavar="N",
+        help="Maximum additional rows per patch (default matches --subdomain-size)",
     )
     parser.add_argument(
         "--krylov",
@@ -327,6 +342,7 @@ def _load_initial_state(parser, args):
             args.n_tor,
             args.n_plane,
             args.n_period,
+            args.modes,
             args.amplitudes,
             args.seed,
             args.random_seed,
@@ -358,6 +374,7 @@ def _load_initial_state(parser, args):
                 n_tor=args.n_tor,
                 n_plane=args.n_plane,
                 n_period=args.n_period,
+                modes=args.modes,
                 amplitudes=args.amplitudes,
                 seeds=dict(args.seed) if args.seed else None,
                 random_seed=args.random_seed,
@@ -411,7 +428,9 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
     ):
         if getattr(args, key) is None:
             setattr(args, key, getattr(config, key, default))
-    if args.steps < 1 or (args.reference and len(args.reference) != args.steps):
+    if (args.steps < 1 and not args.equilibrium_only) or (
+        args.reference and len(args.reference) != args.steps
+    ):
         parser.error("Use a positive step count and one reference per step when comparing")
     if args.tstep and (
         len(args.tstep) not in (1, args.steps)
@@ -449,6 +468,12 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
         if args.dissection_leaf_size is not None:
             families = (families or ModeFamilies.default(state.n_tor)).with_dissection(
                 args.dissection_leaf_size
+            )
+        if args.subdomain_overlap is not None and args.subdomain_size is None:
+            parser.error("--subdomain-overlap requires --subdomain-size")
+        if args.subdomain_size is not None:
+            families = (families or ModeFamilies.default(state.n_tor)).with_subdomains(
+                args.subdomain_size, args.subdomain_overlap
             )
         validate_krylov(args.krylov, families)
     except ValueError as exc:

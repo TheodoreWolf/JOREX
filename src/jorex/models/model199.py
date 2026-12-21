@@ -61,6 +61,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "two_temperature",
     "neoclassical",
     "modular",
+    "nu_phi_source",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -201,6 +202,8 @@ class ReducedMHD:
     neoclassical: Neoclassical | None = None
     bootstrap: Bootstrap | None = None
     modular: ModularTransport | None = None
+    # Relax the poloidal flow toward equilibrium.potential / F0.
+    nu_phi_source: float = 0.0
 
     @property
     def layout(self) -> FieldLayout:
@@ -240,6 +243,11 @@ class ReducedMHD:
     def __post_init__(self):
         if self.equilibrium is not None and not isinstance(self.equilibrium, EquilibriumProfiles):
             raise TypeError("Expected equilibrium profiles")
+        if self.equilibrium is not None and self.equilibrium.potential is not None:
+            if not _is_jax_value(self.f0) and self.f0 == 0:
+                raise ValueError("A potential profile requires nonzero F0")
+        elif not _is_jax_value(self.nu_phi_source) and self.nu_phi_source:
+            raise ValueError("nu_phi_source requires a potential profile")
         if self.bootstrap is not None:
             if not isinstance(self.bootstrap, Bootstrap):
                 raise TypeError("Expected bootstrap parameters")
@@ -331,6 +339,7 @@ class ReducedMHD:
             "d_perp",
             "zk_par",
             "zk_perp",
+            "nu_phi_source",
         ):
             val = getattr(self, name)
             if not _is_jax_value(val) and val < 0:
@@ -383,22 +392,23 @@ class Profiles(NamedTuple):
     parallel: _ParallelPoint | None = None
     species: _SpeciesPoint | None = None
     modular: ModularPoint | None = None
+    # Relaxation rate and the two element derivatives of the target u.
+    potential: tuple[float, float, float] | None = None
 
 
 _ZERO_PROFILES = Profiles()
 
 
-def _quadrature(x, size, n_tor, n_plane, n_period):
+def _quadrature(x, size, n_tor, n_plane, n_period, modes=None):
     """Test functions and geometry, flattened in (s, t, plane) order."""
     if x.shape != (4, 4, 2) or size.shape != (4, 4):
         raise ValueError("Expected x (4, 4, 2) and size (4, 4)")
-    if n_plane < n_tor or n_period < 1:
-        raise ValueError("Require n_plane >= n_tor and n_period >= 1")
+    validate_spectrum(n_tor, n_plane, n_period, modes)
     points, weights = gauss4()
     h = jax.vmap(cubic_basis)(jnp.repeat(points, 4), jnp.tile(points, 4))
     rz = jax.vmap(lambda b: interpolate(x[:, None], size, b)[:3, 0])(h)
     phi = 2 * jnp.pi * jnp.arange(n_plane) / n_plane / n_period
-    fourier = jax.vmap(lambda p: fourier_basis(p, n_tor, n_period))(phi)
+    fourier = jax.vmap(lambda p: fourier_basis(p, n_tor, n_period, modes=modes))(phi)
     # Channels are value, d/ds, d/dt, d/dphi. The last channel uses H, dHZ.
     poloidal = h[:, [0, 1, 2, 0]] * size
     toroidal = fourier[:, [0, 0, 0, 1]]
@@ -542,6 +552,13 @@ def _point_system(change, state, previous, rz, p, profiles):
         - v * p.f0 / radius * dp[j] * jac
         + r2 * (vs * pt - vt * ps)
     )
+    if profiles.potential is not None:
+        # Adapt the Model 183 relaxation to u = Phi/F0. The poloidal
+        # inertia has a minus sign. Freeze the target, varying u and rho.
+        rate, target_s, target_t = profiles.potential
+        target_r, target_z = gradient(target_s, target_t)
+        slip = vr * (dr[u] - target_r) + vz * (dz[u] - target_z)
+        momentum += rate * radius**3 * value[rho] * slip * jac
     current = -(dot_grad(psi) + v * value[j]) / radius * jac
     vorticity = -(dot_grad(u) + v * value[w]) * radius * jac
     density = (
@@ -808,7 +825,9 @@ def _element_from_quad(test, rz, weights, values, deltas, params, profiles, n_pl
     return matrix.reshape(rhs.size, rhs.size), rhs
 
 
-def _element(values, deltas, x, size, params, profiles, n_plane, n_period, *, linearize):
+def _element(
+    values, deltas, x, size, params, profiles, n_plane, n_period, *, modes=None, linearize
+):
     if values.ndim != 4 or values.shape[0] != 4 or values.shape[2:] != (4, 6):
         raise ValueError("Expected values (4, harmonics, 4, 6)")
     if deltas.shape != values.shape:
@@ -816,7 +835,7 @@ def _element(values, deltas, x, size, params, profiles, n_plane, n_period, *, li
     if values.dtype != jnp.float64 or deltas.dtype != jnp.float64:
         raise TypeError("Model 199 requires float64 coefficients")
     n_tor = values.shape[1]
-    test, rz, weights = _quadrature(x, size, n_tor, n_plane, n_period)
+    test, rz, weights = _quadrature(x, size, n_tor, n_plane, n_period, modes)
     return _element_from_quad(
         test, rz, weights, values, deltas, params, profiles, n_plane, linearize=linearize
     )
@@ -916,7 +935,7 @@ def _plane_system(h, rz, weights, state, previous, params, profiles):
     return matrix(0, 0), matrix(0, 1), matrix(1, 0), matrix(1, 1), load(0), load(1)
 
 
-def _toroidal_stress(h, rz, weights, values, n_plane, n_period):
+def _toroidal_stress(h, rz, weights, values, n_plane, n_period, modes):
     """Gradient of u and of its second phi derivative at quadrature points."""
     (_, _), (rs, zs), (rt, zt) = rz[:, :3].transpose(1, 2, 0)
     jac = rs * zt - rt * zs
@@ -929,11 +948,11 @@ def _toroidal_stress(h, rz, weights, values, n_plane, n_period):
     )
     u = values[..., 1].transpose(0, 2, 1).reshape(16, -1)
     coeff = grad @ u
-    pp = synthesize(coeff, n_plane, n_period, derivative=2)
+    pp = synthesize(coeff, n_plane, n_period, modes=modes, derivative=2)
     return (
         (pp[:, 0], pp[:, 1]),
         grad,
-        synthesize(coeff, n_plane, n_period),
+        synthesize(coeff, n_plane, n_period, modes=modes),
         weights * jac * rz[:, 0, 0],
     )
 
@@ -965,6 +984,7 @@ def reduced_element_system(
     bootstrap_table=None,
     n_plane=4,
     n_period=1,
+    modes=None,
 ):
     """Assemble one reduced MHD element, optionally including parallel flow."""
     flow = physics.parallel
@@ -977,7 +997,7 @@ def reduced_element_system(
     if values.dtype != jnp.float64 or deltas.dtype != jnp.float64:
         raise TypeError("Model 199 requires float64 coefficients")
     n_tor = values.shape[1]
-    validate_spectrum(n_tor, n_plane, n_period)
+    validate_spectrum(n_tor, n_plane, n_period, modes)
     points, w = gauss4()
     weights = jnp.outer(w, w).ravel()
     h = jax.vmap(cubic_basis)(jnp.repeat(points, 4), jnp.tile(points, 4))
@@ -990,8 +1010,8 @@ def reduced_element_system(
     def sample(a):
         coeff = a.transpose(0, 2, 3, 1).reshape(16, nf, n_tor)
         slots = jnp.einsum("qci,ifh->qcfh", poloidal_basis, coeff)
-        poloidal = synthesize(slots, n_plane, n_period)
-        phi = synthesize(slots[:, :1], n_plane, n_period, derivative=1)
+        poloidal = synthesize(slots, n_plane, n_period, modes=modes)
+        phi = synthesize(slots[:, :1], n_plane, n_period, modes=modes, derivative=1)
         return jnp.concatenate((poloidal, phi), axis=1).transpose(0, 3, 1, 2)
 
     state, previous = sample(values), sample(deltas)
@@ -1041,7 +1061,7 @@ def reduced_element_system(
         )
         if physics.modular is not None:
             if not physics.modular.visco_old_setup:
-                stress = _toroidal_stress(h, rz, weights, values, n_plane, n_period)
+                stress = _toroidal_stress(h, rz, weights, values, n_plane, n_period, modes)
             coeff, modular = modular_coefficients(
                 fields,
                 density,
@@ -1102,6 +1122,15 @@ def reduced_element_system(
         zk_par=zk_par,
         zk_perp=k,
     )
+    potential = None
+    if physics.equilibrium is not None and physics.equilibrium.potential is not None:
+        # A flux-surface target is axisymmetric even with perturbed psi.
+        # Interpolate only the mean, avoiding a plane-dependent forcing.
+        flux, flux_s, flux_t = (h[:, :3] @ values[:, 0, :, 0].reshape(16)).T
+        width = psi_bnd - psi_axis
+        _, slope = physics.equilibrium.potential.evaluate((flux - psi_axis) / width, width)
+        du = slope / physics.f0
+        potential = physics.nu_phi_source, (du * flux_s)[:, None], (du * flux_t)[:, None]
     profiles = Profiles(
         current=current,
         particles=particles[:, None],
@@ -1112,6 +1141,7 @@ def reduced_element_system(
         parallel=parallel,
         species=species,
         modular=modular,
+        potential=potential,
     )
     p, n, k, kn, rp, rk = _plane_system(
         poloidal_basis, rz, weights, state, previous, params, profiles
@@ -1122,7 +1152,7 @@ def reduced_element_system(
         hyper = (lap.T * (weights * jac * dt * coefficient)) @ lap
         field = values[..., col].transpose(0, 2, 1).reshape(16, n_tor)
         matrix = matrix.at[:, row::nf, col::nf].add(physics.theta * hyper)
-        load = load.at[:, row::nf].add(-synthesize(hyper @ field, n_plane, n_period).T)
+        load = load.at[:, row::nf].add(-synthesize(hyper @ field, n_plane, n_period, modes=modes).T)
         return matrix, load
 
     p, rp = biharmonic(p, rp, 1, 3, physics.visco_num)
@@ -1134,11 +1164,11 @@ def reduced_element_system(
     nn = None
     if stress is not None:
         nn = _stress_tangent(p, stress, h, coeff.visco_T, modular.heating, dt * physics.theta, nf)
-    return combine(p, n, k, kn, rp, rk, nn, n_tor=n_tor, n_period=n_period)
+    return combine(p, n, k, kn, rp, rk, nn, n_tor=n_tor, n_period=n_period, modes=modes)
 
 
 def element_system(
-    values, deltas, x, size, params, profiles=_ZERO_PROFILES, *, n_plane=4, n_period=1
+    values, deltas, x, size, params, profiles=_ZERO_PROFILES, *, n_plane=4, n_period=1, modes=None
 ):
     """Assemble (ELM, RHS) for one element, with static plane count and period.
 
@@ -1146,9 +1176,15 @@ def element_system(
     (vertex, degree, R/Z), and size as (vertex, degree). Geometry must be
     regular at all quadrature points. Both time steps must be positive.
     """
-    return _element(values, deltas, x, size, params, profiles, n_plane, n_period, linearize=True)
+    return _element(
+        values, deltas, x, size, params, profiles, n_plane, n_period, modes=modes, linearize=True
+    )
 
 
-def element_rhs(values, deltas, x, size, params, profiles=_ZERO_PROFILES, *, n_plane=4, n_period=1):
+def element_rhs(
+    values, deltas, x, size, params, profiles=_ZERO_PROFILES, *, n_plane=4, n_period=1, modes=None
+):
     """Same quadrature as element_system without forming the local tangent."""
-    return _element(values, deltas, x, size, params, profiles, n_plane, n_period, linearize=False)
+    return _element(
+        values, deltas, x, size, params, profiles, n_plane, n_period, modes=modes, linearize=False
+    )

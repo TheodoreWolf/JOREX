@@ -7,7 +7,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from ..core.layout import flatten_active_fields, unflatten_fields
+from ..core.layout import check_real, flatten_active_fields, unflatten_fields
 from .profiles import Diffusivity
 from .sources import heat_source, validate_gaussians
 from .transport import corr_neg_temp
@@ -31,7 +31,7 @@ def _validate(value, name, *, positive=False):
         raise ValueError(f"Invalid two-temperature coefficient {name}")
 
 
-_SPECIES_DYNAMIC = ("t_0", "zk_par", "zk_perp", "heat", "gaussians")
+_SPECIES_DYNAMIC = ("t_0", "zk_par", "zk_perp", "heat", "gaussians", "heat_center", "heat_width")
 _SPECIES_STATIC = ("diffusivity",)
 
 
@@ -46,6 +46,14 @@ class SpeciesHeat:
     heat: float = 0.0
     gaussians: tuple[tuple[float, float, float], ...] = ()
     diffusivity: Diffusivity | None = None
+    # Model 600 can set distinct radial heating envelopes for Ti and Te.
+    heat_center: float | None = None
+    heat_width: float | None = None
+
+    def source(self, flux, physics):
+        center = physics.heat_center if self.heat_center is None else self.heat_center
+        width = physics.heat_width if self.heat_width is None else self.heat_width
+        return heat_source(flux, self.heat, center, width, self.gaussians)
 
     def tree_flatten(self):
         return flatten_active_fields(
@@ -63,6 +71,10 @@ class SpeciesHeat:
         if not isinstance(self.heat, (jax.Array, jax.core.Tracer)) and not math.isfinite(self.heat):
             raise ValueError("Expected finite species heating")
         validate_gaussians(self.gaussians)
+        if self.heat_center is not None:
+            check_real(self.heat_center, "species heat center")
+        if self.heat_width is not None:
+            check_real(self.heat_width, "species heat width", positive=True)
         if self.diffusivity is not None and not isinstance(self.diffusivity, Diffusivity):
             raise TypeError("Expected species heat diffusivity")
 
@@ -176,9 +188,7 @@ def species_coefficients(fields, flux, physics):
         perp = model.zk_perp
         if model.diffusivity is not None:
             perp = model.diffusivity.evaluate(flux, perp)
-        heating = heat_source(
-            flux[:, :1], model.heat, physics.heat_center, physics.heat_width, model.gaussians
-        )
+        heating = model.source(flux[:, :1], physics)
         return _HeatPoint(parallel, slope, perp, heating), t, dt
 
     ion, ti, dti = species(fields[..., 5], cfg.ion)

@@ -38,10 +38,12 @@ class _Layout:
 def _layout(state, linear_run, fix_axis_nodes, driven_slots=()):
     width = len(state.fields) * state.n_tor
     if state.full_mhd or fix_axis_nodes:
-        # On circular grids the coincident axis nodes share one value index.
-        # grid_flux_surface zeros the t and st basis factors at these vertices.
+        # Only the polar axis has a collapsed edge. The four local frames
+        # at a diverted X-point also share a value, with active derivatives.
         values = state.index[:, 0]
-        axis = np.bincount(values)[values] > 1
+        corners = values[state.vertex]
+        collapsed = corners == np.roll(corners, -1, axis=1)
+        axis = np.isin(values, corners[collapsed])
         zeros = state.size[:, :, 2:] == 0
         if (fix_axis_nodes and not axis.any()) or np.any(
             zeros != (fix_axis_nodes & axis[state.vertex, None])

@@ -306,7 +306,7 @@ def _squares(actual, expected, *, fit, harmonic):
     c, powers = _pack(actual, expected, harmonic=harmonic)
     size = expected.size.reshape(-1, 16)
     energy, valid, aligned = jax.device_get(
-        _jit_energy(c, size, *_rule(), float(harmonic * expected.n_period), fit=fit, mean=mean)
+        _jit_energy(c, size, *_rule(), float(expected.mode_numbers[harmonic]), fit=fit, mean=mean)
     )
     if not valid or not np.isfinite(energy).all() or (energy.high < 0).any():
         raise ValueError("Invalid magnetic quadrature")
@@ -331,14 +331,14 @@ def _norms(squares):
 
 
 def _measure(actual, expected, *, fit, include_mean=False):
-    validate_spectrum(expected.n_tor, expected.n_plane, expected.n_period)
+    validate_spectrum(expected.n_tor, expected.n_plane, expected.n_period, expected.modes)
     if expected.model not in (199, 303, 401, 600, 710, 750):
         raise ValueError("Expected Model 199, 303, 401 or 710")
     if not include_mean and expected.n_tor < 3:
         raise ValueError("First-harmonic comparison requires a nonzero toroidal mode")
     if actual.values.shape[1] != actual.n_tor or expected.values.shape[1] != expected.n_tor:
         raise ValueError("Magnetic coefficient count must match n_tor")
-    for k in ("model", "n_tor", "n_period", "n_plane", "vertex", "size", "x"):
+    for k in ("model", "n_tor", "n_period", "n_plane", "mode_numbers", "vertex", "size", "x"):
         if not np.array_equal(getattr(actual, k), getattr(expected, k)):
             raise ValueError(f"Magnetic comparison mismatch in {k}")
     # Keep both parts through the final square roots and rescaling. An
@@ -358,10 +358,10 @@ def _measure(actual, expected, *, fit, include_mean=False):
             result = _fit(norms, aligned, magnitudes, factor, powers)
             if not include_mean:
                 return result
-            modes[harmonic * expected.n_period] = result
+            modes[expected.mode_numbers[harmonic]] = result
             total = [a + b for a, b in zip(squares, total, strict=True)]
         return MagneticComparison(
-            _norms(mean)[0], modes.get(expected.n_period), _norms(total)[0], modes
+            _norms(mean)[0], next(iter(modes.values()), None), _norms(total)[0], modes
         )
 
 

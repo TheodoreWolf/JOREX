@@ -7,6 +7,7 @@ units and signs, with the magnetic axis at a minimum of poloidal flux.
 
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -16,9 +17,10 @@ from scipy.sparse.linalg import splu
 
 from ..core.elements import gauss4
 from ..core.flux import _axis_location
-from ..core.fourier import validate_spectrum
+from ..core.fourier import resolve_spectrum
 from ..core.layout import SUPPORTED_MODELS, FieldLayout
 from ..core.mesh import (
+    CellRegion,
     CubicMesh,
     GridSpacing,
     _aligned_mesh,
@@ -34,7 +36,7 @@ from ..physics.profiles import EquilibriumProfiles
 from ..solvers.assembly import _fixed_blocks
 from .device_equilibrium import build_solver
 from .eqdsk import GEQDSK, read_eqdsk
-from .namelist import _array, _group, _integer, _logical, _real, load_namelist
+from .namelist import _array, _group, _integer, _logical, _real, _spectrum, load_namelist
 
 _locate_axis = jax.jit(_axis_location)
 
@@ -164,7 +166,7 @@ class Equilibrium:
 
     @property
     def width(self):
-        # This initial value problem imposes psi=0 on the limiter.
+        # Both limiter and diverted startup set ψ=0 on the last closed surface.
         return -self.axis_flux
 
 
@@ -198,7 +200,9 @@ def _newton_correction(fe, profiles, psi, flux, axis, weight, stiffness, fixed, 
     return z - y * ((row @ z[local]) / denominator)
 
 
-def _check_iteration(method, tolerance, max_iterations, relaxation):
+def _check_iteration(mesh, method, tolerance, max_iterations, relaxation):
+    if mesh.regions is not None:
+        raise ValueError("This solver requires an isoflux wall. Use diverted_equilibrium")
     if method not in ("picard", "newton"):
         raise ValueError("Expected picard or newton equilibrium method")
     if not 0 < tolerance < 1 or not 0 < relaxation <= 1:
@@ -227,7 +231,7 @@ def prepare_equilibrium(
     using the solution or its derivatives. The implicit derivative assumes
     the same isolated magnetic axis and nonsingular linearized equilibrium.
     """
-    _check_iteration(method, tolerance, max_iterations, relaxation)
+    _check_iteration(mesh, method, tolerance, max_iterations, relaxation)
     return build_solver(_Elements(mesh), profiles, method, tolerance, max_iterations, relaxation)
 
 
@@ -247,7 +251,7 @@ def solve_equilibrium(
     iteration. The convergence test uses the nonlinear residual in the free
     rows of the weak equations, before damping or solving for a correction.
     """
-    _check_iteration(method, tolerance, max_iterations, relaxation)
+    _check_iteration(mesh, method, tolerance, max_iterations, relaxation)
     if backend == "jax":
         result = prepare_equilibrium(
             mesh,
@@ -376,6 +380,26 @@ def _rotation_field(equilibrium, normalized):
     )
 
 
+def _potential_fields(equilibrium, fe):
+    """Initialize Phi/F0 and enforce the discrete cylindrical vorticity constraint."""
+    profiles = equilibrium.profiles
+    if profiles.f0 == 0:
+        raise ValueError("A potential profile requires nonzero F0")
+    u = _profile_field(equilibrium, profiles.potential) / profiles.f0
+    # Solve (v, w)_R = -(grad v, grad u)_R on unconstrained rows,
+    # retaining the homogeneous wall vorticity. Drop the constant gauge
+    # before applying the stiffness to avoid cancellation.
+    index = fe.mesh.index
+    coeff = np.zeros(fe.n)
+    coeff[index] = u
+    coeff[np.unique(index[:, 0])] -= u[0, 0]
+    weight = fe.r * fe.area
+    mass = _weighted(fe.value, weight, fe.value)
+    solve, _ = _factor(mass, _fixed_blocks(fe.mesh))
+    w = solve(-(fe.stiffness(weight) @ coeff))
+    return u, w[index]
+
+
 def _magnetic_profile(equilibrium, fe):
     profile = equilibrium.profiles
     psi = equilibrium.psi[fe.mesh.vertex].reshape(-1, 16)
@@ -385,7 +409,7 @@ def _magnetic_profile(equilibrium, fe):
     if profile.fprofile is not None:
         values = profile.fprofile.sample(norm, cubic=True, xp=np)
         return fe.project(values)[fe.mesh.index]
-    grid, f, _ = _table(profile)
+    grid, f, _ = _table(profile, diverted=equilibrium.mesh.regions is not None)
     fm = np.interp(norm, grid, f)
     square = profile.f0**2 + equilibrium.width * (fm**2 - profile.f0**2)
     if not np.all(square > 0):
@@ -398,9 +422,10 @@ def initial_state(
     *,
     model=199,
     tstep,
-    n_tor=3,
-    n_plane=4,
+    n_tor=None,
+    n_plane=None,
     n_period=1,
+    modes=None,
     amplitudes=None,
     seeds=None,
     random_seed=None,
@@ -417,7 +442,7 @@ def initial_state(
     integer random_seed rotates each Fourier pair by an independent uniform
     angle, preserving the relative phase between fields in each mode.
     """
-    validate_spectrum(n_tor, n_plane, n_period)
+    n_tor, n_plane, n_period, modes = resolve_spectrum(n_tor, n_plane, n_period, modes)
     if model not in SUPPORTED_MODELS or not np.isfinite(tstep) or tstep <= 0:
         raise ValueError(
             "Expected Model 199, 303, 401, 600, 710 or 750 and a finite positive timestep"
@@ -463,10 +488,18 @@ def initial_state(
     s = (equilibrium.psi[:, 0] - equilibrium.axis_flux) / width
     seed = equilibrium.psi * ((1 - 2 * s) / width)[:, None]
     seed[:, 0] = s * (1 - s)
+    if mesh.regions is not None:
+        # Private flux can have the same ψ as a closed surface. Taper
+        # the seed and its first derivatives to zero at the separatrix.
+        seed = equilibrium.psi * (((1 - s) * (1 - 3 * s)) / width)[:, None]
+        seed[:, 0] = s * (1 - s) ** 2
+        seed[mesh.vertex[mesh.regions != CellRegion.CORE]] = 0.0
     for name, amplitude in slots.items():
         values[:, 1:, :, fields.index(name)] = seed[:, None] * amplitude[None, :, None]
     if not layout.full_mhd:
         values[:, 0, :, 2] = equilibrium.current
+        if equilibrium.profiles.potential is not None:
+            values[:, 0, :, 1], values[:, 0, :, 3] = _potential_fields(equilibrium, fe)
         fprof = None
         if layout.model == 199 and "u" not in slots and np.any(slots.get("w", 0.0)):
             # JOREK solves the scalar Poisson problem ∇²u = w with the
@@ -478,6 +511,8 @@ def initial_state(
             u = solve(-(fe.value.T @ (weight * (fe.value @ global_seed))))
             values[:, 1:, :, 1] = u[mesh.index][:, None, :] * slots["w"][None, :, None]
     else:
+        if equilibrium.profiles.potential is not None:
+            raise ValueError("Phi profiles require a reduced model with a stream function")
         fprof = _magnetic_profile(equilibrium, fe)
     return Restart(
         values=values,
@@ -487,9 +522,12 @@ def initial_state(
         vertex=mesh.vertex,
         index=mesh.index,
         boundary=mesh.boundary,
+        regions=mesh.regions,
+        boundary_regions=mesh.boundary_regions,
         n_tor=n_tor,
         n_plane=n_plane,
         n_period=n_period,
+        modes=modes,
         t_now=0.0,
         tstep=tstep,
         index_now=0,
@@ -499,7 +537,46 @@ def initial_state(
     )
 
 
-def _initial_mesh(nml, fix_axis):
+def _boundary_table(nml, path, eqdsk):
+    """Read a fixed isoflux contour. Its constant flux is a gauge offset."""
+    count = _integer(nml.pop("n_boundary", 0), "n_boundary")
+    filename = nml.pop("r_z_psi_bnd_file", "none")
+    if not isinstance(filename, str):
+        raise TypeError("Expected a filename for R_Z_psi_bnd_file")
+    external = filename.strip().lower() != "none"
+    names = ("r_boundary", "z_boundary", "psi_boundary")
+    inline = any(key in nml for key in names)
+    if not external and not count and not inline:
+        return None, 0.0
+    if eqdsk is not None or nml.get("xpoint") or nml.get("n_r") or nml.get("n_z"):
+        raise ValueError("A tabulated fixed boundary requires a polar grid without EQDSK or xpoint")
+    if external:
+        if inline:
+            raise ValueError("Supply one boundary table, inline or in R_Z_psi_bnd_file")
+        with (Path(path).parent / filename.strip()).open() as f:
+            rows = (
+                line.partition("!")[0].lower().replace("d", "e").replace(",", " ") for line in f
+            )
+            data = np.loadtxt(rows, ndmin=2)
+    else:
+        try:
+            data = np.column_stack([nml.pop(key) for key in names])
+        except KeyError as exc:
+            raise ValueError(f"Missing {exc.args[0]} in fixed boundary") from exc
+    if (
+        data.shape != (count or len(data), 3)
+        or len(data) < 4
+        or data.dtype.kind not in "fiu"
+        or not np.isfinite(data).all()
+    ):
+        raise ValueError("Expected n_boundary rows of finite R, Z and psi values")
+    psi_mean = float(np.mean(data[:, 2]))
+    if not np.allclose(data[:, 2], psi_mean, rtol=1e-12, atol=1e-12):
+        raise ValueError("Tabulated polar grids require constant psi_boundary")
+    return data[:, :2], psi_mean
+
+
+def _initial_mesh(nml, fix_axis, contour=None):
     def number(name, default=None):
         if default is None and name not in nml:
             raise ValueError(f"Initial grid requires {name}")
@@ -515,6 +592,23 @@ def _initial_mesh(nml, fix_axis):
     nr = _integer(nml.pop("n_r", 0), "n_r")
     nz = _integer(nml.pop("n_z", 0), "n_z")
     radial = _integer(nml.pop("n_radial", 0), "n_radial")
+    if contour is not None:
+        return polar_mesh(
+            radial,
+            _integer(nml.pop("n_pol", 0), "n_pol"),
+            number("r_geo"),
+            number("z_geo", 0.0),
+            number("amin") if "amin" in nml else None,
+            ellip=number("ellip", 1.0),
+            tria_u=number("tria_u", 0.0),
+            tria_l=number("tria_l", 0.0),
+            quad_u=number("quad_u", 0.0),
+            quad_l=number("quad_l", 0.0),
+            contour=contour,
+            fix_axis_nodes=fix_axis,
+            radial_spacing=spacing("r", "rpolar", 0.6),
+            poloidal_spacing=spacing("tht", "tht", 0.6),
+        )
     if (nr or nz) and not radial:
         r = spacing("r", "r", 0.7)
         z = spacing("z", "z", 0.7)
@@ -569,6 +663,7 @@ def initialize_from_namelist(
     n_tor=None,
     n_plane=None,
     n_period=None,
+    modes=None,
     amplitudes=None,
     seeds=None,
     random_seed=None,
@@ -586,22 +681,18 @@ def initialize_from_namelist(
     """
     nml = _group(path)
 
-    def setting(name, value, default):
-        input_value = nml.get(name)
-        if value is not None and input_value is not None and value != input_value:
-            raise ValueError(f"{name} disagrees with the requested spectrum")
-        return nml.pop(name, default if value is None else value)
-
-    n_tor = setting("n_tor", n_tor, 3)
-    n_plane = setting("n_plane", n_plane, 1 if n_tor == 1 else 2 * (n_tor - 1))
-    n_period = setting("n_period", n_period, 1)
-    validate_spectrum(n_tor, n_plane, n_period)
+    n_tor, n_plane, n_period, modes = _spectrum(
+        nml, n_tor=n_tor, n_plane=n_plane, n_period=n_period, modes=modes, startup=True
+    )
     if eqdsk is not None and not isinstance(eqdsk, GEQDSK):
         eqdsk = read_eqdsk(eqdsk)
     config = load_namelist(
         path,
         model,
         n_tor=n_tor,
+        n_plane=n_plane,
+        n_period=n_period,
+        modes=modes,
         two_temperature=two_temperature,
         neutrals=neutrals,
         eqdsk=eqdsk,
@@ -610,9 +701,13 @@ def initialize_from_namelist(
     )
     if config.restart:
         raise ValueError("restart=.true. requires a restart file")
+    # Grid-only JOREK inputs use nstep=0. Preserve their suggested restart
+    # timestep without manufacturing an evolution block.
+    initial_dt = config.blocks[0].dt if config.blocks else _real(nml.get("tstep", 1.0), "tstep")
     n_flux = _integer(nml.pop("n_flux", 0), "n_flux")
-    if nml.get("rz_grid_inside_wall") or nml.get("r_z_psi_bnd_file", "none").lower() != "none":
-        raise ValueError("Expected an analytical fixed boundary")
+    if _logical(nml, "rz_grid_inside_wall"):
+        raise ValueError("Unsupported grid option rz_grid_inside_wall")
+    contour, wall_flux = _boundary_table(nml, path, eqdsk)
     physics = config.physics
     profiles = physics.profile if model in (710, 750) else physics.equilibrium
     tolerance = _real(nml.pop("equil_accuracy", 1.0e-10), "equil_accuracy")
@@ -640,7 +735,36 @@ def initialize_from_namelist(
             for i, default in enumerate((9999.0, 99999.0), 1)
         )
 
-    if eqdsk is not None:
+    if _logical(nml, "xpoint"):
+        from .diverted import diverted_equilibrium
+
+        for key in ("wall_file", "n_wall_blocks", "n_limiter"):
+            nml.pop(key, None)
+        wall = _logical(nml, "grid_to_wall")
+        n_wall = _integer(nml.pop("n_wall", int(wall)), "n_wall")
+        if wall and not n_wall:
+            raise ValueError("grid_to_wall requires positive n_wall")
+        eq = diverted_equilibrium(
+            n_flux,
+            _integer(nml.pop("n_tht", 0), "n_tht"),
+            _integer(nml.pop("n_open", 0), "n_open"),
+            _integer(nml.pop("n_private", 0), "n_private"),
+            _integer(nml.pop("n_leg", 0), "n_leg"),
+            xcase=_integer(nml.pop("xcase", 1), "xcase"),
+            r_geo=config.r_geo,
+            z_geo=_real(nml.pop("z_geo", 0.0), "z_geo"),
+            amin=_real(nml.pop("amin", 1.0), "amin"),
+            ellip=_real(nml.pop("ellip", 1.5), "ellip"),
+            flux_width=_real(nml.pop("flux_width", 0.1), "flux_width"),
+            dpsi_open=_real(nml.pop("dpsi_open", 0.04), "dpsi_open"),
+            dpsi_private=_real(nml.pop("dpsi_private", 0.04), "dpsi_private"),
+            leg_length=_real(nml.pop("leg_length", 0.25), "leg_length"),
+            n_wall=n_wall,
+            wall_width=_real(nml.pop("wall_width", 0.04), "wall_width"),
+            fix_axis_nodes=physics.fix_axis_nodes,
+            profiles=profiles,
+        )
+    elif eqdsk is not None:
         # The grid follows the supplied dimensional flux contours. Re-solve
         # the weak Grad-Shafranov equations to balance the imported profiles.
         mesh = eqdsk.aligned_mesh(
@@ -652,7 +776,7 @@ def initialize_from_namelist(
         )
         eq = equilibrium(mesh)
     else:
-        mesh = _initial_mesh(nml, physics.fix_axis_nodes)
+        mesh = _initial_mesh(nml, physics.fix_axis_nodes, contour)
         eq = equilibrium(mesh)
         if n_flux > 1:
             mesh = flux_aligned_mesh(
@@ -669,7 +793,8 @@ def initialize_from_namelist(
         n_tor=n_tor,
         n_plane=n_plane,
         n_period=n_period,
-        tstep=config.blocks[0].dt,
+        modes=modes,
+        tstep=initial_dt,
         amplitudes=amplitudes,
         seeds=seeds,
         random_seed=random_seed,
@@ -678,6 +803,10 @@ def initialize_from_namelist(
             physics.parallel.normalized_velocity_profile if model in (303, 401, 600) else True
         ),
     )
+    if wall_flux:
+        # All equilibrium and profile operations above use the zero-wall
+        # gauge. Only the value DOF of the mean potential shifts.
+        state.values[:, 0, 0, 0] += wall_flux
     unused = tuple(k for k in config.ignored_keys if k in nml)
     return state, replace(config, ignored_keys=unused)
 
@@ -709,6 +838,8 @@ def flux_aligned_mesh(
     _count(n_flux, "n_flux", 3)
     _count(n_tht, "n_tht", 4)
     mesh = equilibrium.mesh
+    if mesh.regions is not None:
+        raise ValueError("Refine the diverted patches through diverted_equilibrium")
     width = equilibrium.width
     fe = _Elements(mesh)
     psi = np.empty(fe.n)

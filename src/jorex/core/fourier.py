@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import pairwise
 from numbers import Integral
 
 import jax
@@ -16,6 +17,26 @@ class Spectrum:
 
     n_tor: int = 3
     n_period: int = 1
+    modes: tuple[int, ...] | None = None
+
+
+def physical_modes(n_tor, n_period, modes=None):
+    """Physical toroidal numbers in storage order, including the mean."""
+    if isinstance(n_period, bool) or not isinstance(n_period, Integral) or n_period < 1:
+        raise ValueError("Require a positive integer n_period")
+    if isinstance(n_tor, bool) or not isinstance(n_tor, Integral) or n_tor < 1 or n_tor % 2 == 0:
+        raise ValueError("n_tor must be positive and odd")
+    if modes is None:
+        return tuple(i * n_period for i in range(n_tor // 2 + 1))
+    if len(modes) != n_tor // 2 + 1:
+        raise ValueError("modes must contain the mean and one number per n_tor pair")
+    if any(isinstance(i, bool) or not isinstance(i, Integral) for i in modes):
+        raise ValueError("modes must contain integer physical mode numbers")
+    if modes[0] != 0 or any(a >= b for a, b in pairwise(modes)):
+        raise ValueError("modes must be strictly increasing and start at zero")
+    if any(i % n_period for i in modes):
+        raise ValueError("modes must be multiples of n_period")
+    return tuple(map(int, modes))
 
 
 def _radix4(planes):
@@ -105,53 +126,74 @@ def _combine_four(p, n, k, kn, rp, rk, nn, xp):
     return matrix, rhs.reshape(*batch, 3 * size)
 
 
-def validate_spectrum(n_tor, n_plane, n_period):
+def validate_spectrum(n_tor, n_plane, n_period, modes=None):
     """A real spectrum consists of the mean and complete cosine/sine pairs."""
-    if any(isinstance(i, bool) or not isinstance(i, Integral) for i in (n_tor, n_plane, n_period)):
-        raise ValueError("Expected integer n_tor, n_plane and n_period")
-    if n_tor < 1 or n_tor % 2 == 0:
-        raise ValueError("n_tor must be positive and odd")
-    if n_plane < n_tor or n_period < 1:
-        raise ValueError("Require n_plane >= n_tor and n_period >= 1")
+    numbers = physical_modes(n_tor, n_period, modes)
+    if isinstance(n_plane, bool) or not isinstance(n_plane, Integral) or n_plane < n_tor:
+        raise ValueError("Require an integer n_plane >= n_tor")
+    if 2 * (numbers[-1] // n_period) >= n_plane:
+        raise ValueError("n_plane must resolve both components of the highest mode")
+    return numbers
 
 
-def differentiate(coeff, n_period=1):
+def resolve_spectrum(n_tor=None, n_plane=None, n_period=1, modes=None):
+    """Infer startup defaults from the packed count and highest FFT bin."""
+    if n_tor is None:
+        n_tor = 3 if modes is None else 2 * len(modes) - 1
+    if n_plane is None:
+        highest = physical_modes(n_tor, n_period, modes)[-1] // n_period
+        n_plane = max(1, 4 * highest)
+    numbers = validate_spectrum(n_tor, n_plane, n_period, modes)
+    # Keep the fast contiguous path, including existing four-plane arithmetic.
+    if numbers == physical_modes(n_tor, n_period):
+        numbers = None
+    return n_tor, n_plane, n_period, numbers
+
+
+def differentiate(coeff, n_period=1, *, modes=None):
     """Differentiate real Fourier coefficients along their last axis."""
     n_tor = coeff.shape[-1]
-    k = jnp.arange(1, n_tor // 2 + 1) * n_period
+    k = (
+        jnp.arange(1, n_tor // 2 + 1) * n_period
+        if modes is None
+        else jnp.asarray(physical_modes(n_tor, n_period, modes)[1:])
+    )
     pairs = jnp.stack((coeff[..., 2::2] * k, -coeff[..., 1::2] * k), axis=-1)
     return jnp.concatenate(
         (jnp.zeros_like(coeff[..., :1]), pairs.reshape(coeff.shape[:-1] + (n_tor - 1,))), axis=-1
     )
 
 
-def synthesize(coeff, n_plane, n_period=1, *, derivative=0):
+def synthesize(coeff, n_plane, n_period=1, *, derivative=0, modes=None):
     """Sample the last axis on one period, with optional physical phi derivatives."""
     n_tor = coeff.shape[-1]
-    validate_spectrum(n_tor, n_plane, n_period)
+    numbers = validate_spectrum(n_tor, n_plane, n_period, modes)
     if derivative not in (0, 1, 2):
         raise ValueError("Expected derivative order 0, 1 or 2")
     if n_tor == 1:
         mean = coeff if derivative == 0 else jnp.zeros_like(coeff)
         return jnp.broadcast_to(mean, (*coeff.shape[:-1], n_plane))
-    modes = (coeff[..., 1::2] - 1j * coeff[..., 2::2]) * 0.5
+    pairs = (coeff[..., 1::2] - 1j * coeff[..., 2::2]) * 0.5
     if derivative:
-        k = jnp.arange(1, n_tor // 2 + 1) * n_period
-        modes = modes * (1j * k) ** derivative
+        pairs = pairs * (1j * jnp.asarray(numbers[1:])) ** derivative
     mean = jnp.zeros_like(coeff[..., :1]) if derivative else coeff[..., :1]
-    spectrum = jnp.concatenate((mean, modes), axis=-1)
+    spectrum = jnp.concatenate((mean, pairs), axis=-1)
+    if modes is not None:
+        bins = np.asarray(numbers) // n_period
+        padded = jnp.zeros((*coeff.shape[:-1], n_plane // 2 + 1), dtype=spectrum.dtype)
+        spectrum = padded.at[..., bins].set(spectrum, indices_are_sorted=True, unique_indices=True)
     return jnp.fft.irfft(spectrum, n=n_plane, norm="forward")
 
 
 @lru_cache(maxsize=64)
-def _products(n_tor, n_plane, n_period, test_order, trial_order):
+def _products(n_tor, n_plane, n_period, test_order, trial_order, modes):
     """Frequency indices and factors for products of two real Fourier bases.
 
     If the sum frequency is outside the resolved half spectrum JOREK drops
     that term, rather than wrapping it back into a lower Jacobian mode.
     """
     slots = np.arange(n_tor)
-    mode = (slots + 1) // 2
+    mode = np.asarray(modes)[(slots + 1) // 2] // n_period
     sine = (slots > 0) & (slots % 2 == 0)
 
     def derivative(order):
@@ -184,27 +226,27 @@ def _products(n_tor, n_plane, n_period, test_order, trial_order):
 
 
 @lru_cache(maxsize=32)
-def _projection_matrix(n_tor, n_plane, n_period):
+def _projection_matrix(n_tor, n_plane, n_period, modes):
     """Map four real FFTs, each with interleaved real and imaginary bins, to mode pairs."""
     unit = np.eye(2 * (n_plane // 2 + 1))
     weights = []
     for test, trial in ((0, 0), (0, 1), (1, 0), (1, 1)):
-        i, j, wi, wj = _products(n_tor, n_plane, n_period, test, trial)
+        i, j, wi, wj = _products(n_tor, n_plane, n_period, test, trial, modes)
         weights.append(unit[:, i] * wi + unit[:, j] * wj)
     return np.concatenate(weights)
 
 
-def _packed_projection(p, n, k, kn, n_tor, n_period):
+def _packed_projection(p, n, k, kn, n_tor, n_period, modes):
     # Keep the FFT's cancellation of the mean. Only the combination of
     # frequency bins becomes a dense product with constant coefficients.
     pack = jnp.stack((p, n, k, kn), axis=-4)
     fft = jnp.fft.rfft(jnp.moveaxis(pack, (-4, -3), (-2, -1)), axis=-1)
     bins = jnp.stack((fft.real, fft.imag), axis=-1).reshape(*fft.shape[:-2], -1)
-    weights = _projection_matrix(n_tor, p.shape[-3], n_period)
+    weights = _projection_matrix(n_tor, p.shape[-3], n_period, modes)
     return jnp.einsum("...ijb,bmn->...imjn", bins, weights)
 
 
-def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp, packed=False):
+def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, modes=None, xp=jnp, packed=False):
     """Project plane matrices and loads onto JOREK's real Fourier basis.
 
     The plane axis precedes the final two matrix axes or final vector axis.
@@ -214,7 +256,7 @@ def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp, packed
     short JAX transforms that allow reassociation of the frequency sums.
     """
     batch, planes, size = p.shape[:-3], p.shape[-3], p.shape[-1]
-    validate_spectrum(n_tor, planes, n_period)
+    numbers = validate_spectrum(n_tor, planes, n_period, modes)
     if any(a.shape != (*batch, planes, size, size) for a in (p, n, k, kn)):
         raise ValueError("Expected matching square plane matrices")
     if any(a.shape != (*batch, planes, size) for a in (rp, rk)):
@@ -231,22 +273,23 @@ def combine(p, n, k, kn, rp, rk, nn=None, *, n_tor=3, n_period=1, xp=jnp, packed
     def project(a, test, trial):
         fft = xp.fft.rfft(xp.moveaxis(a, -3, -1), axis=-1)
         bins = xp.stack((fft.real, fft.imag), axis=-1).reshape(*batch, size, size, -1)
-        i, j, wi, wj = _products(n_tor, planes, n_period, test, trial)
+        i, j, wi, wj = _products(n_tor, planes, n_period, test, trial, numbers)
         return bins[..., i] * wi + bins[..., j] * wj
 
     # The dense table grows as O(planes * n_tor**2). Use sparse gathers
     # for larger spectra and for the optional second-derivative matrix.
     if packed and xp is jnp and nn is None and planes <= 16:
-        matrix = _packed_projection(p, n, k, kn, n_tor, n_period)
+        matrix = _packed_projection(p, n, k, kn, n_tor, n_period, numbers)
     else:
         matrix = project(p, 0, 0) + project(n, 0, 1) + project(k, 1, 0) + project(kn, 1, 1)
         if nn is not None:
             matrix += project(nn, 0, 2)
         matrix = matrix.swapaxes(-3, -2)
     matrix = matrix.reshape(*batch, size * n_tor, size * n_tor)
-    plain = xp.fft.rfft(rp, axis=-2)[..., : n_tor // 2 + 1, :]
-    phi = xp.fft.rfft(rk, axis=-2)[..., : n_tor // 2 + 1, :]
-    freq = xp.arange(n_tor // 2 + 1) * n_period
+    bins = slice(len(numbers)) if modes is None else np.asarray(numbers) // n_period
+    plain = xp.fft.rfft(rp, axis=-2)[..., bins, :]
+    phi = xp.fft.rfft(rk, axis=-2)[..., bins, :]
+    freq = xp.asarray(numbers)
     load = plain - 1j * freq[:, None] * phi
     pairs = xp.stack((load.real, -load.imag), axis=-2).reshape(*batch, n_tor + 1, size)
     rhs = xp.concatenate((pairs[..., :1, :], pairs[..., 2:, :]), axis=-2)

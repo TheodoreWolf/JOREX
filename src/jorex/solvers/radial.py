@@ -1,4 +1,4 @@
-"""Mode-family LU on natural rings, reordered bands or a separator tree."""
+"""Mode-family preconditioners on rings, bands, separator trees or subdomains."""
 
 from dataclasses import dataclass, replace
 from functools import partial
@@ -13,7 +13,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 
 from ..core.layout import VALID_FIELD_COUNTS
-from . import dissection
+from . import dissection, schwarz
 
 
 def harmonic_counts(width):
@@ -58,6 +58,8 @@ class ModeFamilies:
     direct: bool = False
     leaf_size: int | None = None
     cache_inverse: bool | None = None
+    subdomain_size: int | None = None
+    subdomain_overlap: int | None = None
 
     def __post_init__(self):
         groups = tuple(tuple(g) for g in self.slots)
@@ -85,6 +87,26 @@ class ModeFamilies:
             raise ValueError("Expected a positive integer dissection leaf size")
         if self.direct and weights != (1.0,):
             raise ValueError("A direct solve requires one unit-weight family")
+        if self.subdomain_size is None:
+            if self.subdomain_overlap is not None:
+                raise ValueError("Subdomain overlap requires a subdomain size")
+        else:
+            if self.direct or self.leaf_size is not None:
+                raise ValueError("Subdomains cannot be combined with direct solves or dissection")
+            if (
+                isinstance(self.subdomain_size, bool)
+                or not isinstance(self.subdomain_size, Integral)
+                or self.subdomain_size < 1
+            ):
+                raise ValueError("Expected a positive integer subdomain size")
+            if self.subdomain_overlap is None:
+                object.__setattr__(self, "subdomain_overlap", self.subdomain_size)
+            elif (
+                isinstance(self.subdomain_overlap, bool)
+                or not isinstance(self.subdomain_overlap, Integral)
+                or self.subdomain_overlap < 0
+            ):
+                raise ValueError("Expected nonnegative integer subdomain overlap")
         object.__setattr__(self, "slots", groups)
         object.__setattr__(self, "weights", weights)
 
@@ -106,6 +128,19 @@ class ModeFamilies:
     def with_dissection(self, leaf_size=64):
         """Select nested dissection with a target leaf size in field-block rows."""
         return replace(self, leaf_size=leaf_size)
+
+    def with_subdomains(self, size, overlap=None):
+        """Select restricted additive Schwarz for Krylov solves.
+
+        Each patch owns up to size field-block rows and includes at most
+        overlap adjacent rows. The default overlap equals size. Set it to
+        zero for block Jacobi. Per-family storage grows linearly for fixed
+        size and overlap. The preconditioner always caches the owned rows
+        of each local inverse.
+        """
+        if size is None:
+            raise ValueError("Expected a positive integer subdomain size")
+        return replace(self, subdomain_size=size, subdomain_overlap=overlap)
 
     @property
     def n_tor(self):
@@ -231,7 +266,7 @@ class FamilyFactors(NamedTuple):
     batches: tuple
     order: jax.Array | None
     inverse: jax.Array | None
-    plan: dissection.Dissection | None = None
+    plan: dissection.Dissection | schwarz.Restriction | None = None
     rings: RingPlan | None = None
 
 
@@ -255,7 +290,7 @@ def _graph_order(matrix, rows, cols):
 
 
 def partition(matrix, ring_blocks=None, *, mode_families=None):
-    """Plan the separator tree, natural rings or a reordering into adjacent bands."""
+    """Plan subdomains, a separator tree, natural rings or reordered bands."""
     n = len(matrix.indptr) - 1
     if mode_families is None:
         harmonic_counts(matrix.blocksize[0])
@@ -263,6 +298,11 @@ def partition(matrix, ring_blocks=None, *, mode_families=None):
         block_harmonics(matrix.blocksize[0], mode_families)
     if n < 1 or matrix.blocksize[0] != matrix.blocksize[1]:
         raise ValueError("Expected square field blocks and a valid ring size")
+    if mode_families is not None and mode_families.subdomain_size is not None:
+        plan = schwarz.partition(
+            matrix, mode_families.subdomain_size, mode_families.subdomain_overlap
+        )
+        return len(plan.entries), 0, plan
     if mode_families is not None and mode_families.leaf_size is not None:
         plan = dissection.dissect(matrix, mode_families.leaf_size)
         return len(plan.levels), 0, plan
@@ -452,7 +492,9 @@ def _ring_solve(factors, plan, rhs):
         # copies the whole factor array before every application.
         n = width * m
         v = v.reshape(count, n)
-        diagonal = jax.tree.map(lambda a: jax.lax.dynamic_index_in_dim(a, ring, keepdims=False), schur)
+        diagonal = jax.tree.map(
+            lambda a: jax.lax.dynamic_index_in_dim(a, ring, keepdims=False), schur
+        )
         if isinstance(diagonal, tuple):
             return jax.vmap(la.lu_solve)(diagonal, v).reshape(count, width, m)
         return jnp.einsum("fij,fj->fi", diagonal.reshape(count, n, n), v).reshape(count, width, m)
@@ -541,26 +583,31 @@ def _build_families(
     n_tor = block_harmonics(block_width, mode_families)
     groups = mode_families or ModeFamilies.default(n_tor)
     groups.validate(n_tor)
-    tree = slots if isinstance(slots, dissection.Dissection) else None
-    if (groups.leaf_size is not None) != (tree is not None):
+    tree = isinstance(slots, dissection.Dissection)
+    patches = isinstance(slots, schwarz.Subdomains)
+    if (groups.leaf_size is not None) != tree or (groups.subdomain_size is not None) != patches:
         raise ValueError("Partition the matrix with the same mode families before factorization")
     fields = jnp.arange(0, block_width, n_tor, dtype=jnp.int32)
     families = [
         (fields[None, :, None] + jnp.asarray(ids)[:, None, :]).reshape(len(ids), -1)
         for ids, _ in groups.batches()
     ]
-    if tree is not None:
-        if transpose:
-            tree = dissection.transpose(tree)
+    if tree or patches:
+        if patches:
+            plan = slots.restriction
+        else:
+            plan = dissection.transpose(slots) if transpose else slots
 
         def build(ids):
             blocks = data[:, ids[:, None], ids]
+            if patches:
+                return schwarz.factor(slots, blocks, transpose=transpose)
             if transpose:
                 blocks = blocks.swapaxes(-1, -2)
-            return blocks, dissection.factor(tree, blocks)
+            return blocks, dissection.factor(plan, blocks)
 
         batches = tuple(jax.vmap(build)(ids) for ids in families)
-        factors = FamilyFactors(groups, batches, order, inverse, tree)
+        factors = FamilyFactors(groups, batches, order, inverse, plan)
         if previous is not None and refresh is not None:
             factors = jax.tree.map(lambda a, b: jnp.where(refresh, a, b), factors, previous)
         return factors
@@ -613,7 +660,7 @@ def build_preconditioner(matrix, ring_blocks, data, *, partitioned=None, mode_fa
 
 def apply(families, vector):
     """Apply all family inverses, summing contributions on overlapping slots."""
-    groups, batches, order, inverse, tree, plan = families
+    groups, batches, order, inverse, plan, rings = families
     if order is not None:
         vector = vector.reshape(len(order), -1)[order].ravel()
     n_tor = groups.n_tor
@@ -621,10 +668,12 @@ def apply(families, vector):
     pieces, positions = [], []
     for (ids, weights), batch in zip(groups.batches(), batches, strict=True):
         b = v[:, ids].swapaxes(0, 1).reshape(len(ids), -1)
-        if tree is None:
-            result = _apply_rings(plan, batch, b)
+        if plan is None:
+            result = _apply_rings(rings, batch, b)
+        elif isinstance(plan, schwarz.Restriction):
+            result = jax.vmap(partial(schwarz.apply, plan))(batch, b)
         else:
-            result = jax.vmap(partial(dissection.apply, tree))(*batch, b)
+            result = jax.vmap(partial(dissection.apply, plan))(*batch, b)
         result = result.reshape(len(ids), len(v), -1)
         if not np.all(weights == 1):
             result = result * jnp.asarray(weights)[:, None, None]

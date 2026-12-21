@@ -138,12 +138,12 @@ class FieldLayout:
     @property
     def supported_profiles(self) -> frozenset[str]:
         """Normalized-flux profile table keys supported by this model build."""
-        keys = {"rho", "ffprime", "d_perp", "neo", "rot"}
+        keys = {"rho", "ffprime", "fprofile", "d_perp", "neo", "rot"}
         keys.update(
             {"ti", "te", "zk_i_perp", "zk_e_perp"} if self.two_temperature else {"t", "zk_perp"}
         )
-        if self.full_mhd:
-            keys.add("fprofile")
+        if not self.full_mhd:
+            keys.add("phi")
         if self.model == 600:
             keys.add("v_pinch")
         return frozenset(keys)
