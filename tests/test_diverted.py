@@ -9,6 +9,7 @@ import pytest
 from jorex import (
     BoundaryRegion,
     CellRegion,
+    Diffusivity,
     advance,
     diverted_equilibrium,
     fixed_boundary_fluxes,
@@ -161,9 +162,18 @@ def test_diverted_namelist_step_and_checkpoint(tmp_path):
     path.write_text("&in1 nstep=1 tstep=1d-4 /")
     continuation = load_namelist(path, loaded)
     assert continuation.physics == config.physics
-    # Check a second step after the initially prescribed flux has evolved.
-    expected, _ = advance(result, **config.solver_options, batch_size=8, device_assembly=False)
-    stepper = prepare_stepper(loaded, **continuation.solver_options, batch_size=8)
+    # Check a second step with nonconstant profiles after the nulls have moved.
+    options = continuation.solver_options
+    options["physics"] = replace(
+        continuation.physics,
+        heat=1e-4,
+        heat_center=1.0,
+        heat_width=0.03,
+        zk_perp=0.01,
+        heat_diffusivity=Diffusivity(fraction=0.8, center=1.0, width=0.04),
+    )
+    expected, _ = advance(result, **options, batch_size=8, device_assembly=False)
+    stepper = prepare_stepper(loaded, **options, batch_size=8)
     values, delta = jax.jit(stepper.step)(loaded.values, loaded.deltas)
     np.testing.assert_allclose(delta, expected.deltas, rtol=1e-7, atol=1e-10)
     np.testing.assert_allclose(values, expected.values, rtol=1e-7, atol=1e-10)

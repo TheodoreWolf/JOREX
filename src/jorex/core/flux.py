@@ -1,5 +1,7 @@
 """Flux normalization on unrefined, fixed-boundary bicubic meshes."""
 
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -191,7 +193,7 @@ def _seam_candidates(psi, rz, corner):
     return val[idx, best], pts_safe[idx, best], cand_ok[idx, best], score[idx, best]
 
 
-def _diverted_locations(psi, rz, seeds):
+def _diverted_locations(psi, rz, seeds, *, include_saddles=False):
     """Refine critical points in their incident patches on the evolving grid.
 
     The active separatrix is the lower of the two saddle fluxes if the
@@ -228,7 +230,41 @@ def _diverted_locations(psi, rz, seeds):
     # saddle found a root, even if that root is above the old vertex.
     candidate = saddle & (ok | seam_best | ~(located[group] | seam_located[group]))
     xpoint = jnp.argmin(jnp.where(candidate, value, jnp.inf))
-    return jnp.array([value[axis], *coords[axis], value[xpoint], *coords[xpoint]])
+    locations = jnp.array([value[axis], *coords[axis], value[xpoint], *coords[xpoint]])
+    if not include_saddles:
+        return locations
+
+    # Group IDs depend on the global DOF numbering. Classify each saddle
+    # by height relative to the axis, including the inactive second null.
+    def side(lower):
+        active = candidate & ((coords[:, 1] < coords[axis, 1]) == lower)
+        i = jnp.argmin(jnp.where(active, value, jnp.inf))
+        s = (value[i] - value[axis]) / (value[xpoint] - value[axis])
+        return jnp.array([s, coords[i, 1], jnp.any(active)])
+
+    return locations, jnp.stack((side(True), side(False)))
+
+
+class ProfileFlux(NamedTuple):
+    """Normalized flux coordinates for JOREK transport and sources."""
+
+    diffusion: jax.Array
+    source: jax.Array
+
+
+def profile_flux(normalized, z, saddles):
+    if saddles is None:
+        return ProfileFlux(normalized, normalized)
+    # equil_info.get_psi_n reflects each private region across its own
+    # saddle. mod_sources instead reflects only below the lower null,
+    # always around the active separatrix at normalized flux one.
+    (sl, zl, lower), (su, zu, upper) = saddles
+    below = (lower != 0) & (z < zl)
+    above = (upper != 0) & (z > zu)
+    s = jnp.where(below & (normalized < sl), 2 * sl - normalized, normalized)
+    s = jnp.where(above & (s < su), 2 * su - s, s)
+    source = jnp.where(below & (normalized < 1.0), 2.0 - normalized, normalized)
+    return ProfileFlux(s, source)
 
 
 def _boundary_candidates(psi, boundary):
@@ -298,11 +334,11 @@ def _circular_fluxes_device(values, x, vertex, size, boundary):
     rz = x[vertex] * size[..., None]
     edges = boundary[vertex] if boundary.ndim == 1 else boundary
     if edges.shape[1] == 3:
-        locations = _diverted_locations(psi, rz, edges)
-        return locations[0], locations[3], jnp.array(True)
+        locations, saddles = _diverted_locations(psi, rz, edges, include_saddles=True)
+        return locations[0], locations[3], jnp.array(True), saddles
     bound, has_outer = _boundary_flux_device(psi, edges)
     axis = _axis_flux(psi, rz)
-    return axis, bound, has_outer
+    return axis, bound, has_outer, None
 
 
 _jit_boundary_flux = jax.jit(_boundary_flux_device)
@@ -315,7 +351,12 @@ def fixed_boundary_fluxes(state: Restart) -> tuple[float, float]:
     Use the active saddle for a diverted mesh and the limiter minimum
     otherwise. The stored diagnostic histories lag the restart by one step.
     """
-    axis, boundary, has_outer = jax.device_get(
+    axis, boundary, _ = _profile_geometry(state)
+    return axis, boundary
+
+
+def _profile_geometry(state):
+    axis, boundary, has_outer, saddles = jax.device_get(
         _jit_circular_fluxes(state.values, state.x, state.vertex, state.size, flux_search(state))
     )
     if not bool(has_outer):
@@ -323,4 +364,4 @@ def fixed_boundary_fluxes(state: Restart) -> tuple[float, float]:
     axis_val, bound_val = float(axis), float(boundary)
     if not np.isfinite(axis_val) or not axis_val < bound_val:
         raise ValueError("Could not locate a magnetic axis below the boundary flux")
-    return axis_val, bound_val
+    return axis_val, bound_val, saddles

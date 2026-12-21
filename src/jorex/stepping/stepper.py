@@ -78,7 +78,7 @@ def _assemble_199_general_device(
     modes=None,
     batch_size,
 ):
-    axis, bound, has_outer = _circular_fluxes_device(values, x, vertex, size, boundary)
+    axis, bound, has_outer, saddles = _circular_fluxes_device(values, x, vertex, size, boundary)
     valid_flux = jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
     bootstrap_table = None
     if physics.bootstrap is not None:
@@ -107,6 +107,7 @@ def _assemble_199_general_device(
             dt_prev,
             physics,
             bootstrap_table=bootstrap_table,
+            saddles=saddles,
             n_plane=n_plane,
             n_period=n_period,
             modes=modes,

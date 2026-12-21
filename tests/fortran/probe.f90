@@ -11,6 +11,7 @@ program probe
   type(type_element) :: element
   type(type_node) :: nodes(4)
   integer :: i,j
+  character(16) :: option
 
   if (n_order /= 3 .or. n_tor /= 3 .or. n_plane /= 4 .or. n_period /= 1 .or. &
       n_coord_tor /= 1 .or. n_gauss /= 4) error stop "Expected default cubic model 199 settings"
@@ -34,7 +35,8 @@ program probe
   end do
   close(11)
   allocate(matrix(n,n),rhs(n))
-  call element_matrix(element,nodes,.false.,0,0d0,0d0,0d0,0d0,[0d0,0d0],[0d0,0d0], &
+  call get_command_argument(1,option)
+  call element_matrix(element,nodes,option=='xpoint',0,0d0,0d0,0d0,0d0,[0d0,0d0],[0d0,0d0], &
                       matrix,rhs,1,1,n_tor)
   associate (w => thread_struct(1))
     write(10) w%eq_g,w%eq_s,w%eq_t,w%eq_p,w%eq_st,w%eq_ss,w%eq_tt

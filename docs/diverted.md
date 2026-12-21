@@ -83,6 +83,10 @@ The default scalar profiles have density one, pressure $DW(2-\psi_N)$ and signed
 
 Each null has four local cubic frames covering eight sectors. They share one value, two radial derivative degrees and two poloidal derivative degrees. The X-point derivatives remain active when `fix_axis_nodes` locks the polar axis. During a step JOREX searches the incident elements for the magnetic axis and active saddle. For two unequal saddle fluxes, the smaller one defines the last closed surface. When a displaced saddle falls on a sector seam where 2D Newton clips against the edge, JOREX refines the 1D saddle root along the incident edges before falling back to the shared vertex value. Sampling uses $\psi_N=(\psi-\psi_{axis})/(\psi_{sep}-\psi_{axis})$. Private flux also satisfies $\psi_N<1$, so use the cell label to identify it. Whole-domain integrals include private plasma, while core integrals exclude it.
 
+Transport profiles use both X-point locations to distinguish private
+flux from the core. See [cold-edge transport](transport-cutoffs.md)
+for the separate rules for sources, diffusivities and current drive.
+
 ## Scope and numerical checks
 
 - The branch uses fixed, analytic flux boundaries and horizontal plates. It requires positive major radius throughout the divertor and a plate beyond the innermost private surface. Very narrow layers can require more angular and leg panels. Geometry checks cover the Gauss points and a denser set of probes around each null.

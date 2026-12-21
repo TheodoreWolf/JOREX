@@ -17,6 +17,7 @@ import numpy as np
 
 from ..core.compensated import determinant, rounded
 from ..core.elements import gauss4
+from ..core.flux import ProfileFlux
 from ..core.fourier import Spectrum, cardinal_sum, combine
 from ..core.layout import FieldLayout, flatten_active_fields, unflatten_fields
 from ..core.layout import is_active as _is_active
@@ -391,6 +392,9 @@ def _neo_force(q, r, f, p, flux):
 
 def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None, rotation=None):
     q = jnp.asarray(q)
+    diffusion = source_flux = psi_norm
+    if isinstance(psi_norm, ProfileFlux):
+        diffusion, source_flux = psi_norm
     u, dr, dz, dp = q[:4]
     ur, uz, up, rho, temp = u[3:8]
     split = p.two_temperature
@@ -579,14 +583,14 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
         # projection onto B. Freeze only the inner trial variation. A
         # derivative of the full timestep must still see the background.
         base = background if background is not None and p.jorek_linearization else q
-        fr, fz = _neo_force(base, r, f, p, psi_norm)
+        fr, fz = _neo_force(base, r, f, p, diffusion)
         mr -= v * fr
         mz -= v * fz
         mp -= v * (br * fr + bz * fz)
     if p.has_sources:
         if psi_norm is None:
             raise ValueError("Source profiles require normalized flux")
-        particles, heat = sources(psi_norm, p)
+        particles, heat = sources(source_flux, p)
         mr -= v * particles * ur
         mz -= v * particles * uz
         mp -= (
@@ -615,9 +619,9 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
         if psi_norm is None:
             raise ValueError("Diffusivity profiles require normalized flux")
         if p.particle_diffusivity is not None:
-            d = p.particle_diffusivity.evaluate(psi_norm, d)
+            d = p.particle_diffusivity.evaluate(diffusion, d)
         if p.heat_diffusivity is not None:
-            k = p.heat_diffusivity.evaluate(psi_norm, k)
+            k = p.heat_diffusivity.evaluate(diffusion, k)
     if _is_active(d) or _is_active(p.d_parallel):
         density, density_k = diffuse(6, d, p.d_parallel, density, density_k)
     if split is not None:
@@ -628,7 +632,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             if settings.diffusivity is not None:
                 if psi_norm is None:
                     raise ValueError("Species conductivity requires normalized flux")
-                perp = settings.diffusivity.evaluate(psi_norm, perp)
+                perp = settings.diffusivity.evaluate(diffusion, perp)
             t = background[0, index] if implicit and p.jorek_linearization else u[index]
             if p.k_t_dependent:
                 # Model 750 sets dTi0_corr_dT and dTe0_corr_dT to zero.
@@ -651,7 +655,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             if _is_active(settings.heat) or settings.gaussians:
                 if psi_norm is None:
                     raise ValueError("Species heating requires normalized flux")
-                term += v * settings.source(psi_norm, p)
+                term += v * settings.source(source_flux, p)
             return diffuse(index, perp, parallel, term, zero)
 
         energy, energy_k = heat_flux(7, split.ion, energy)
@@ -921,6 +925,8 @@ def _project_jacobian(data, q, tests, trials, weights, dt, zeta, physics):
 def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     """Integrate all test and trial products on the 4x4 poloidal quadrature."""
     r, jac, basis = data["r"], data["jac"], data["basis"]
+    if "profile_flux" in data:
+        data = {**data, "psi_norm": data["profile_flux"]}
 
     def point(q, r, f, source, h, psi_norm, rotation):
         return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False, rotation=rotation)
@@ -1005,7 +1011,7 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
             data["f"][i],
             data["source"][i],
             tests[i],
-            data["psi_norm"][i],
+            jax.tree.map(lambda a: a[i], data["psi_norm"]),
             trials[i],
             None if rotation is None else rotation[i],
         )

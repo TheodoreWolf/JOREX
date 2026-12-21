@@ -209,6 +209,7 @@ def test_pressure_wave_from_namelist(model, name):
             "transport_600",
             {
                 "cutoffs_600": {4: 1.0e-5, 5: 1.0e-5},
+                "confined_600": {0: 1.0e-5, 2: 1.0e-5},
                 "pinch_600": {4: 1.0e-5, 6: 0.016},
                 "pinch_table_600": {4: 1.0e-5, 6: 0.016},
             },

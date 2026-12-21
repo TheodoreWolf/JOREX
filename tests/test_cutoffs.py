@@ -140,3 +140,96 @@ def test_invalid_cutoffs(model):
         model(cutoffs=TransportCutoffs(t_min=0))
     with pytest.raises(ValueError, match="ZK_par_neg"):
         model(cutoffs=TransportCutoffs(heat=HeatCutoffs(parallel=(0.1, -1))))
+
+
+@pytest.mark.parametrize("xcase", [1, 2, 3])
+def test_private_profiles_use_the_corresponding_saddle(xcase):
+    from jorex import diverted_equilibrium, initial_state
+    from jorex.core.flux import _profile_geometry, profile_flux
+
+    eq = diverted_equilibrium(4, 8, 1, 1, 3, xcase=xcase)
+    state = initial_state(eq, tstep=1e-4, seeds={})
+    # Reversing global degree order also reverses the two candidate groups.
+    state = replace(state, index=state.index.max() - state.index)
+    _, _, saddles = _profile_geometry(state)
+    lower, upper = xcase != 2, xcase != 1
+    np.testing.assert_array_equal(saddles[:, 2], [lower, upper])
+    if lower:
+        assert saddles[0, 1] == pytest.approx(-1.5)
+    if upper:
+        assert saddles[1, 1] == pytest.approx(1.5)
+    z = jnp.array([-1.7, 0.0, 1.7])
+    coord = jax.jit(profile_flux)(jnp.full(3, 0.8), z, saddles)
+    np.testing.assert_allclose(coord.diffusion, [1.2 if lower else 0.8, 0.8, 1.2 if upper else 0.8])
+    np.testing.assert_allclose(coord.source, [1.2 if lower else 0.8, 0.8, 0.8])
+
+
+def test_inactive_saddle_and_confined_current(tmp_path):
+    from jorex.core.flux import profile_flux
+
+    cfg = _options(
+        tmp_path,
+        600,
+        """
+        keep_current_prof_open=.false. keep_current_psin_cutoff=.9
+        keep_current_psin_sig=.02 keep_current_z_sig=.01
+    """,
+    )
+    p = cfg.physics.modular
+    assert p.current_cutoff == (0.9, 0.02, 0.01)
+    saddles = jnp.array([[1.0, -1.5, 1.0], [1.1, 1.6, 1.0]])
+    z = jnp.array([-1.9, -1.5, 0.0, 1.6, 1.9])
+    s = jnp.array([0.2, 0.2, 0.9, 0.2, 1.05])
+    coord = profile_flux(s, z, saddles)
+    np.testing.assert_allclose(coord.diffusion, [1.8, 0.2, 0.9, 0.2, 1.15])
+    mask = p.current_mask(s, z, saddles)
+    np.testing.assert_allclose(mask, [0, 0.5, 0.5, 0.5, 0], atol=1e-14)
+    with pytest.raises(ValueError, match="keep_current_z_sig"):
+        _options(tmp_path, 600, "keep_current_prof_open=.false. keep_current_z_sig=0.")
+
+
+def test_full_mhd_uses_private_flux_for_heat_transport():
+    from jorex import Diffusivity, diverted_equilibrium, initial_state
+    from jorex.core.mesh import CellRegion
+    from jorex.models.reference.kink import kink_inputs
+
+    eq = diverted_equilibrium(4, 8, 1, 1, 3, xcase=3, fix_axis_nodes=True)
+    state = initial_state(eq, model=710, n_plane=1, n_tor=1, tstep=1e-4, seeds={})
+    data, _ = kink_inputs(state, profile=eq.profiles)
+    upper = np.where(state.regions == CellRegion.UPPER_PRIVATE)[0][0]
+    norm = data["psi_norm"][upper, 0]
+    profile = jax.tree.map(lambda a: a[upper, 0], data["profile_flux"])
+    assert profile.diffusion == pytest.approx(2 - norm)
+    assert profile.source == pytest.approx(norm)
+    # Pure toroidal B, radial temperature gradient, test v_R=1.
+    q = jnp.zeros((4, 8)).at[0, 6:8].set(1.0).at[1, 7].set(1.0)
+    basis, source = jnp.array([[0.0, 1.0, 0.0]]), jnp.zeros((1, 3))
+    shape = Diffusivity(1.0, 0.0, 0.03, 1.0)
+    p = FullMHD(k_perp=0.1, heat_diffusivity=shape)
+    energy = weak_form(q, 1.0, 1.0, source, basis, p, profile)[0, 0, 7]
+    assert energy == pytest.approx(-shape.evaluate(profile.diffusion, 0.1))
+    assert abs(energy + shape.evaluate(norm, 0.1)) > 1e-4
+
+
+def test_private_750_projected_jacobian_matches_reflected_profile():
+    from jorex import Diffusivity, diverted_equilibrium, initial_state
+    from jorex.core.mesh import CellRegion
+    from jorex.models.model710 import plane_integrals
+    from jorex.models.reference.kink import kink_inputs
+    from jorex.physics.modular import FullTransport
+
+    eq = diverted_equilibrium(4, 8, 1, 1, 3, xcase=3, fix_axis_nodes=True)
+    state = initial_state(eq, model=750, n_plane=1, n_tor=1, tstep=1e-4, seeds={})
+    data, _ = kink_inputs(state, profile=eq.profiles)
+    upper = np.flatnonzero(state.regions == CellRegion.UPPER_PRIVATE)[0]
+    private = jax.tree.map(lambda x: x[upper], data)
+    p = FullMHD(
+        k_perp=0.1, heat_diffusivity=Diffusivity(1.0, 0.0, 0.03, 1.0), modular=FullTransport()
+    )
+    integrate = jax.jit(lambda d: plane_integrals(d, state.tstep, p))
+    mapped = integrate(private)
+    raw = {k: v for k, v in private.items() if k != "profile_flux"}
+    reflected = integrate({**raw, "psi_norm": 2 - raw["psi_norm"]})
+    for a, b in zip(mapped, reflected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-16)
+    assert np.linalg.norm(mapped[0] - integrate(raw)[0]) > 1e-8

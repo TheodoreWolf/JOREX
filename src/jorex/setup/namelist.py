@@ -606,7 +606,15 @@ def _physics(
             )
         extra = None
         if layout.modular:
+            cutoff = None
+            if not _logical(nml, "keep_current_prof_open", True):
+                cutoff = (
+                    real("keep_current_psin_cutoff", 0.98),
+                    real("keep_current_psin_sig", 0.01),
+                    real("keep_current_z_sig", 0.02),
+                )
             extra = ModularTransport(
+                current_cutoff=cutoff,
                 central_density=central_density,
                 v_pinch_gauss=real("v_pinch_gauss", 0.0),
                 v_pinch_psin=real("v_pinch_psin", 0.0),

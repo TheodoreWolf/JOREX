@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from ..core.elements import cubic_basis, fourier_basis, gauss4
+from ..core.flux import profile_flux
 from ..core.fourier import combine, synthesize, validate_spectrum
 from ..core.interpolation import interpolate
 from ..core.layout import FieldLayout
@@ -990,6 +991,7 @@ def reduced_element_system(
     physics: ReducedMHD,
     *,
     bootstrap_table=None,
+    saddles=None,
     n_plane=4,
     n_period=1,
     modes=None,
@@ -1044,10 +1046,14 @@ def reduced_element_system(
     )
     psi = fields[:, 0, 0]
     current = _reduced_current_source(radius, psi, psi_axis, psi_bnd, physics)
-    particles, heat = sources((psi - psi_axis) / (psi_bnd - psi_axis), physics)
     # The drive uses the first toroidal plane. Perpendicular transport
-    # instead samples the local flux on every plane in Model 199.
+    # samples the local flux on every plane, including the private regions.
     norm = (fields[..., 0] - psi_axis) / (psi_bnd - psi_axis)
+    z = rz[:, 0, 1]
+    flux = profile_flux(norm, z[:, None], saddles)
+    particles, heat = sources(flux.source[:, 0], physics)
+    if physics.modular is not None and physics.modular.current_cutoff is not None:
+        current *= physics.modular.current_mask(norm[:, 0], z, saddles)
     current = current[:, None]
     if physics.bootstrap is not None:
         current = current + _bootstrap_delta(
@@ -1055,9 +1061,9 @@ def reduced_element_system(
         )
     d, k = physics.d_perp, physics.zk_perp
     if physics.particle_diffusivity is not None:
-        d = physics.particle_diffusivity.evaluate(norm, d)
+        d = physics.particle_diffusivity.evaluate(flux.diffusion, d)
     if physics.heat_diffusivity is not None:
-        k = physics.heat_diffusivity.evaluate(norm, k)
+        k = physics.heat_diffusivity.evaluate(flux.diffusion, k)
     d_par = physics.d_par
     if cutoffs is not None:
         # Model 199 takes magnitudes of the background, unlike the flow models.
@@ -1072,7 +1078,11 @@ def reduced_element_system(
             k = cutoffs.heat.perpendicular_value(temp, k)
     parallel = None
     zk_par = physics.zk_par
-    species = None if split is None else species_coefficients(fields, norm, physics)
+    species = (
+        None
+        if split is None
+        else species_coefficients(fields, flux.diffusion, physics, source_flux=flux.source)
+    )
     modular = stress = None
     if flow is not None:
         density = corr_neg_temp(
@@ -1087,7 +1097,7 @@ def reduced_element_system(
             coeff, modular = modular_coefficients(
                 fields,
                 density,
-                norm,
+                flux.diffusion,
                 psi_bnd - psi_axis,
                 coeff,
                 physics,

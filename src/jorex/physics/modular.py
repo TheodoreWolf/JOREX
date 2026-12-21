@@ -33,6 +33,8 @@ class ModularTransport:
     eta_coul_log_dep: bool = field(default=True, metadata={"static": True})
     visco_old_setup: bool = field(default=False, metadata={"static": True})
     pinch_table: NumericalProfile | None = field(default=None, metadata={"static": True})
+    # None maintains the equilibrium current on open field lines as well.
+    current_cutoff: tuple[float, float, float] | None = None
 
     def validate(self):
         for k in ("eta_coul_log_dep", "visco_old_setup"):
@@ -45,6 +47,26 @@ class ModularTransport:
             check_real(getattr(self, k), k, nonnegative=True)
         for k in ("v_pinch_gauss", "v_pinch_psin"):
             check_real(getattr(self, k), k)
+
+        if self.current_cutoff is not None:
+            if not isinstance(self.current_cutoff, tuple) or len(self.current_cutoff) != 3:
+                raise ValueError("Expected current_cutoff=(center, flux width, vertical width)")
+            center, width, height = self.current_cutoff
+            check_real(center, "keep_current_psin_cutoff")
+            check_real(width, "keep_current_psin_sig", positive=True)
+            check_real(height, "keep_current_z_sig", positive=True)
+
+    def current_mask(self, normalized, z, saddles):
+        """JOREK current.f90 confines the maintained drive, including in private flux."""
+        if self.current_cutoff is None:
+            return jnp.ones_like(normalized)
+        center, width, height = self.current_cutoff
+        mask = 0.5 * (1 - jnp.tanh((normalized - center) / width))
+        if saddles is not None:
+            (_, zl, lower), (_, zu, upper) = saddles
+            mask *= jnp.where(lower != 0, 0.5 * (1 - jnp.tanh((zl - z) / height)), 1.0)
+            mask *= jnp.where(upper != 0, 0.5 * (1 - jnp.tanh((z - zu) / height)), 1.0)
+        return mask
 
     def pinch(self, normalized, width):
         if self.pinch_table is None:

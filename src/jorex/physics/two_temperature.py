@@ -166,7 +166,7 @@ def electron_ion_exchange(rho, ti, te, settings: TwoTemperature, *, per_particle
     )
 
 
-def species_coefficients(fields, flux, physics):
+def species_coefficients(fields, flux, physics, *, source_flux=None):
     """Evaluate both heat fluxes and exchange once on the nonlinear state."""
     cfg, flow = physics.two_temperature, physics.parallel
 
@@ -200,7 +200,7 @@ def species_coefficients(fields, flux, physics):
                 physics.cutoffs,
                 physics.modular,
             )
-        heating = model.source(flux[:, :1], physics)
+        heating = model.source((flux if source_flux is None else source_flux)[:, :1], physics)
         return _HeatPoint(parallel, slope, perp, heating), t, dt
 
     limits = physics.cutoffs

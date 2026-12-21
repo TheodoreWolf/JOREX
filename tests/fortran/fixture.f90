@@ -25,9 +25,10 @@ module phys_module
   real(8) :: eta, eta_num, visco, eta_ohmic, D_par, D_perp, ZK_par, ZK_perp
   real(8), parameter :: gamma=5d0/3d0, visco_num=0d0
   logical, parameter :: keep_current_prof=.false., eta_T_dependent=.false., visco_T_dependent=.false.
-  ! Inactive temperature and X-point branches.
+  ! Temperature dependence stays off. The optional X-point test straddles
+  ! both thresholds on the synthetic element.
   real(8), parameter :: T_0=1d0, T_max_eta=1d0, T_max_eta_ohm=1d0
-  real(8), parameter :: D_prof_neg_thresh=0d0, ZK_prof_neg_thresh=0d0, D_prof_neg=0d0, ZK_prof_neg=0d0
+  real(8), parameter :: D_prof_neg_thresh=1.1d0, ZK_prof_neg_thresh=0.8d0, D_prof_neg=0.17d0, ZK_prof_neg=0.13d0
 end module
 
 module tr_module

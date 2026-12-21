@@ -47,3 +47,29 @@ species independently. The [six-step reference](../tests/data/trajectories/cutof
 uses the same initial state and timestep as
 [transport_600](../tests/data/trajectories/transport_600/input). Both are
 limiter runs. No diverted Fortran trajectory is implied by this comparison.
+
+Run `pytest tests/test_fortran.py -k xpoint --jorek-src=/path/to/JOREK`
+with the default cubic settings to compile the pinned Model 199 element.
+This compares the residual and all 288 × 288 matrix entries on a curved
+element whose density and temperature cross their thresholds at different
+points. The same element with the X-point switch off supplies the control.
+
+## Private flux and current drive
+
+A point beyond an X-point can have the same normalized flux as one in
+the core. When evaluating a diffusivity profile, JOREX reflects a value
+$s<s_X$ to $2s_X-s$ below the lower null or above the upper null.
+Each null uses its own $s_X$, including the inactive null in an unbalanced
+configuration. The magnetic axis and active separatrix still define the
+normalization. As in JOREK's `mod_sources`, particle and heat sources
+reflect only below the lower null, using $2-s$ for $s<1$. Stored flux
+and diagnostic coordinates stay unchanged.
+
+In Model 600, `keep_current_prof_open=.false.` multiplies the maintained
+current by a smooth step centered at `keep_current_psin_cutoff` (0.98)
+with width `keep_current_psin_sig` (0.01). Each X-point adds a vertical
+step of width `keep_current_z_sig` (0.02) on its private side. The
+default keeps the drive on open field lines. The [confined-current
+case](../tests/data/trajectories/confined_600/input) checks the flux
+step against JOREK. The vertical masks and the profile reflections have
+analytic and element-level checks on diverted grids.

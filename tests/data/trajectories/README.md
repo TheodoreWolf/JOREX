@@ -58,7 +58,7 @@ Use a clean build for each configuration. Most cases use five stored harmonics, 
 | axisymmetric_199 | axisymmetric_199, built with one harmonic and one plane | 1 |
 | wave_303, gear_303, bicg_303, angular_303, drift_303, neo_303, newton_303, rmp_303, rmp_second_303, undriven_303 | wave_303 | 3 |
 | exchange_401, control_401, gear_401, drift_401, rotation_401, newton_401, rmp_401, undriven_401 | exchange_401 | 3 |
-| transport_600, pinch_600, pinch_table_600, cutoffs_600 | transport_600 | 3 |
+| transport_600, pinch_600, pinch_table_600, cutoffs_600, confined_600 | transport_600 | 3 |
 | species_600, heat_table_600, viscous_600, parallel_heat_600, old_viscosity_600 | species_600 | 3 |
 | bootstrap_303, nobootstrap_303 | bootstrap_303 | 3 |
 | bootstrap_401, nobootstrap_401, bootstrap_circle_401 (analytic radius) | bootstrap_401 | 3 |
@@ -317,5 +317,10 @@ steps of length 180 activate a parallel temperature floor, a perpendicular
 heat replacement and a particle diffusivity replacement. The test compares
 the signed change in the final density and temperature coefficients against
 the control in addition to checking the mode energies and velocity history.
-See [transport cutoffs](../../../docs/transport-cutoffs.md) for the
-model-dependent switches.
+
+`confined_600` uses the same control. Setting `keep_current_prof_open=.false.`
+with a cutoff at 0.94 and a width of 0.03 changes the final current
+coefficients by 3.06% in relative norm. Check both the signed current
+and poloidal flux changes. As this is a limiter, the vertical masks stay
+inactive. See [cold-edge transport](../../../docs/transport-cutoffs.md)
+for the model-dependent switches and diverted-grid checks.

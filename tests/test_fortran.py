@@ -32,7 +32,7 @@ def fortran_probe(pytestconfig, tmp_path_factory):
     return work / "probe"
 
 
-def _reference(probe, work, element):
+def _reference(probe, work, element, *options):
     values, deltas, x, size, params = element
     with (work / "element.bin").open("wb") as stream:
         np.asarray(params, dtype=np.float64).tofile(stream)
@@ -40,7 +40,7 @@ def _reference(probe, work, element):
         for vertex in range(4):
             for array in (x, values, deltas):
                 array[vertex].ravel(order="F").tofile(stream)
-    subprocess.run([probe], cwd=work, check=True)
+    subprocess.run([probe, *options], cwd=work, check=True)
     with (work / "reference.bin").open("rb") as stream:
 
         def read(*shape):
@@ -129,6 +129,32 @@ def _compare_system(element, reference, *, restart=False):
 
 def test_element_system(reference, synthetic_element):
     _compare_system(synthetic_element, reference)
+
+
+def test_xpoint_transport(fortran_probe, tmp_path, synthetic_element, reference):
+    """Activate the two replacements on different subsets of one element."""
+    from jorex import HeatCutoffs, ReducedMHD, TransportCutoffs
+    from jorex.models.model199 import reduced_element_system
+
+    expected = _reference(fortran_probe, tmp_path, synthetic_element, "xpoint")
+    masks = np.abs(expected["fields"][..., 0, 4:6]) < [1.1, 0.8]
+    assert np.all(masks.any(axis=(0, 1, 2))) and np.all((~masks).any(axis=(0, 1, 2)))
+    assert np.any(masks[..., 0] != masks[..., 1])
+    for key in ("matrix", "rhs"):
+        assert np.linalg.norm(expected[key] - reference[key]) > 1e-6
+    *inputs, params = synthetic_element
+    options = params._asdict()
+    dt, prev = options.pop("dt"), options.pop("dt_prev")
+    physics = ReducedMHD(
+        **options,
+        keep_current=False,
+        eta_t_dependent=False,
+        visco_t_dependent=False,
+        cutoffs=TransportCutoffs(density=(1.1, 0.17), heat=HeatCutoffs(perpendicular=(0.8, 0.13))),
+    )
+    matrix, rhs = jax.jit(reduced_element_system)(*inputs, 0.0, 1.0, dt, prev, physics)
+    _compare("X-point RHS", rhs, expected["rhs"], k=64)
+    _compare("X-point matrix", matrix, expected["matrix"], k=64)
 
 
 def test_restart_element(fortran_probe, tmp_path, pytestconfig, synthetic_element):

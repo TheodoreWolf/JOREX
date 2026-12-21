@@ -270,7 +270,7 @@ def interpolate_planes_device(
     psi_grid = values[vertex, 0, :, 0] * size
     edges = boundary[vertex] if boundary.ndim == 1 else boundary
     if edges.shape[1] == 3:
-        locations = _diverted_locations(psi_grid, rz_grid, edges)
+        locations, saddles = _diverted_locations(psi_grid, rz_grid, edges, include_saddles=True)
         axis, bound, has_outer = locations[0], locations[3], jnp.array(True)
     else:
         bound, has_outer = _boundary_flux_device(psi_grid, edges)
@@ -295,6 +295,8 @@ def interpolate_planes_device(
         "psi_axis": axis,
         "psi_bnd": bound,
     }
+    if edges.shape[1] == 3:
+        out["saddles"] = saddles
 
     if second:
         mode = (jnp.arange(n_tor) + 1) // 2 * n_period

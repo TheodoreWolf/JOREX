@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...core.compensated import determinant, rounded, two_product
-from ...core.flux import flux_search
+from ...core.flux import flux_search, profile_flux
 from ...core.fourier import Spectrum, validate_spectrum
 from ...core.ordered_inputs import _interpolate_device, _sample_planes, interpolate_planes_device
 from ...core.restart import Restart
@@ -382,6 +382,8 @@ def kink_inputs_device(
         "q": _plane_fields_device(metrics, jac, g["eq_g"], g["eq_s"], g["eq_t"], g["eq_p"]),
         "psi_norm": (psi - axis) / (bound - axis),
     }
+    if "saddles" in g:
+        data["profile_flux"] = profile_flux(data["psi_norm"], g["y_g"], g["saddles"])
     if bootstrap is not None:
         if profiles is None:
             raise ValueError("Bootstrap requires equilibrium profiles")

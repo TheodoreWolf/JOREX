@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..core.flux import fixed_boundary_fluxes
+from ..core.flux import _profile_geometry
 from ..core.restart import Restart
 from ..models.model199 import ReducedMHD, reduced_element_system
 from ..models.model710 import FullMHD, GearStep, batches
@@ -57,6 +57,7 @@ def _reduced_batch(
     n_period,
     bootstrap_table=None,
     modes=None,
+    saddles=None,
 ):
     return jax.vmap(
         lambda v, d, coords, sz: reduced_element_system(
@@ -70,6 +71,7 @@ def _reduced_batch(
             dt_prev,
             physics,
             bootstrap_table=bootstrap_table,
+            saddles=saddles,
             n_plane=n_plane,
             n_period=n_period,
             modes=modes,
@@ -88,7 +90,7 @@ def _reduced_batches(state, physics, dt_prev, batch_size):
         if physics.bootstrap is None
         else bootstrap_surfaces(state, f0=physics.f0, options=physics.bootstrap)
     )
-    axis, bound = fixed_boundary_fluxes(state)
+    axis, bound, saddles = _profile_geometry(state)
     ne = len(state.vertex)
     vals = jnp.asarray(state.values)
     dlts = jnp.asarray(state.deltas)
@@ -114,6 +116,7 @@ def _reduced_batches(state, physics, dt_prev, batch_size):
             state.n_period,
             bootstrap_table,
             modes=state.modes,
+            saddles=saddles,
         )
         count = min(batch_size, ne - start)
         yield start, a[:count], b[:count]
