@@ -22,6 +22,7 @@ from ..core.layout import FieldLayout, flatten_active_fields, unflatten_fields
 from ..core.layout import is_active as _is_active
 from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap
+from ..physics.cutoffs import TransportCutoffs
 from ..physics.modular import FullTransport, full_resistivity
 from ..physics.neutrals import FluidNeutrals, neutral_sources
 from ..physics.ohmic import heating, second_phi
@@ -65,6 +66,7 @@ _FULL_DYNAMIC_FIELDS = (
     "two_temperature",
     "modular",
     "neutrals",
+    "cutoffs",
 )
 _FULL_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -150,6 +152,7 @@ class FullMHD:
     two_temperature: TwoTemperature | None = None
     modular: FullTransport | None = None
     neutrals: FluidNeutrals | None = None
+    cutoffs: TransportCutoffs | None = None
 
     @property
     def model(self):
@@ -223,8 +226,12 @@ class FullMHD:
             (self.two_temperature is None) != (self.profile.electron_temperature is None)
         ):
             raise ValueError("Full MHD temperature fields must match the equilibrium profiles")
+        if self.cutoffs is not None:
+            if not isinstance(self.cutoffs, TransportCutoffs):
+                raise TypeError("Expected TransportCutoffs")
+            self.cutoffs.validate()
         for k, x in vars(self).items():
-            if k in ("two_temperature", "modular", "neutrals"):
+            if k in ("two_temperature", "modular", "neutrals", "cutoffs"):
                 continue
             if k == "bootstrap":
                 if x is not None:
@@ -333,6 +340,10 @@ def _resistivity(temp, p, coefficient):
     t_eff = jnp.where(capped, p.t_max_eta, t) / p.profile.t0
     eta = coefficient / (t_eff * jnp.sqrt(t_eff))
     slope = -coefficient * 1.5 / (t * t * jnp.sqrt(t)) * (p.profile.t0 * math.sqrt(p.profile.t0))
+    if p.cutoffs is not None:
+        low = temp < p.cutoffs.t_min
+        eta = jnp.where(low, coefficient * (p.cutoffs.t_min / p.profile.t0) ** -1.5, eta)
+        capped = capped | low
     return eta, jnp.where(capped, 0.0, slope)
 
 
@@ -538,7 +549,13 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             mu_axis = p.profile.t0 if split is None else split.electron.t_0
             t_mu = _transport_temperature(electron, p)
             if p.modular is not None:
-                t_mu = jnp.clip(t_mu, p.modular.t_min, p.modular.t_max_visco)
+                t_mu = jnp.where(
+                    electron < p.modular.t_min,
+                    p.modular.t_min,
+                    jnp.minimum(t_mu, p.modular.t_max_visco),
+                )
+            elif p.cutoffs is not None:
+                t_mu = jnp.where(electron < p.cutoffs.t_min, p.cutoffs.t_min, t_mu)
             t_mu = t_mu / mu_axis
             mu = mu / (t_mu * jnp.sqrt(t_mu))
         mr, mz = mr + (mu * sr), mz + (mu * sz)
@@ -612,13 +629,25 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
                 if psi_norm is None:
                     raise ValueError("Species conductivity requires normalized flux")
                 perp = settings.diffusivity.evaluate(psi_norm, perp)
+            t = background[0, index] if implicit and p.jorek_linearization else u[index]
             if p.k_t_dependent:
                 # Model 750 sets dTi0_corr_dT and dTe0_corr_dT to zero.
                 # Freeze kappa in the inner solve, retaining its response
                 # to the evolved background in the outer derivative.
-                t = background[0, index] if implicit and p.jorek_linearization else u[index]
                 temperature = jnp.maximum(t, 1.0e-12) / settings.t_0
                 parallel = jnp.minimum(parallel * temperature**2.5, p.k_parallel_max)
+            if p.cutoffs is not None:
+                limits = p.cutoffs.heat if index == 7 else p.cutoffs.electron
+                parallel, _ = limits.parallel_value(
+                    t,
+                    parallel,
+                    0.0,
+                    settings.zk_par,
+                    settings.t_0,
+                    p.k_t_dependent,
+                    p.cutoffs,
+                    p.modular,
+                )
             if _is_active(settings.heat) or settings.gaussians:
                 if psi_norm is None:
                     raise ValueError("Species heating requires normalized flux")
@@ -627,12 +656,23 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
 
         energy, energy_k = heat_flux(7, split.ion, energy)
         electrons, electron_k = heat_flux(8, split.electron, electrons)
-    elif _is_active(k) or _is_active(p.k_parallel):
+    elif _is_active(k) or _is_active(p.k_parallel) or p.cutoffs is not None:
         parallel = p.k_parallel
         if p.k_t_dependent:
             t_k = _transport_temperature(temp, p) / p.profile.t0
             parallel = parallel * (t_k * t_k * jnp.sqrt(t_k))
             parallel = jnp.where(parallel > p.k_parallel_max, p.k_parallel_max, parallel)
+        if p.cutoffs is not None:
+            parallel, _ = p.cutoffs.heat.parallel_value(
+                temp,
+                parallel,
+                0.0,
+                p.k_parallel,
+                p.profile.t0,
+                p.k_t_dependent,
+                p.cutoffs,
+                p.modular,
+            )
         energy, energy_k = diffuse(7, k, parallel, energy, zero)
     if p.neutrals is not None:
         # At rest, ionized particles dilute velocity. The parallel

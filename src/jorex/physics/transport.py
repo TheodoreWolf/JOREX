@@ -44,6 +44,7 @@ def transport(
     eta_t_dependent=True,
     visco_t_dependent=True,
     signed=False,
+    t_min=None,
 ) -> Transport:
     """Evaluate model 199 at signed quadrature temperatures in JOREK units.
 
@@ -54,7 +55,7 @@ def transport(
     t_0 = jnp.asarray(t_0, dtype=jnp.float64)
     temperature = jnp.asarray(temperature, dtype=jnp.float64)
     corrected = corr_neg_temp(
-        temperature if signed else jnp.abs(temperature),
+        jnp.where(signed, temperature, jnp.abs(temperature)),
         t_1=t_1,
         t_min_neg=t_min_neg,
         corr_neg_temp_coef=corr_neg_temp_coef,
@@ -70,5 +71,14 @@ def transport(
 
     resistivity, d_eta = coefficient(eta, eta_t_dependent, t_max_eta)
     viscosity, d_visco = coefficient(visco, visco_t_dependent)
+    # The 303/401 X-point branch limits induction and viscosity only.
+    # Ohmic heating retains its own continuation and high-temperature cap.
+    if t_min is not None:
+        low = temperature < t_min
+        factor = (t_min / t_0) ** -1.5
+        resistivity = jnp.where(low & eta_t_dependent, eta * factor, resistivity)
+        viscosity = jnp.where(low & visco_t_dependent, visco * factor, viscosity)
+        d_eta = jnp.where(low, 0.0, d_eta)
+        d_visco = jnp.where(low, 0.0, d_visco)
     ohmic, d_ohm = coefficient(eta_ohmic, eta_t_dependent, t_max_eta_ohm)
     return Transport(resistivity, viscosity, ohmic, d_eta, d_visco, d_ohm)

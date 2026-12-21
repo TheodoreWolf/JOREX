@@ -77,3 +77,32 @@ def test_direct_fprofile_device_equilibrium():
     device = solve_equilibrium(mesh, profiles, method="newton", backend="jax")
     np.testing.assert_allclose(device.psi, host.psi, atol=2.0e-10, rtol=0)
     np.testing.assert_allclose(device.current, host.current, atol=1.0e-8, rtol=0)
+
+
+def test_prescribed_flux_and_implicit_gradient():
+    from jorex import boundary_nodes
+
+    mesh = polar_mesh(7, 10, 10.0, 0.0, 1.0, fix_axis_nodes=True)
+    profile = load_namelist(DATA / "aligned_199/input", 199).physics.equilibrium
+    nodes = boundary_nodes(mesh)
+    r = mesh.x[nodes, 0, 0]
+    table = np.column_stack((0.3 + 0.0003 * r**2, 0.0006 * r, np.zeros_like(r)))
+    host = solve_equilibrium(mesh, profile, method="newton", external_flux=table)
+    run = prepare_equilibrium(mesh, profile, external_flux=table)
+    device = run()
+    assert device.converged
+    np.testing.assert_allclose(host.psi[nodes, 0], table[:, 0], atol=1e-14)
+    np.testing.assert_allclose(host.boundary_flux, table[:, 0].min(), atol=1e-12)
+    np.testing.assert_allclose(device.psi, host.psi, atol=1e-10)
+    np.testing.assert_allclose(device.axis_flux, host.axis_flux, atol=1e-10)
+
+    def observable(scale):
+        eq = run(scale)
+        return eq.axis_flux + jnp.mean(eq.psi[:, 0])
+
+    h = 1e-4
+    numeric = (observable(1 + h) - observable(1 - h)) / (2 * h)
+    np.testing.assert_allclose(jax.grad(observable)(1.0), numeric, rtol=1e-7)
+
+    with pytest.raises(ValueError, match="finite rows"):
+        solve_equilibrium(mesh, profile, external_flux=table[:-1])

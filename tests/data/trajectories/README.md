@@ -53,12 +53,12 @@ Use a clean build for each configuration. Most cases use five stored harmonics, 
 | Input directory or directories | Directory containing initial.h5 | Ranks |
 | --- | --- | ---: |
 | tearing_199, tear_long, newton_199 | tearing_199 | 3 |
-| aligned_199, rectangle_199, shaped_199, square_polar_199, eqdsk_199 | each case itself | 3 |
+| aligned_199, rectangle_199, shaped_199, square_polar_199, eqdsk_199, poloidal_199 | each case itself | 3 |
 | direct_199 | direct_199 | 1 |
 | axisymmetric_199 | axisymmetric_199, built with one harmonic and one plane | 1 |
 | wave_303, gear_303, bicg_303, angular_303, drift_303, neo_303, newton_303, rmp_303, rmp_second_303, undriven_303 | wave_303 | 3 |
 | exchange_401, control_401, gear_401, drift_401, rotation_401, newton_401, rmp_401, undriven_401 | exchange_401 | 3 |
-| transport_600, pinch_600, pinch_table_600 | transport_600 | 3 |
+| transport_600, pinch_600, pinch_table_600, cutoffs_600 | transport_600 | 3 |
 | species_600, heat_table_600, viscous_600, parallel_heat_600, old_viscosity_600 | species_600 | 3 |
 | bootstrap_303, nobootstrap_303 | bootstrap_303 | 3 |
 | bootstrap_401, nobootstrap_401, bootstrap_circle_401 (analytic radius) | bootstrap_401 | 3 |
@@ -124,7 +124,7 @@ For `bootstrap_circle_401` only, use [the analytic radius](../../../UPSTREAM_JOR
 
 The `initial.h5` files are a common starting condition. JOREX never reads later states to correct its evolution. The startup tests also build the mesh, Grad–Shafranov equilibrium and perturbations from `startup.input` without using the initial checkpoint. The mesh test compares the coordinates before allowing a small coordinate tolerance for diagnostics. In particular, curved surfaces found independently need not have identical floating-point vertices.
 
-The stored harmonics are the mean followed by cosine and sine pairs. For step-zero Model 199 starts, rescale the original 1e-10 vorticity perturbation to `1e-5 * [1, -0.35, 0.45, 0.8]`. For `linear_710` and `polar_710` rescale the 1e-12 A₃ perturbation to `1e-6 * [1, -0.35, 0.45, 0.8]`. The `tearing_199` family instead continues from step one. Multiply both fields and differences of its nonzero slots by `1e4 * [1, -0.35, 0.45, 0.8]` to preserve Gear history. The equilibrium is unchanged.
+The stored harmonics are the mean followed by cosine and sine pairs. For step-zero Model 199 starts, rescale the original 1e-10 vorticity perturbation to `1e-5 * [1, -0.35, 0.45, 0.8]`. For `poloidal_199` use `1e-4 * [1, -0.35, 0.45, 0.8]` on the same spatial seed, scaling the nonzero slots of both values and deltas. For `linear_710` and `polar_710` rescale the 1e-12 A₃ perturbation to `1e-6 * [1, -0.35, 0.45, 0.8]`. The `tearing_199` family instead continues from step one. Multiply both fields and differences of its nonzero slots by `1e4 * [1, -0.35, 0.45, 0.8]` to preserve Gear history. The equilibrium is unchanged.
 
 For the wave and exchange starts, use the original step-zero vorticity cosine divided by 1e-12 as the spatial shape, including all derivative coefficients. Zero all perturbed slots, then give that shape the amplitudes below. The two thermal seeds are only for Model 401. For Taylor–Galerkin, multiply the parallel perturbation by 32 in Model 303 and 128 in Model 401. The stronger 401 seed resolves the change in kinetic energy on both CPU and GPU.
 
@@ -232,7 +232,7 @@ Model 600 supports the pure-plasma configurations with parallel flow and either 
 
 In Python, `ReducedMHD(parallel=ParallelFlow(), modular=ModularTransport(...))` selects Model 600. Add `two_temperature=TwoTemperature(...)` for separate species. Use the same central density in both settings. The species normalization supplies it for the split equations. The namelist reader sets both from `central_density`. Viscous heat goes into the combined pressure or the ions. Its two coefficients are independent of the momentum viscosities. The Coulomb logarithm scales resistivity relative to the center. A nonpositive logarithm makes an enabled step invalid. The [upstream notes](../../../UPSTREAM_JOREK_ISSUES.md#the-coulomb-log-correction-rescales-the-resistivity-slopes-twice) describe the coefficient derivatives and the density factor in collisional exchange.
 
-Use `transport_600/startup.input` or `species_600/startup.input` for a native equilibrium. To reproduce the reference starts, use the same spatial seed and amplitudes as the wave and exchange cases above. For `species_600` multiply Vpar by 32, set u = 0.013 Vpar and set ω = −40 u for the perturbed slots. The larger signal makes the viscous work measurable. Advance without reseeding. All seven captures use unmodified Fortran builds.
+Use `transport_600/startup.input` or `species_600/startup.input` for a native equilibrium. To reproduce the reference starts, use the same spatial seed and amplitudes as the wave and exchange cases above. For `species_600` multiply Vpar by 32, set u = 0.013 Vpar and set ω = −40 u for the perturbed slots. The larger signal makes the viscous work measurable. Advance without reseeding. These captures use unmodified Fortran builds.
 
 ```bash
 python tools/replay_trajectory.py --initial "$D/transport_600/initial.h5" \
@@ -298,3 +298,24 @@ The table compares the change in the specified final field coefficients after su
 | ohmic_750 | Te | 2.72e-5 | | |
 
 The six diffusive-neutral fixtures (`neutral_750`, `neutral_single_750`, `neutral_diffusion_750`, `ionization_cost_750`, `neutral_gear_750` and `recombination_750`) exercise ionization, recombination, radiative cooling, anisotropic neutral diffusion, fourth-order neutral hyperdiffusion, single- vs. two-temperature layouts and variable-step Gear integration. Run `python -m pytest tests/test_neutrals.py tests/test_reference_runs.py -k 'neutral or recombination'` to verify both standalone balances and signed neutral/plasma responses against `neutral_750`.
+
+
+## Prescribed poloidal field and cold transport controls
+
+`poloidal_199` uses a 9 by 16 polar grid and a periodic table of 65
+boundary points including the repeated endpoint. The input imposes
+$\psi=0.002\cos(t)+0.001\sin(2t)$ on
+$(R,Z)=(10+\cos(t),1.12\sin(t))$. Generate the initial state using
+`startup.input`, rescale as above and take six steps of length 80 with
+`input`. Both initializations and the shared-restart replay are tested.
+With the usual 1e-5 seed, the first-step mean kinetic energy was about
+6e-19 and differed by 1.32% between independent starts. Increasing the
+seed tenfold makes the response measurable at the standard tolerance.
+
+`cutoffs_600` shares the initial restart of `transport_600`. The six
+steps of length 180 activate a parallel temperature floor, a perpendicular
+heat replacement and a particle diffusivity replacement. The test compares
+the signed change in the final density and temperature coefficients against
+the control in addition to checking the mode energies and velocity history.
+See [transport cutoffs](../../../docs/transport-cutoffs.md) for the
+model-dependent switches.

@@ -89,6 +89,14 @@ def build_solver(fe, profiles, method, tolerance, max_iterations, relaxation):
     pad = bands.shape[1] * bands.shape[2] - n
     rz = jnp.asarray(fe.rz) if fe.collapsed else None
     points = jnp.asarray(_quadrature()[0])
+    # Eliminate nonzero Dirichlet data once on the fixed geometry. The
+    # device solve and both implicit solves operate on homogeneous increments.
+    if fe.wall is not None:
+        wall = jnp.asarray(fe.wall)
+        wall_samples = jnp.asarray((fe.value @ fe.wall).reshape(-1, 16))
+        load = fe.stiffness(fe.area / fe.r) @ fe.wall
+        load[_fixed_blocks(fe.mesh)] = 0.0
+        wall_load = jnp.asarray(load)
 
     def axis_row(psi, flux):
         coeff = psi[nodes].reshape(size.shape) * size
@@ -132,10 +140,16 @@ def build_solver(fe, profiles, method, tolerance, max_iterations, relaxation):
 
     def evaluate(psi, scales):
         flux = jnp.einsum("eqi,ei->eq", h, psi[nodes])
-        row = axis_row(psi, flux)
-        axis = row @ psi
+        total = psi
+        if fe.wall is not None:
+            total = total + wall
+            flux = flux + wall_samples
+        row = axis_row(total, flux)
+        axis = row @ total
         load = project(source(flux, axis, scales))
         residual = matvec(bands, psi) + load
+        if fe.wall is not None:
+            residual = residual + wall_load
         error = jnp.linalg.norm(residual) / jnp.linalg.norm(load)
         return flux, axis, row, residual, error
 
@@ -158,7 +172,10 @@ def build_solver(fe, profiles, method, tolerance, max_iterations, relaxation):
     @jax.custom_jvp
     def root(scales):
         lu = factor(bands)
-        initial = solve_bands(bands, lu, -project(jnp.ones_like(radius)))
+        rhs = -project(jnp.ones_like(radius))
+        if fe.wall is not None:
+            rhs = rhs - wall_load
+        initial = solve_bands(bands, lu, rhs)
 
         def cond(carry):
             iteration, _, (_, axis, _, _, error) = carry
@@ -208,8 +225,12 @@ def build_solver(fe, profiles, method, tolerance, max_iterations, relaxation):
         psi, it = root(scales)
         _, axis, _, _, error = evaluate(psi, scales)
         converged = (axis < 0.0) & jnp.isfinite(axis) & (error < tolerance)
+        nodal = psi[index]
+        if fe.wall is not None:
+            nodal = (psi + wall)[index].at[:, 0].add(fe.contact)
+            axis = axis + fe.contact
         return EquilibriumSolution(
-            psi[index], axis, jax.lax.stop_gradient(error), it.astype(jnp.int32), converged
+            nodal, axis, jax.lax.stop_gradient(error), it.astype(jnp.int32), converged
         )
 
     return solve

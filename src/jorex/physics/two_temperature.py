@@ -178,7 +178,7 @@ def species_coefficients(fields, flux, physics):
 
     rho, drho = corrected(fields[..., 4], flow.rho_1, flow.rho_min_neg, flow.corr_neg_dens_coef)
 
-    def species(temp, model):
+    def species(temp, model, cutoffs):
         t, dt = corrected(temp, physics.t_1, physics.t_min_neg, physics.corr_neg_temp_coef)
         parallel, slope = model.zk_par, 0.0
         if flow.zkpar_t_dependent:
@@ -188,11 +188,24 @@ def species_coefficients(fields, flux, physics):
         perp = model.zk_perp
         if model.diffusivity is not None:
             perp = model.diffusivity.evaluate(flux, perp)
+        if cutoffs is not None:
+            perp = cutoffs.perpendicular_value(temp, perp)
+            parallel, slope = cutoffs.parallel_value(
+                temp,
+                parallel,
+                slope,
+                model.zk_par,
+                model.t_0,
+                flow.zkpar_t_dependent,
+                physics.cutoffs,
+                physics.modular,
+            )
         heating = model.source(flux[:, :1], physics)
         return _HeatPoint(parallel, slope, perp, heating), t, dt
 
-    ion, ti, dti = species(fields[..., 5], cfg.ion)
-    electron, te, dte = species(fields[..., 7], cfg.electron)
+    limits = physics.cutoffs
+    ion, ti, dti = species(fields[..., 5], cfg.ion, limits and limits.heat)
+    electron, te, dte = species(fields[..., 7], cfg.electron, limits and limits.electron)
     ex = electron_ion_exchange(rho, ti, te, cfg, per_particle=physics.model == 600)
     slopes = Exchange(ex.heating, ex.density * drho, ex.ion * dti, ex.electron * dte)
     return _SpeciesPoint(ion, electron, slopes, ti, te)

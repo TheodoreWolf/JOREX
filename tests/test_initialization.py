@@ -48,12 +48,16 @@ def test_uniform_current_and_axis_extremum():
     assert eq.axis_flux < 0 and np.all(state.deltas == 0)
 
 
-@pytest.mark.parametrize("name", ["rectangle_199", "polar_710", "shaped_199", "square_polar_199"])
+@pytest.mark.parametrize(
+    "name", ["rectangle_199", "poloidal_199", "polar_710", "shaped_199", "square_polar_199"]
+)
 def test_generated_equilibrium_against_fortran(name):
     root = DATA / name
     expected = load_restart(root / "initial.h5")
     model = expected.model
     amplitudes = np.array([1.0, -0.35, 0.45, 0.8]) * (1.0e-6 if model == 710 else 1.0e-5)
+    if name == "poloidal_199":
+        amplitudes *= 10  # Resolve the otherwise tiny mean kinetic energy.
     state, config = initialize_from_namelist(
         root / "startup.input",
         model,

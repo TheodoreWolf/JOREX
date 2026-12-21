@@ -188,11 +188,11 @@ def _radial_coefficients(ellip, tria_u, tria_l, quad_u, quad_l):
         raise ValueError("The polar boundary must be single valued in geometric angle")
     radius = np.hypot(r, z)
     radius[-1] = radius[0]
-    return _radius_spectrum(theta, radius)
+    return _periodic_spectrum(theta, radius)
 
 
-def _radius_spectrum(theta, radius):
-    spline = CubicSpline(theta, radius, bc_type="periodic")
+def _periodic_spectrum(theta, values):
+    spline = CubicSpline(theta, values, bc_type="periodic")
     sample = spline(2 * np.pi * np.arange(256) / 256)
     modes = np.fft.rfft(sample, norm="forward")[:-1]
     modes[1:] *= 2
@@ -216,7 +216,7 @@ def _contour_coefficients(contour, r_geo, z_geo):
     theta = np.r_[angle, angle[0] + 2 * np.pi]
     if np.any(radius == 0) or np.any(np.diff(theta) <= 0) or np.any(np.diff(theta) >= np.pi):
         raise ValueError("Expected an ordered star-shaped boundary enclosing R_geo,Z_geo")
-    return _radius_spectrum(theta, np.r_[radius, radius[0]])
+    return _periodic_spectrum(theta, np.r_[radius, radius[0]])
 
 
 def _polar_mesh(x, n_pol, fix_axis_nodes):

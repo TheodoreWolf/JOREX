@@ -20,6 +20,7 @@ from ..core.interpolation import interpolate
 from ..core.layout import FieldLayout
 from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap, _bootstrap_delta
+from ..physics.cutoffs import TransportCutoffs
 from ..physics.modular import ModularPoint, ModularTransport, modular_coefficients
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from ..physics.sources import sources, validate_gaussians
@@ -62,6 +63,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "neoclassical",
     "modular",
     "nu_phi_source",
+    "cutoffs",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -204,6 +206,7 @@ class ReducedMHD:
     modular: ModularTransport | None = None
     # Relax the poloidal flow toward equilibrium.potential / F0.
     nu_phi_source: float = 0.0
+    cutoffs: TransportCutoffs | None = None
 
     @property
     def layout(self) -> FieldLayout:
@@ -241,6 +244,10 @@ class ReducedMHD:
         return obj
 
     def __post_init__(self):
+        if self.cutoffs is not None:
+            if not isinstance(self.cutoffs, TransportCutoffs):
+                raise TypeError("Expected TransportCutoffs")
+            self.cutoffs.validate()
         if self.equilibrium is not None and not isinstance(self.equilibrium, EquilibriumProfiles):
             raise TypeError("Expected equilibrium profiles")
         if self.equilibrium is not None and self.equilibrium.potential is not None:
@@ -306,6 +313,7 @@ class ReducedMHD:
                 "two_temperature",
                 "neoclassical",
                 "modular",
+                "cutoffs",
             ):
                 continue
             val = getattr(self, name)
@@ -1017,9 +1025,11 @@ def reduced_element_system(
     state, previous = sample(values), sample(deltas)
     fields = state[:, :, 0]
     radius = rz[:, 0, 0]
+    cutoffs = physics.cutoffs
     coeff = transport(
         fields[..., 5 if split is None else 7],
         signed=flow is not None,
+        t_min=cutoffs.t_min if cutoffs is not None and physics.model in (303, 401) else None,
         eta=physics.eta,
         visco=physics.visco,
         eta_ohmic=physics.eta_ohmic,
@@ -1048,6 +1058,18 @@ def reduced_element_system(
         d = physics.particle_diffusivity.evaluate(norm, d)
     if physics.heat_diffusivity is not None:
         k = physics.heat_diffusivity.evaluate(norm, k)
+    d_par = physics.d_par
+    if cutoffs is not None:
+        # Model 199 takes magnitudes of the background, unlike the flow models.
+        rho, temp = fields[..., 4], fields[..., 5]
+        if flow is None:
+            rho, temp = jnp.abs(rho), jnp.abs(temp)
+        threshold, replacement = cutoffs.density
+        d = jnp.where(rho < threshold, replacement, d)
+        if physics.modular is not None:
+            d_par = jnp.where(rho < threshold, replacement, d_par)
+        if split is None:
+            k = cutoffs.heat.perpendicular_value(temp, k)
     parallel = None
     zk_par = physics.zk_par
     species = None if split is None else species_coefficients(fields, norm, physics)
@@ -1082,6 +1104,17 @@ def reduced_element_system(
             zk_par = zk_par * (corrected / physics.t_0) ** 2.5
             slope = jnp.where(zk_par > flow.zk_par_max, 0.0, 2.5 * zk_par / corrected)
             zk_par = jnp.minimum(zk_par, flow.zk_par_max)
+        if cutoffs is not None and split is None:
+            zk_par, slope = cutoffs.heat.parallel_value(
+                fields[..., 5],
+                zk_par,
+                slope,
+                physics.zk_par,
+                physics.t_0,
+                flow.zkpar_t_dependent,
+                cutoffs,
+                physics.modular,
+            )
         viscosity, radial = flow.visco_par, 0.0
         if not flow.normalized_velocity_profile:
             viscosity = viscosity * (physics.f0 / radius[:, None]) ** 2
@@ -1117,7 +1150,7 @@ def reduced_element_system(
         eta_num=physics.eta_num,
         visco=coeff.visco_T,
         eta_ohmic=coeff.eta_T_ohm,
-        d_par=physics.d_par,
+        d_par=d_par,
         d_perp=d,
         zk_par=zk_par,
         zk_perp=k,

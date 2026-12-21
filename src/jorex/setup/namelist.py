@@ -15,6 +15,7 @@ from ..core.restart import Restart
 from ..models.model199 import ParallelFlow, ReducedMHD
 from ..models.model710 import FullMHD
 from ..physics.bootstrap import Bootstrap
+from ..physics.cutoffs import HeatCutoffs, TransportCutoffs
 from ..physics.modular import FullTransport, ModularTransport
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import (
@@ -409,6 +410,44 @@ def _gaussians(nml, name):
     return tuple(p for p in zip(amps, centers, widths, strict=True) if p[0])
 
 
+def _transport_cutoffs(real, layout, xpoint):
+    if not xpoint and not layout.modular:
+        return None
+
+    def pair(name, default):
+        return real(name + "_thresh", 0.0), real(name, default)
+
+    # In 401, a common perpendicular replacement applies independently to Ti and Te.
+    shared = pair("zk_prof_neg", 1e-5) if layout.model == 401 else None
+
+    def channel(label=""):
+        key = f"t{label}_min_zkpar"
+        minimum = real(key, -1.0e12) if layout.model != 199 else -1.0e12
+        prefix = f"zk_{label}_" if label and layout.modular else "zk_"
+        options = {}
+        if not layout.full_mhd:
+            options["perpendicular"] = shared or pair(prefix + "prof_neg", 1e-5)
+        if layout.modular:
+            options["parallel"] = pair(prefix + "par_neg", 1e-3)
+        return HeatCutoffs(None if minimum < -1e10 else minimum, **options)
+
+    settings = {}
+    if not layout.modular and layout.model != 199:
+        settings["t_min"] = real("t_min", 1.0e-20)
+    if not layout.full_mhd:
+        threshold, replacement = pair("d_prof_neg", 1.0e-5)
+        if layout.model == 600:
+            # Without impurities, total and main-ion densities coincide.
+            threshold = max(threshold, real("d_prof_tot_neg_thresh", 0.0))
+        settings["density"] = (threshold, replacement)
+    if layout.two_temperature:
+        settings["heat"] = channel("i")
+        settings["electron"] = channel("e")
+    else:
+        settings["heat"] = channel()
+    return TransportCutoffs(**settings)
+
+
 def _physics(
     nml,
     layout: FieldLayout,
@@ -418,6 +457,7 @@ def _physics(
     eqdsk,
     eqdsk_edge,
     ion_fraction,
+    xpoint,
 ):
     def real(name, default):
         return _real(nml.pop(name, default), name)
@@ -510,6 +550,7 @@ def _physics(
     elif "neo" in tables:
         raise ValueError("neo_file requires NEO=.true.")
     common = {
+        "cutoffs": _transport_cutoffs(real, layout, xpoint),
         "neoclassical": neo,
         "theta": theta,
         "zeta": zeta,
@@ -879,6 +920,7 @@ def load_namelist(
         eqdsk,
         eqdsk_edge,
         ion_fraction,
+        xpoint,
     )
     rtol = _real(nml.pop("gmres_tol", 1.0e-8), "gmres_tol")
     if not 0 < rtol < 1:

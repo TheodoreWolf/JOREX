@@ -136,6 +136,7 @@ def _replay(state, config, geometry, folder, *, mesh_atol=0.0, rtol=1.0e-3, kryl
         ("gear_401", "exchange_401"),
         ("gear_303", "wave_303"),
         ("shaped_199", "shaped_199"),
+        ("poloidal_199", "poloidal_199"),
     ],
 )
 def test_reference_restart(name, start):
@@ -153,6 +154,7 @@ def test_reference_restart(name, start):
     ("name", "model", "period", "mesh_atol", "rtol"),
     [
         ("rectangle_199", 199, 1, 1.0e-11, 5.0e-3),
+        ("poloidal_199", 199, 1, 1.0e-11, 1.0e-3),
         ("polar_710", 710, 2, 1.0e-11, 1.0e-3),
         ("aligned_199", 199, 1, 8.0e-5, 1.0e-3),
         ("shaped_199", 199, 1, 3.0e-6, 1.0e-3),
@@ -165,6 +167,8 @@ def test_reference_without_fortran_initialization(name, model, period, mesh_atol
     folder = DATA / name
     # No JOREK fields or mesh are passed to the grid, equilibrium or evolution.
     seeds = np.array([1.0, -0.35, 0.45, 0.8]) * (1.0e-6 if model in (710, 750) else 1.0e-5)
+    if name == "poloidal_199":
+        seeds *= 10  # Resolve the otherwise tiny mean kinetic energy.
     state, config = initialize_from_namelist(
         folder / "startup.input", model, n_tor=5, n_plane=8, n_period=period, amplitudes=seeds
     )
@@ -203,7 +207,11 @@ def test_pressure_wave_from_namelist(model, name):
     [
         (
             "transport_600",
-            {"pinch_600": {4: 1.0e-5, 6: 0.016}, "pinch_table_600": {4: 1.0e-5, 6: 0.016}},
+            {
+                "cutoffs_600": {4: 1.0e-5, 5: 1.0e-5},
+                "pinch_600": {4: 1.0e-5, 6: 0.016},
+                "pinch_table_600": {4: 1.0e-5, 6: 0.016},
+            },
         ),
         (
             "species_600",

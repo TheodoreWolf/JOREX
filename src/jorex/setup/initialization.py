@@ -33,10 +33,12 @@ from ..core.ordered_inputs import _basis, _intersections, _quadrature, _surface_
 from ..core.restart import Restart
 from ..models.reference.kink import _table
 from ..physics.profiles import EquilibriumProfiles
+from ..physics.rmp import boundary_nodes
 from ..solvers.assembly import _fixed_blocks
 from .device_equilibrium import build_solver
 from .eqdsk import GEQDSK, read_eqdsk
 from .namelist import _array, _group, _integer, _logical, _real, _spectrum, load_namelist
+from .poloidal import polar_flux_table, wall_coefficients
 
 _locate_axis = jax.jit(_axis_location)
 
@@ -65,8 +67,12 @@ def _factor(matrix, fixed=()):
 class _Elements:
     """Sparse maps from global cubic coefficients to four-by-four Gauss points."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, external_flux=None):
         self.mesh = mesh
+        self.wall = None
+        self.contact = 0.0
+        if external_flux is not None:
+            self.wall, self.contact = wall_coefficients(mesh, external_flux)
         # Several angular sectors meet at a single axis value on polar
         # meshes. Its distinct radial derivatives can admit nearby extrema.
         self.collapsed = np.count_nonzero(mesh.index[:, 0] == mesh.index[0, 0]) >= 4
@@ -163,11 +169,11 @@ class Equilibrium:
     axis_flux: float
     iterations: int
     relative_residual: float
+    boundary_flux: float = 0.0
 
     @property
     def width(self):
-        # Both limiter and diverted startup set ψ=0 on the last closed surface.
-        return -self.axis_flux
+        return self.boundary_flux - self.axis_flux
 
 
 @partial(jax.jit, static_argnums=0)
@@ -223,6 +229,7 @@ def prepare_equilibrium(
     tolerance=1.0e-10,
     max_iterations=200,
     relaxation=1.0,
+    external_flux=None,
 ):
     """Prepare a differentiable fixed-boundary equilibrium solver on a fixed mesh.
 
@@ -232,7 +239,9 @@ def prepare_equilibrium(
     the same isolated magnetic axis and nonsingular linearized equilibrium.
     """
     _check_iteration(mesh, method, tolerance, max_iterations, relaxation)
-    return build_solver(_Elements(mesh), profiles, method, tolerance, max_iterations, relaxation)
+    return build_solver(
+        _Elements(mesh, external_flux), profiles, method, tolerance, max_iterations, relaxation
+    )
 
 
 def solve_equilibrium(
@@ -244,23 +253,21 @@ def solve_equilibrium(
     relaxation=1.0,
     method="picard",
     backend="scipy",
+    external_flux=None,
 ):
     """Solve Δ*ψ = FF' − R²p' by Picard or moving-axis Newton iteration.
 
     The profiles are renormalized using the current magnetic axis every
     iteration. The convergence test uses the nonlinear residual in the free
     rows of the weak equations, before damping or solving for a correction.
+    external_flux provides (psi, dpsi/dR, dpsi/dZ) in boundary_nodes(mesh)
+    order. Only the value and tangential derivatives are prescribed. The
+    minimum on the cubic wall sets the last closed surface.
     """
     _check_iteration(mesh, method, tolerance, max_iterations, relaxation)
+    fe = _Elements(mesh, external_flux)
     if backend == "jax":
-        result = prepare_equilibrium(
-            mesh,
-            profiles,
-            method=method,
-            tolerance=tolerance,
-            max_iterations=max_iterations,
-            relaxation=relaxation,
-        )()
+        result = build_solver(fe, profiles, method, tolerance, max_iterations, relaxation)()
         if not bool(result.converged):
             raise RuntimeError(
                 f"Grad-Shafranov failed after {int(result.iterations)} iterations, residual {float(result.relative_residual):.3e}"
@@ -271,21 +278,22 @@ def solve_equilibrium(
             mesh,
             profiles,
             psi,
-            _nodal_current(mesh, profiles, psi, axis),
+            _nodal_current(mesh, profiles, psi, axis, fe.contact),
             axis,
             int(result.iterations),
             float(result.relative_residual),
+            fe.contact,
         )
     if backend != "scipy":
         raise ValueError("Expected equilibrium backend scipy or jax")
-    fe = _Elements(mesh)
     weight = fe.area / fe.r
     stiffness = fe.stiffness(weight)
     fixed = _fixed_blocks(mesh)
     solve, free = _factor(stiffness, fixed)
     # Start with a smooth Poisson solution satisfying the same boundary data.
     # This avoids a vanishing flux span even on grids without a central node.
-    psi = solve(-(fe.value.T @ weight))
+    rhs = -(fe.value.T @ weight)
+    psi = solve(rhs) if fe.wall is None else fe.wall + solve(rhs - stiffness @ fe.wall)
     for i in range(1, max_iterations + 1):
         flux = fe.value @ psi
         axis = fe.minimum(psi, flux)
@@ -300,14 +308,17 @@ def solve_equilibrium(
         error = np.linalg.norm(residual[free]) / scale
         if error < tolerance:
             nodal = psi[mesh.index]
+            nodal[:, 0] += fe.contact
+            axis += fe.contact
             return Equilibrium(
                 mesh,
                 profiles,
                 nodal,
-                _nodal_current(mesh, profiles, nodal, axis),
+                _nodal_current(mesh, profiles, nodal, axis, fe.contact),
                 axis,
                 i,
                 float(error),
+                fe.contact,
             )
         correction = (
             solve(residual)
@@ -322,9 +333,9 @@ def solve_equilibrium(
     )
 
 
-def _nodal_current(mesh, profiles, psi, axis):
+def _nodal_current(mesh, profiles, psi, axis, boundary=0.0):
     """Evaluate FF' − R²p' and its two tangents and mixed derivative at nodes."""
-    width = -axis
+    width = boundary - axis
     s = (psi[:, 0] - axis) / width
     ff, df, d2f = profiles.magnetic_drive(s, width, xp=np, curvature=True)
     rho, d, dd, ddd = profiles.density.evaluate(s, width, xp=np, third=True)
@@ -538,7 +549,7 @@ def initial_state(
 
 
 def _boundary_table(nml, path, eqdsk):
-    """Read a fixed isoflux contour. Its constant flux is a gauge offset."""
+    """Read the fixed contour and its scalar gauge or varying wall flux."""
     count = _integer(nml.pop("n_boundary", 0), "n_boundary")
     filename = nml.pop("r_z_psi_bnd_file", "none")
     if not isinstance(filename, str):
@@ -572,7 +583,7 @@ def _boundary_table(nml, path, eqdsk):
         raise ValueError("Expected n_boundary rows of finite R, Z and psi values")
     psi_mean = float(np.mean(data[:, 2]))
     if not np.allclose(data[:, 2], psi_mean, rtol=1e-12, atol=1e-12):
-        raise ValueError("Tabulated polar grids require constant psi_boundary")
+        return data[:, :2], data[:, 2]
     return data[:, :2], psi_mean
 
 
@@ -613,8 +624,8 @@ def _initial_mesh(nml, fix_axis, contour=None):
         r = spacing("r", "r", 0.7)
         z = spacing("z", "z", 0.7)
         accumulate = min(*r.centers, *z.centers) < 1.1
-        if number("rect_grid_vac_psi", 0.0) or fix_axis:
-            raise ValueError("Expected a zero-flux rectangular wall without fixed axis nodes")
+        if fix_axis:
+            raise ValueError("Expected a rectangular wall without fixed axis nodes")
         return rectangular_mesh(
             nr,
             nz,
@@ -708,6 +719,17 @@ def initialize_from_namelist(
     if _logical(nml, "rz_grid_inside_wall"):
         raise ValueError("Unsupported grid option rz_grid_inside_wall")
     contour, wall_flux = _boundary_table(nml, path, eqdsk)
+    vacuum = _real(nml.pop("rect_grid_vac_psi", 0.0), "rect_grid_vac_psi")
+    if vacuum and (
+        contour is not None
+        or eqdsk is not None
+        or nml.get("xpoint")
+        or nml.get("n_radial")
+        or not (nml.get("n_r") and nml.get("n_z"))
+    ):
+        raise ValueError("rect_grid_vac_psi requires a rectangular grid")
+    if n_flux > 1 and (vacuum or np.ndim(wall_flux)):
+        raise ValueError("Flux-aligned remeshing requires a constant psi_boundary")
     physics = config.physics
     profiles = physics.profile if model in (710, 750) else physics.equilibrium
     tolerance = _real(nml.pop("equil_accuracy", 1.0e-10), "equil_accuracy")
@@ -719,7 +741,7 @@ def initialize_from_namelist(
         "newton" if _logical(nml, "newton_gs_fixbnd", eqdsk is not None or direct) else "picard"
     )
 
-    def equilibrium(grid):
+    def equilibrium(grid, external_flux=None):
         return solve_equilibrium(
             grid,
             profiles,
@@ -727,6 +749,7 @@ def initialize_from_namelist(
             relaxation=relaxation,
             method=method,
             backend=equilibrium_backend,
+            external_flux=external_flux,
         )
 
     def pair(name):
@@ -776,8 +799,16 @@ def initialize_from_namelist(
         )
         eq = equilibrium(mesh)
     else:
+        center = (config.r_geo, _real(nml.get("z_geo", 0.0), "z_geo"))
         mesh = _initial_mesh(nml, physics.fix_axis_nodes, contour)
-        eq = equilibrium(mesh)
+        external = None
+        if np.ndim(wall_flux):
+            external = polar_flux_table(mesh, contour, wall_flux, center)
+            wall_flux = 0.0
+        elif vacuum:
+            r = mesh.x[boundary_nodes(mesh), 0, 0]
+            external = np.column_stack((vacuum * r**2, 2 * vacuum * r, np.zeros_like(r)))
+        eq = equilibrium(mesh, external)
         if n_flux > 1:
             mesh = flux_aligned_mesh(
                 eq,

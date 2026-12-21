@@ -30,6 +30,7 @@ from .models.model199 import ParallelFlow, ReducedMHD
 from .models.model710 import FullMHD
 from .models.reference.kink import CircularProfile
 from .physics.bootstrap import Bootstrap, BootstrapSurfaces, bootstrap_surfaces
+from .physics.cutoffs import HeatCutoffs, TransportCutoffs
 from .physics.modular import FullTransport, ModularTransport
 from .physics.neutrals import FluidNeutrals, NeutralRates, neutral_rates
 from .physics.profiles import (
@@ -92,6 +93,7 @@ __all__ = [
     "FullMHD",
     "FullTransport",
     "GridSpacing",
+    "HeatCutoffs",
     "JorekHistory",
     "ModeFamilies",
     "ModularTransport",
@@ -112,6 +114,7 @@ __all__ = [
     "StepRejected",
     "TimeBlock",
     "TrajectoryComparison",
+    "TransportCutoffs",
     "TwoTemperature",
     "advance",
     "advance_adaptive",

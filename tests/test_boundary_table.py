@@ -1,4 +1,4 @@
-"""Grid-only inputs and tabulated isoflux boundaries."""
+"""Grid-only inputs and tabulated poloidal flux boundaries."""
 
 import sys
 from dataclasses import replace
@@ -81,8 +81,14 @@ def test_grid_only_cli_and_boundary_gauge(tmp_path, monkeypatch):
 
 def test_reject_unsupported_contours(tmp_path):
     points = _points()
+    path = _input(tmp_path, points, points[:, 1])
+    path.write_text(path.read_text().replace("n_radial=7", "n_radial=7 n_flux=7 n_tht=16"))
     with pytest.raises(ValueError, match="constant psi_boundary"):
-        initialize_from_namelist(_input(tmp_path, points, points[:, 1]))
+        initialize_from_namelist(path)
+    mismatch = points[:, 1].copy()
+    mismatch[-1] += 1e-4
+    with pytest.raises(ValueError, match="repeated closing point"):
+        initialize_from_namelist(_input(tmp_path, points, mismatch))
     with pytest.raises(ValueError, match="star-shaped"):
         polar_mesh(5, 16, 11.5, 0, contour=points)
     with pytest.raises(ValueError, match="star-shaped"):
@@ -168,3 +174,41 @@ def test_tagged_boundary_load_and_checkpoint_labels(tmp_path):
         f["jorex_boundary_regions"][0, 0] = 99
     with pytest.raises(ValueError, match="BoundaryRegion"):
         load_restart(path)
+
+
+def test_varying_polar_flux_both_windings_and_gauge(tmp_path):
+    points = _points()
+    psi = 0.004 * np.sin(np.linspace(0, 2 * np.pi, len(points)) + 0.24)
+    state, _ = initialize_from_namelist(_input(tmp_path, points, psi), seeds={})
+    shifted, _ = initialize_from_namelist(
+        _input(tmp_path, points[::-1], psi[::-1] + 0.25, external=True), seeds={}
+    )
+    expected = state.values.copy()
+    expected[:, 0, 0, 0] += 0.25
+    np.testing.assert_allclose(shifted.values, expected, atol=1e-10)
+    wall = state.values[state.boundary != 0, 0, 0, 0]
+    # The minimum lies between the sampled vertices.
+    axis, contact = fixed_boundary_fluxes(state)
+    assert axis < contact < wall.min() - 1e-5
+    np.testing.assert_allclose(contact, -0.004, atol=1e-6)
+
+
+def test_vertical_vacuum_field_superposes_at_constant_current(tmp_path):
+    path = tmp_path / "input"
+    path.write_text("""&in1
+        n_R=7 n_Z=6 R_begin=9. R_end=11. Z_begin=-1. Z_end=1.
+        FF_0=1. FF_1=1. T_0=1.e-6 T_1=1.e-6 rho_0=1. rho_1=1.
+        n_tor=1 n_plane=1 nstep=0
+        /
+    """)
+    base, _ = initialize_from_namelist(path)
+    a = 2.0e-4
+    path.write_text(path.read_text().replace("nstep=0", f"nstep=0 rect_grid_vac_psi={a}"))
+    state, cfg = initialize_from_namelist(path)
+    assert "rect_grid_vac_psi" not in cfg.ignored_keys
+    # Delta* (a R^2) = 0. A bicubic Cartesian basis represents it exactly.
+    r = state.x[:, 0, 0]
+    delta = state.values[:, 0, :, 0] - base.values[:, 0, :, 0]
+    expected = np.stack([a * r**2, 2 * a * r, np.zeros_like(r), np.zeros_like(r)], axis=-1)
+    np.testing.assert_allclose(delta, expected, atol=1e-11)
+    np.testing.assert_allclose(fixed_boundary_fluxes(state)[1], a * 9**2, atol=1e-12)
