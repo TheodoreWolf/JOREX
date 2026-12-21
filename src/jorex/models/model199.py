@@ -742,6 +742,24 @@ def _point_system(change, state, previous, rz, p, profiles):
             )
         )
         if modular is not None:
+            if modular.radiation is not None:
+                # The density variation acts only on the explicit rho
+                # prefactor. ADAS density dependence is frozen in the matrix.
+                rate, slope = modular.radiation
+                cooling = (
+                    v
+                    * radius
+                    * jac
+                    * (
+                        (flow.density + change[0, rho]) * rate
+                        + flow.density * slope * change[0, te]
+                    )
+                )
+                if split is None:
+                    energy -= cooling
+                else:
+                    electrons -= cooling
+
             # Freeze the direction of the prescribed pinch in the matrix.
             # The density equation is in conservative form. Its companion
             # in the velocity equation advects the parallel velocity.

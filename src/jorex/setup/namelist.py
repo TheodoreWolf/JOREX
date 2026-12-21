@@ -14,8 +14,10 @@ from ..core.mesh import CellRegion
 from ..core.restart import Restart
 from ..models.model199 import ParallelFlow, ReducedMHD
 from ..models.model710 import FullMHD
+from ..physics.adas import read_adas
 from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import HeatCutoffs, TransportCutoffs
+from ..physics.impurities import BackgroundImpurity
 from ..physics.modular import FullTransport, ModularTransport
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import (
@@ -293,6 +295,7 @@ _PROFILE_NAMES = {
     "zk_i_perp",
     "zk_e_perp",
     "v_pinch",
+    "nimp_bg",
     "rot",
     "neo",
     "phi",
@@ -309,9 +312,20 @@ def _tables(nml, directory):
             continue
         tables[key] = read_profile(
             directory / name.strip(),
-            neo=key == "neo",
+            neo=key in {"neo", "nimp_bg"},
             nonnegative=key
-            in {"t", "ti", "te", "rho", "rhon", "d_perp", "zk_perp", "zk_i_perp", "zk_e_perp"},
+            in {
+                "t",
+                "ti",
+                "te",
+                "rho",
+                "rhon",
+                "d_perp",
+                "zk_perp",
+                "zk_i_perp",
+                "zk_e_perp",
+                "nimp_bg",
+            },
         )
     return tables
 
@@ -320,7 +334,7 @@ def read_profile_files(path):
     """Load all recognized tables, including profiles for other JOREK models.
 
     Keys are lowercased input names without the _file suffix. The neo entry
-    contains two tables in the file's (amu, aki) order.
+    contains (amu, aki) and nimp_bg contains both density multipliers.
     """
     return _tables(_group(path), Path(path).parent)
 
@@ -463,9 +477,50 @@ def _hyper_tanh(nml, name):
     return (amplitude, center, width) if amplitude else None
 
 
+def _background_impurities(nml, directory, tables):
+    count = _integer(nml.pop("n_adas", 1), "n_adas", 1)
+    if count > 5:
+        raise ValueError("n_adas must be at most five")
+    if _integer(nml.pop("index_main_imp", 0), "index_main_imp"):
+        raise ValueError("A nonzero index_main_imp requires an evolving impurity field")
+    use_adas = _logical(nml, "use_imp_adas", True)
+    if not use_adas and count != 1:
+        raise ValueError("Multiple background impurities require use_imp_adas")
+    densities = _array(nml, "nimp_bg", (0.0,) * count)
+    if min(densities) < 0:
+        raise ValueError("Expected nonnegative nimp_bg")
+    symbols = _numbers(nml.pop("imp_type", []))
+    profiles = _numbers(nml.pop("nimp_bg_profile_type", []))
+    if len(profiles) > count or len(symbols) > count:
+        raise ValueError("Too many imp_type or nimp_bg_profile_type entries for n_adas")
+    profiles += [0] * (count - len(profiles))
+    for i, entry in enumerate(profiles):
+        index = _integer(0 if entry is None else entry, "nimp_bg_profile_type")
+        if index > 2 or (index and "nimp_bg" not in tables):
+            raise ValueError("Use nimp_bg_profile_type=0, or 1 or 2 with nimp_bg_file")
+        profiles[i] = tables["nimp_bg"][index - 1] if index else None
+    folder = nml.pop("adas_dir", "")
+    if not isinstance(folder, str):
+        raise TypeError("Expected a directory name for adas_dir")
+    if not any(densities):
+        return ()
+    if not densities[0]:
+        raise ValueError("JOREK initializes ADAS only when nimp_bg(1) is positive")
+    if len(symbols) != count or not all(isinstance(s, str) for s in symbols):
+        raise ValueError("Expected one imp_type per ADAS species")
+    result = []
+    for density, symbol, profile in zip(densities, symbols, profiles, strict=True):
+        if not use_adas and symbol.strip() != "Ar":
+            raise ValueError("Only imp_type='Ar' supports use_imp_adas=.false.")
+        data = read_adas(directory / folder.strip(), symbol.strip()) if use_adas else None
+        result.append(BackgroundImpurity(density, data, profile))
+    return tuple(result)
+
+
 def _physics(
     nml,
     layout: FieldLayout,
+    directory,
     tables,
     central_density,
     central_mass,
@@ -564,6 +619,7 @@ def _physics(
         )
     elif "neo" in tables:
         raise ValueError("neo_file requires NEO=.true.")
+    background = _array(nml, "nimp_bg", (0.0,))[0] if layout.model == 750 else 0.0
     gas = None
     if layout.neutrals:
         gas = FluidNeutrals(
@@ -572,7 +628,7 @@ def _physics(
             d_neutral_p=real("d_neutral_p", 1.0e-5),
             dn_perp_num=real("dn_perp_num", 0.0),
             ksi_ion=real("ksi_ion", 1.84e-24),
-            nimp_bg=_array(nml, "nimp_bg", (0.0,))[0],
+            nimp_bg=background,
         )
         if layout.model == 600:
             for key in ("old_deuterium_atomic", "deuterium_adas", "deuterium_adas_1e20"):
@@ -584,8 +640,6 @@ def _physics(
                 raise ValueError("Neutral tgnum_rhon stabilization is unsupported")
             if not math.isclose(real("gamma", 5.0 / 3.0), 5.0 / 3.0, rel_tol=1.0e-12):
                 raise ValueError("Model 600 neutrals require gamma=5/3")
-            if gas.nimp_bg and _numbers(nml.pop("imp_type", "Ar")) != ["Ar"]:
-                raise ValueError("The fixed Model 600 nimp_bg fit requires argon")
     common = {
         "cutoffs": _transport_cutoffs(real, layout, xpoint),
         "neutrals": gas,
@@ -660,6 +714,9 @@ def _physics(
                 central_mass=central_mass,
                 rho_min=real("rho_min", 1.0e-20) if layout.neutrals else 1.0e-20,
                 rn0_min=real("rn0_min", 1.0e-8) if layout.neutrals else 1.0e-8,
+                impurities=_background_impurities(nml, directory, tables),
+                ne_si_min=real("ne_si_min", 1.0e18),
+                te_ev_min=real("te_ev_min", 5.0),
                 v_pinch_gauss=real("v_pinch_gauss", 0.0),
                 v_pinch_psin=real("v_pinch_psin", 0.0),
                 v_pinch_sig=real("v_pinch_sig", 1.0),
@@ -702,6 +759,19 @@ def _physics(
         )
     settings = None
     if layout.modular:
+        # Model 750 enters construct_radiation_parameters only through
+        # impurities_modeling. Preserve the existing neutral-only fit.
+        main = _integer(nml.pop("index_main_imp", 0), "index_main_imp")
+        if main or (
+            background
+            and (
+                not layout.neutrals
+                or _logical(nml, "use_imp_adas", "adas_dir" in nml)
+                or nml.get("imp_type", "Ar") != "Ar"
+                or nml.get("n_adas", 1) != 1
+            )
+        ):
+            raise ValueError("Model 750 ADAS radiation requires an evolving impurity field")
         # In the pinned 750 source the sign is reversed in both the
         # force and the matrix. The Python coefficient is a magnitude.
         growing = common["eta_num"] > 0.0
@@ -1046,6 +1116,7 @@ def load_namelist(
     physics = _physics(
         nml,
         layout,
+        Path(path).parent,
         tables,
         central_density,
         central_mass,

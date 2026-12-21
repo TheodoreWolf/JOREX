@@ -1,4 +1,4 @@
-"""Plasma transport and normalization for the modular JOREK models."""
+"""Transport and background radiation for the modular JOREK models."""
 
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -13,6 +13,7 @@ from ..core.layout import (
     is_jax_value,
     unflatten_fields,
 )
+from .impurities import BackgroundImpurity, RadiationPoint, background_radiation
 from .profiles import NumericalProfile
 from .transport import core_tanh, reduced_temperature
 from .two_temperature import _CHARGE, _MU_ZERO
@@ -55,7 +56,21 @@ class ModularTransport:
     rho_min: float = 1.0e-20
     rn0_min: float = 1.0e-8
 
+    impurities: tuple[BackgroundImpurity, ...] = ()
+    ne_si_min: float = 1.0e18
+    te_ev_min: float = 5.0
+
     def validate(self):
+        check_real(self.ne_si_min, "ne_si_min", nonnegative=True)
+        check_real(self.te_ev_min, "te_ev_min", nonnegative=True)
+        if len(self.impurities) > 5:
+            raise ValueError("Model 600 supports at most five background impurities")
+        for impurity in self.impurities:
+            if not isinstance(impurity, BackgroundImpurity):
+                raise TypeError("Expected BackgroundImpurity settings")
+            impurity.validate()
+            if impurity.table is None and len(self.impurities) > 1:
+                raise ValueError("Multiple background impurities require ADAS")
         for k in ("eta_coul_log_dep", "visco_old_setup"):
             check_bool(getattr(self, k), k)
         if self.pinch_table is not None and not isinstance(self.pinch_table, NumericalProfile):
@@ -162,6 +177,7 @@ class ModularPoint(NamedTuple):
     d_ohm_drho: jax.Array
     # Physical poloidal gradient of d²u/dphi². Absent in the old setup.
     grad_pp: tuple[jax.Array, jax.Array] | None
+    radiation: RadiationPoint | None
 
 
 def coulomb_log(density, temperature, central_density, *, separate):
@@ -252,6 +268,7 @@ def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
         d_eta_drho,
         d_ohm_drho,
         grad_pp,
+        background_radiation(raw, density, norm, physics) if m.impurities else None,
     )
     return coeff, point
 

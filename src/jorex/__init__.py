@@ -29,8 +29,10 @@ from .io.vtk import write_field_lines, write_vtk
 from .models.model199 import ParallelFlow, ReducedMHD
 from .models.model710 import FullMHD
 from .models.reference.kink import CircularProfile
+from .physics.adas import CoronalRadiation, read_adas
 from .physics.bootstrap import Bootstrap, BootstrapSurfaces, bootstrap_surfaces
 from .physics.cutoffs import HeatCutoffs, TransportCutoffs
+from .physics.impurities import BackgroundImpurity
 from .physics.modular import FullTransport, ModularTransport
 from .physics.neutrals import FluidNeutrals, NeutralRates, neutral_rates
 from .physics.profiles import (
@@ -74,11 +76,13 @@ __all__ = [
     "GEQDSK",
     "RMP",
     "AdaptiveTime",
+    "BackgroundImpurity",
     "Bootstrap",
     "BootstrapSurfaces",
     "BoundaryRegion",
     "CellRegion",
     "CircularProfile",
+    "CoronalRadiation",
     "CubicMesh",
     "DeviceStepper",
     "Diffusivity",
@@ -142,6 +146,7 @@ __all__ = [
     "positive_bounds",
     "prepare_equilibrium",
     "prepare_stepper",
+    "read_adas",
     "read_eqdsk",
     "read_profile",
     "read_profile_files",

@@ -145,7 +145,7 @@ class FieldLayout:
         if not self.full_mhd:
             keys.add("phi")
         if self.model == 600:
-            keys.add("v_pinch")
+            keys.update({"v_pinch", "nimp_bg"})
             if self.neutrals:
                 keys.add("rhon")
         return frozenset(keys)
