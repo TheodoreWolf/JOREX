@@ -4,7 +4,7 @@ Only the topology, boundary masks and schedules are computed on the host.
 Each block gathers its contributions in the same order as numpy.add.at.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import jax
@@ -13,7 +13,8 @@ import numpy as np
 from scipy.sparse import bsr_matrix
 
 from ..core.layout import FieldLayout
-from .assembly import _batches, _layout
+from ..physics.sheath import _Targets
+from .assembly import _batches, _layout, _target_terms
 
 
 @dataclass(frozen=True)
@@ -136,10 +137,22 @@ def _reduce(local, buckets, linear_stride):
     return result
 
 
-def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stride):
+def _scatter_targets(blocks, rhs, targets, edge, load):
+    # A shared target node occurs once as a start and once as an end.
+    # Separate these updates so there are no concurrent sums on the device.
+    start = blocks.shape[-1] - load.shape[-1]
+    for end in (slice(0, 2), slice(2, 4)):
+        blocks = blocks.at[targets.slots[:, end], start:, :].add(edge[:, end])
+        rhs = rhs.at[targets.rows[:, end], start:].add(load[:, end])
+    return blocks, rhs
+
+
+def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stride, boundary=None):
     valid = jnp.isfinite(elements).all() & jnp.isfinite(loads).all()
     a = _reduce(elements, blocks, linear_stride)
     b = _reduce(loads, rows, 0)
+    if boundary is not None:
+        a, b = _scatter_targets(a, b, *boundary)
     # Keep the complete diagonal before imposing penalties. Harmonic
     # corrections need the original diagonal at constrained rows.
     raw = None if diagonal is None else jnp.diagonal(a, axis1=1, axis2=2)[diagonal]
@@ -307,6 +320,8 @@ class _DevicePlan:
     penalties: tuple[jax.Array, jax.Array, jax.Array]
     diagonal: jax.Array
     chunk_schedules: dict
+    target_regions: np.ndarray | None
+    targets: _Targets | None
     block_groups: tuple | None = None
     row_groups: tuple | None = None
 
@@ -369,7 +384,16 @@ def _get_device_mesh(state, edges):
     return x_dev, vertex_dev, size_dev, edges_dev, fprof_dev
 
 
-def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=False, driven_slots=()):
+def _get_plan(
+    state,
+    *,
+    linear_run=False,
+    fix_axis_nodes=False,
+    need_groups=False,
+    driven_slots=(),
+    open_targets=False,
+):
+    target_regions = state.boundary_regions if open_targets else None
     axis_zeros = state.size[:, :, 2:] == 0
     for idx, plan in enumerate(_PLAN_CACHE):
         if (
@@ -378,6 +402,8 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
             and plan.linear_run == linear_run
             and plan.fix_axis_nodes == fix_axis_nodes
             and plan.driven_slots == driven_slots
+            and (plan.targets is not None) == open_targets
+            and np.array_equal(plan.target_regions, target_regions)
             and np.array_equal(plan.vertex, state.vertex)
             and np.array_equal(plan.index, state.index)
             and np.array_equal(plan.boundary, state.boundary)
@@ -386,28 +412,10 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
             if need_groups and plan.block_groups is None:
                 bg = _groups(plan.layout.slots)
                 rg = _groups(plan.layout.ids)
-                plan = _DevicePlan(
-                    plan.layout_spec,
-                    plan.n_tor,
-                    plan.linear_run,
-                    plan.fix_axis_nodes,
-                    plan.driven_slots,
-                    plan.vertex,
-                    plan.index,
-                    plan.boundary,
-                    plan.axis_zeros,
-                    plan.layout,
-                    plan.slots,
-                    plan.ids,
-                    plan.penalties,
-                    plan.diagonal,
-                    plan.chunk_schedules,
-                    jax.device_put(bg),
-                    jax.device_put(rg),
-                )
+                plan = replace(plan, block_groups=jax.device_put(bg), row_groups=jax.device_put(rg))
                 _PLAN_CACHE[idx] = plan
             return plan
-    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots)
+    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots, open_targets=open_targets)
     bg = rg = None
     if need_groups:
         bg = jax.device_put(_groups(layout.slots))
@@ -428,6 +436,8 @@ def _get_plan(state, *, linear_run=False, fix_axis_nodes=False, need_groups=Fals
         jax.device_put(layout.penalties),
         jax.device_put(layout.diagonal.astype(np.int32)),
         {},
+        None if target_regions is None else target_regions.copy(),
+        jax.device_put(layout.targets),
         bg,
         rg,
     )
@@ -448,8 +458,25 @@ def _get_chunk_schedules(plan, batch_size):
     return plan.chunk_schedules[key]
 
 
-def assemble(state, batches, *, linear_run=False, fix_axis_nodes=False, keep_diagonal=False):
-    plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis_nodes, need_groups=True)
+def assemble(
+    state,
+    batches,
+    *,
+    linear_run=False,
+    fix_axis_nodes=False,
+    keep_diagonal=False,
+    sheath_physics=None,
+):
+    plan = _get_plan(
+        state,
+        linear_run=linear_run,
+        fix_axis_nodes=fix_axis_nodes,
+        need_groups=True,
+        open_targets=sheath_physics is not None,
+    )
+    boundary = None
+    if plan.targets is not None:
+        boundary = (plan.targets, *_target_terms(state, plan.targets, sheath_physics))
     layout = plan.layout
     elements, loads = [], []
     for _, _, matrix, vector in _batches(batches, layout, jnp.asarray):
@@ -462,6 +489,7 @@ def assemble(state, batches, *, linear_run=False, fix_axis_nodes=False, keep_dia
         plan.row_groups,
         plan.penalties,
         plan.diagonal if keep_diagonal else None,
+        boundary=boundary,
         linear_stride=state.n_tor if linear_run else 0,
     )
     if not bool(valid):

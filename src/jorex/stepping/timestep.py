@@ -232,7 +232,12 @@ def _step_system(
             raise ValueError("Expected a positive timestep and batch size")
         dt_prev = previous_dt if state.index_now else state.tstep
         if device_assembly:
-            plan = _get_plan(state, linear_run=linear_run, fix_axis_nodes=fix_axis)
+            plan = _get_plan(
+                state,
+                linear_run=linear_run,
+                fix_axis_nodes=fix_axis,
+                open_targets=physics.sheath is not None,
+            )
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
             x_dev, vertex_dev, size_dev, edges_dev, _ = _get_device_mesh(state, edges)
             blocks, rhs, valid_elem, has_outer, valid_flux = _jit_assemble_199_general(
@@ -248,6 +253,7 @@ def _step_system(
                 block_sched,
                 row_sched,
                 plan.penalties,
+                targets=plan.targets,
                 n_blocks=len(plan.layout.cols),
                 n_rows=len(plan.layout.indptr) - 1,
                 n_tor=state.n_tor,
@@ -268,7 +274,13 @@ def _step_system(
             matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             local = _reduced_batches(state, physics, dt_prev, batch_size)
-            matrix, rhs = assemble(state, local, linear_run=linear_run, fix_axis_nodes=fix_axis)
+            matrix, rhs = assemble(
+                state,
+                local,
+                linear_run=linear_run,
+                fix_axis_nodes=fix_axis,
+                sheath_physics=physics if physics.sheath is not None else None,
+            )
     elif state.model == 199 and physics is None:
         if batch_size < 1 or not np.isfinite(state.tstep) or state.tstep <= 0:
             raise ValueError("Expected a positive timestep and batch size")

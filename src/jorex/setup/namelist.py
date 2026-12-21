@@ -26,6 +26,7 @@ from ..physics.profiles import (
     read_profile,
 )
 from ..physics.rmp import RMP
+from ..physics.sheath import Sheath
 from ..physics.two_temperature import SpeciesHeat, TwoTemperature
 from ..solvers.newton import NewtonOptions
 from ..solvers.radial import ModeFamilies
@@ -836,6 +837,49 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout
     return FieldLayout.for_model(model, two_temperature=two_temperature, neutrals=neutrals)
 
 
+def _sheath(nml, layout, xpoint):
+    enabled = _logical(nml, "bc_natural_open")
+    integral = _logical(nml, "mach_one_bnd_integral", enabled)
+    smooth = _logical(nml, "vpar_smoothing")
+    if not enabled:
+        if integral or smooth:
+            raise ValueError("Integral Mach-one outflow and smoothing require bc_natural_open")
+        return None
+    if not xpoint or layout.model not in (303, 401, 600):
+        raise ValueError("bc_natural_open requires diverted Model 303, 401 or 600")
+    if not integral or _logical(nml, "no_mach1_bc") or not _logical(nml, "with_vpar", True):
+        raise ValueError("Only integral Mach-one targets with parallel flow are supported")
+    if "bcs" in nml:
+        raise ValueError("Individual bcs overrides are unsupported for labeled targets")
+    gamma = 5.0 / 3.0
+    if _real(nml.pop("gamma", gamma), "gamma") != gamma:
+        raise ValueError("Reduced MHD requires gamma=5/3")
+    if not smooth and "vpar_smoothing_coef" in nml:
+        raise ValueError("vpar_smoothing_coef requires vpar_smoothing")
+    coeff = _array(nml, "vpar_smoothing_coef", (0.01, 0.0, 0.0)) if smooth else None
+
+    def optional(name):
+        return _real(nml.pop(name), name) if name in nml else None
+
+    def transmission(suffix, scale, kinetic):
+        internal = optional("gamma_sheath" + suffix)
+        stangeby = optional("gamma" + suffix + "_stangeby")
+        if stangeby is None:
+            return internal
+        if internal is not None:
+            raise ValueError("Specify either JOREK or Stangeby sheath coefficients per species")
+        return (gamma - 1) * (scale * stangeby - 1 - kinetic)
+
+    return Sheath(
+        gamma_sheath=transmission("", 0.5, gamma / 2),
+        gamma_sheath_i=transmission("_i", 1.0, gamma),
+        gamma_sheath_e=transmission("_e", 1.0, 0.0),
+        density_reflection=_real(nml.pop("density_reflection", 0.0), "density_reflection"),
+        min_sheath_angle=optional("min_sheath_angle"),
+        vpar_smoothing_coef=coeff,
+    )
+
+
 def load_namelist(
     path,
     model: int | Restart,
@@ -900,7 +944,6 @@ def load_namelist(
         "refinement",
         "use_epf",
         "treat_axis",
-        "bc_natural_open",
         "shock_capturing",
         "eta_num_t_dependent",
         "visco_num_t_dependent",
@@ -944,6 +987,7 @@ def load_namelist(
             )
         _diverted_defaults(nml, layout, r_geo)
         nml.pop("xcase", None)
+    sheath = _sheath(nml, layout, xpoint)
     physics = _physics(
         nml,
         layout,
@@ -955,6 +999,10 @@ def load_namelist(
         ion_fraction,
         xpoint,
     )
+    if sheath is not None:
+        physics = replace(physics, sheath=sheath)
+        if rmp is not None or nml.get("use_newton", False):
+            raise ValueError("Sheath targets do not support RMP drive or Newton corrections")
     rtol = _real(nml.pop("gmres_tol", 1.0e-8), "gmres_tol")
     if not 0 < rtol < 1:
         raise ValueError("gmres_tol must be between 0 and 1")

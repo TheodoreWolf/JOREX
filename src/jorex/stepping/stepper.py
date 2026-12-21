@@ -20,11 +20,13 @@ from ..models.reference.planes import _ORDERED_KEYS, ordered_element
 from ..physics.bootstrap import _bootstrap_surfaces
 from ..physics.profiles import EquilibriumProfiles
 from ..physics.rmp import RMP, _BoundaryLoad
+from ..physics.sheath import _target_system, _Targets
 from ..solvers.device_assembly import (
     DeviceBSR,
     _get_chunk_schedules,
     _get_device_mesh,
     _get_plan,
+    _scatter_targets,
     assemble_chunked,
 )
 from ..solvers.krylov import _work_predicates, validate_krylov
@@ -70,6 +72,7 @@ def _assemble_199_general_device(
     row_schedule,
     penalties,
     *,
+    targets=None,
     n_blocks,
     n_rows,
     n_tor,
@@ -123,6 +126,13 @@ def _assemble_199_general_device(
         batch_size=batch_size,
         linear_stride=n_tor if physics.linear_run else 0,
     )
+    if targets is not None:
+        edge, load = _target_system(
+            targets, values, x, vertex, size, dt, physics, n_plane, n_period, modes
+        )
+        blocks, rhs = _scatter_targets(blocks, rhs.reshape(n_rows, -1), targets, edge, load)
+        rhs = rhs.ravel()
+        valid_elem = valid_elem & jnp.isfinite(blocks).all() & jnp.isfinite(rhs).all()
     return blocks, rhs, valid_elem, has_outer, valid_flux
 
 
@@ -350,6 +360,11 @@ def _resolve_step_setup(
             raise ValueError("Model 710 requires explicit FullMHD parameters")
     elif physics is not None and not isinstance(physics, ReducedMHD):
         raise ValueError(f"Incompatible physics for model {state.model}")
+    if isinstance(physics, ReducedMHD) and physics.sheath is not None:
+        if newton is not None:
+            raise ValueError("Sheath constraints do not support Newton corrections")
+        if rmp is not None:
+            raise ValueError("Sheath constraints require fixed target flux without RMP drive")
     driven_slots = _driven_slots(state, rmp)
     return physics, mode_families, edges, ring_blocks, driven_slots
 
@@ -412,6 +427,7 @@ class DeviceStepper:
     mode_families: ModeFamilies | None = None
     newton: NewtonOptions | None = None
     boundary_load: _BoundaryLoad | None = None
+    targets: _Targets | None = None
     initial_time: float = 0.0
 
     @property
@@ -447,6 +463,8 @@ class DeviceStepper:
             raise TypeError(
                 f"Model {self.model} dynamic physics requires matching ReducedMHD parameters"
             )
+        if (physics.sheath is not None) != (self.targets is not None):
+            raise ValueError("Dynamic physics must match the prepared sheath boundary setting")
         if physics.linear_run != self.linear_run or physics.fix_axis_nodes != bool(
             self.physics and self.physics.fix_axis_nodes
         ):
@@ -510,6 +528,7 @@ class DeviceStepper:
                 self.block_sched,
                 self.row_sched,
                 self.penalties,
+                targets=self.targets,
                 n_blocks=self.n_blocks,
                 n_rows=self.n_rows,
                 n_tor=self.n_tor,
@@ -1061,7 +1080,11 @@ def prepare_stepper(
         init_width = 0.0
 
     plan = _get_plan(
-        state, linear_run=linear_run, fix_axis_nodes=fix_axis, driven_slots=driven_slots
+        state,
+        linear_run=linear_run,
+        fix_axis_nodes=fix_axis,
+        driven_slots=driven_slots,
+        open_targets=isinstance(physics, ReducedMHD) and physics.sheath is not None,
     )
     block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
     n_blocks = len(plan.layout.cols)
@@ -1102,6 +1125,7 @@ def prepare_stepper(
         block_sched=block_sched,
         row_sched=row_sched,
         penalties=plan.penalties,
+        targets=plan.targets,
         cols=cols_dev,
         gather=gather_dev,
         rings=rings,

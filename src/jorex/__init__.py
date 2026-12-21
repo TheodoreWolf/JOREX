@@ -42,6 +42,7 @@ from .physics.profiles import (
     read_profile,
 )
 from .physics.rmp import RMP, boundary_nodes
+from .physics.sheath import Sheath
 from .physics.two_temperature import SpeciesHeat, TwoTemperature, electron_ion_exchange
 from .setup.device_equilibrium import EquilibriumSolution
 from .setup.diverted import diverted_equilibrium
@@ -108,6 +109,7 @@ __all__ = [
     "ReducedMHD",
     "Restart",
     "RunConfiguration",
+    "Sheath",
     "Solve",
     "SolverSession",
     "SpeciesHeat",

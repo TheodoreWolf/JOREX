@@ -24,6 +24,7 @@ from ..physics.bootstrap import Bootstrap, _bootstrap_delta
 from ..physics.cutoffs import TransportCutoffs
 from ..physics.modular import ModularPoint, ModularTransport, modular_coefficients
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
+from ..physics.sheath import Sheath
 from ..physics.sources import sources, validate_gaussians
 from ..physics.transport import corr_neg_temp, transport
 from ..physics.two_temperature import TwoTemperature, _SpeciesPoint, species_coefficients
@@ -65,6 +66,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "modular",
     "nu_phi_source",
     "cutoffs",
+    "sheath",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -208,6 +210,7 @@ class ReducedMHD:
     # Relax the poloidal flow toward equilibrium.potential / F0.
     nu_phi_source: float = 0.0
     cutoffs: TransportCutoffs | None = None
+    sheath: Sheath | None = None
 
     @property
     def layout(self) -> FieldLayout:
@@ -307,6 +310,14 @@ class ReducedMHD:
             self.two_temperature.validate()
             if self.equilibrium is not None and self.equilibrium.electron_temperature is None:
                 raise ValueError("Model 401 needs both ion and electron profiles")
+        if self.sheath is not None:
+            if not isinstance(self.sheath, Sheath):
+                raise TypeError("Expected Sheath settings")
+            self.sheath.validate(self.layout)
+            if self.linear_run:
+                raise ValueError("Mach-one targets require an evolving axisymmetric background")
+            if self.bootstrap is not None:
+                raise ValueError("Sheath targets are incompatible with nested-surface bootstrap")
         validate_gaussians(self.particle_gaussians, self.heat_gaussians)
         for name in _REDUCED_DYNAMIC_FIELDS:
             if name.endswith("_gaussians") or name in (
@@ -315,6 +326,7 @@ class ReducedMHD:
                 "neoclassical",
                 "modular",
                 "cutoffs",
+                "sheath",
             ):
                 continue
             val = getattr(self, name)

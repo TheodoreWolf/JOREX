@@ -11,6 +11,7 @@ import numpy as np
 from scipy.sparse import bsr_matrix
 
 from ..core.restart import Restart
+from ..physics.sheath import _target_plan, _target_system, _Targets
 
 
 def _fixed_blocks(state: Restart) -> np.ndarray:
@@ -33,9 +34,10 @@ class _Layout:
     indptr: np.ndarray
     diagonal: np.ndarray
     penalties: tuple[np.ndarray, np.ndarray, np.ndarray]
+    targets: _Targets | None
 
 
-def _layout(state, linear_run, fix_axis_nodes, driven_slots=()):
+def _layout(state, linear_run, fix_axis_nodes, driven_slots=(), *, open_targets=False):
     width = len(state.fields) * state.n_tor
     if state.full_mhd or fix_axis_nodes:
         # Only the polar axis has a collapsed edge. The four local frames
@@ -71,6 +73,13 @@ def _layout(state, linear_run, fix_axis_nodes, driven_slots=()):
         penalty[:: state.n_tor] = 1e15
     wall_values = np.zeros((n, width))
     wall_values[_fixed_blocks(state)] = penalty
+    targets = None
+    if open_targets:
+        if linear_run:
+            raise ValueError("Mach-one targets require an evolving axisymmetric background")
+        targets = _target_plan(state, ids, slots)
+        # Magnetic fields and poloidal flow retain their wall constraints.
+        wall_values[targets.rows[targets.active], 4 * state.n_tor :] = 0.0
     if state.full_mhd:
         # A3 fixes all wall derivatives in addition to the field constraints.
         wall = np.unique(state.index[state.boundary != 0])
@@ -90,7 +99,7 @@ def _layout(state, linear_run, fix_axis_nodes, driven_slots=()):
         wall_values[state.index[axis, 2:].ravel()] = 1e12
     row, field = np.nonzero(wall_values)
     penalties = (diagonal[row], field, wall_values[row, field])
-    return _Layout(width, ids, slots, cols, indptr, diagonal, penalties)
+    return _Layout(width, ids, slots, cols, indptr, diagonal, penalties, targets)
 
 
 def _batches(batches, layout, convert):
@@ -113,6 +122,23 @@ def _batches(batches, layout, convert):
         raise ValueError(f"Received {cursor} of {ne} elements")
 
 
+def _target_terms(state, targets, physics):
+    if physics.layout != state.layout or getattr(physics, "sheath", None) is None:
+        raise ValueError("Expected matching reduced physics with sheath targets enabled")
+    return _target_system(
+        targets,
+        state.values,
+        state.x,
+        state.vertex,
+        state.size,
+        state.tstep,
+        physics,
+        state.n_plane,
+        state.n_period,
+        state.modes,
+    )
+
+
 def assemble(
     state: Restart,
     batches: Iterable[tuple[int, np.ndarray, np.ndarray]],
@@ -121,6 +147,7 @@ def assemble(
     fix_axis_nodes=False,
     diagonal_out: np.ndarray | None = None,
     driven_slots: tuple[int, ...] = (),
+    sheath_physics=None,
 ) -> tuple[bsr_matrix, np.ndarray]:
     """Assemble ordered (start, ELM, RHS) batches from the mesh replay.
 
@@ -129,8 +156,12 @@ def assemble(
     The returned matrix is unscaled, with field-major harmonics inside each block.
     If supplied, diagonal_out receives the scalar diagonal before the wall and
     axis overwrites, with shape (number of blocks, block width).
+    Pass the enabled ReducedMHD configuration as sheath_physics to add
+    target integrals to the volume batches and release their plasma rows.
     """
-    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots)
+    layout = _layout(
+        state, linear_run, fix_axis_nodes, driven_slots, open_targets=sheath_physics is not None
+    )
     n, width = len(layout.indptr) - 1, layout.width
     blocks = np.zeros((len(layout.cols), width, width))
     rhs = np.zeros((n, width))
@@ -150,6 +181,18 @@ def assemble(
         local = matrix.reshape(count, 16, width, 16, width).swapaxes(2, 3)
         np.add.at(blocks, layout.slots[start:stop], local)
         np.add.at(rhs, layout.ids[start:stop], vector.reshape(count, 16, width))
+
+    if layout.targets is not None:
+        targets = layout.targets
+        edge, load = _target_terms(state, targets, sheath_physics)
+        edge, load = np.asarray(edge), np.asarray(load)
+        if not np.isfinite(edge).all() or not np.isfinite(load).all():
+            raise ValueError("Non-finite sheath contribution")
+        start = 4 * state.n_tor
+        # Match the conflict-free endpoint order of the device scatter.
+        for end in (slice(0, 2), slice(2, 4)):
+            np.add.at(blocks[:, start:], targets.slots[:, end], edge[:, end])
+            np.add.at(rhs[:, start:], targets.rows[:, end], load[:, end])
 
     if diagonal_out is not None:
         if diagonal_out.shape != (n, width) or diagonal_out.dtype != np.float64:
