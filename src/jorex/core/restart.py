@@ -21,12 +21,21 @@ __all__ = [
     "FIELDS",
     "FULL_FIELDS",
     "MODEL_FIELDS",
+    "CubicRefinement",
     "FieldLayout",
     "Restart",
     "field_layout",
     "load_restart",
     "thermal_indices",
 ]
+
+
+@dataclass(frozen=True)
+class CubicRefinement:
+    """Constraints on the current leaves. Triples are zero-based (low, high, midpoint)."""
+
+    polar_axis: bool
+    hanging: tuple[tuple[int, int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,7 @@ class Restart:
     regions: np.ndarray | None = None  # element
     boundary_regions: np.ndarray | None = None  # element, directed edge
     impurities: bool = False
+    refinement: CubicRefinement | None = None
 
     def __post_init__(self):
         # JAX requires hashable static metadata even for manually built states.
@@ -142,6 +152,30 @@ def _restart_tstep(file, index_now, t_now, tstep):
     if not np.isfinite(previous) or previous <= 0:
         raise ValueError("Expected a finite positive restart_tstep")
     return previous if previous != tstep else None
+
+
+def _read_refinement(file, nodes):
+    # Native JOREK refinement includes inactive parents and a different
+    # numbering of constrained nodes. Never evolve those as independent leaves.
+    if ("n_sons" in file and np.any(file["n_sons"][()])) or (
+        "constrained" in file and np.any(file["constrained"][()] == b"T")
+    ):
+        raise ValueError("Native JOREK refinement trees are unsupported")
+    if "jorex_hanging" not in file and "jorex_polar_axis" not in file:
+        return None
+    axis = _read(file, "jorex_polar_axis", integer=True)
+    data = file.get("jorex_hanging")
+    if (
+        axis not in (0, 1)
+        or not isinstance(data, h5py.Dataset)
+        or data.ndim != 2
+        or data.shape[1] > nodes
+    ):
+        raise ValueError("Invalid cubic refinement metadata")
+    triples = _read(file, "jorex_hanging", (data.shape[1], 3), integer=True)
+    if np.any((triples < 1) | (triples > nodes)):
+        raise ValueError("Out-of-range hanging node IDs")
+    return CubicRefinement(bool(axis), tuple(map(tuple, (triples - 1).tolist())))
 
 
 def load_restart(
@@ -232,7 +266,7 @@ def load_restart(
         if model in (710, 750):
             fprof = _read(file, "Fprof_eq", (nodes, 4))
             width = _initial_width(file, index_now)
-        return Restart(
+        state = Restart(
             model=model,
             fprof_eq=fprof,
             initial_flux_width=width,
@@ -255,4 +289,10 @@ def load_restart(
             modes=modes,
             regions=regions,
             boundary_regions=boundary_regions,
+            refinement=_read_refinement(file, nodes),
         )
+        if state.refinement is not None:
+            from .refinement import bezier_space
+
+            bezier_space(state)  # Validate connectivity, geometry and solution history.
+        return state

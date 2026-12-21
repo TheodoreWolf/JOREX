@@ -4,7 +4,7 @@ from functools import cache
 
 import jax
 import numpy as np
-from scipy.sparse import csr_matrix, eye, kron
+from scipy.sparse import bsr_matrix, csr_matrix, eye, kron
 from scipy.sparse.linalg import splu
 
 from ..core.elements import cubic_basis, gauss8, quintic_basis
@@ -23,6 +23,13 @@ def condense(space: BezierSpace, matrix, rhs):
     if width != 1:
         c = kron(c, eye(width), format="csr")
     return (c.T @ csr_matrix(matrix) @ c).tocsr(), c.T @ rhs
+
+
+def block_constraint(space: BezierSpace, width: int):
+    """Repeat C within each field block, preserving structural zeros for solver reuse."""
+    c = space.constraint
+    blocks = c.data[:, None, None] * np.eye(width)
+    return bsr_matrix((blocks, c.indices, c.indptr), shape=(width * c.shape[0], width * c.shape[1]))
 
 
 def _solve(matrix, rhs):

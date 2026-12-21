@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..core.flux import _profile_geometry
+from ..core.refinement import bezier_space
 from ..core.restart import Restart
 from ..models.model199 import ReducedMHD, reduced_element_system
 from ..models.model710 import FullMHD, GearStep, batches
@@ -19,6 +20,7 @@ from ..physics.rmp import RMP
 from ..solvers import positivity
 from ..solvers.assembly import _target_options, assemble, unpack_increment
 from ..solvers.device_assembly import DeviceBSR, _get_chunk_schedules, _get_device_mesh, _get_plan
+from ..solvers.galerkin import block_constraint
 from ..solvers.krylov import validate_krylov
 from ..solvers.linear import (
     LinearSolveError,
@@ -357,6 +359,8 @@ def advance(
     SolverSession across calls to reuse the radial block-tridiagonal
     preconditioner using JOREK's iteration-count policy. Pass NewtonOptions
     to control nonlinear corrections and residual-based step rejection.
+    Refined restarts condense each tangent on the host. The returned solve
+    has a native increment and residuals in the independent equations.
     """
     validate_krylov(krylov, mode_families)
     _validate_correction_limits(correction_restart, correction_max_iter, refinement_steps)
@@ -381,9 +385,14 @@ def advance(
         state, physics, mode_families, newton, rmp
     )
     linear_run = bool(physics and physics.linear_run)
+    constraint = None
+    if state.refinement is not None:
+        space = bezier_space(state)
+        constraint = block_constraint(space, state.n_tor * len(state.fields))
+        ring_blocks = None  # The independent block numbers no longer follow native rings.
 
-    def system(candidate, parameters):
-        return _step_system(
+    def system(candidate, parameters, *, predictor=False):
+        candidate, matrix, rhs = _step_system(
             candidate,
             parameters,
             edges,
@@ -392,10 +401,24 @@ def advance(
             device_assembly,
             driven_slots,
         )
+        if predictor and rmp is not None:
+            rhs = rmp.prepare(candidate).apply(
+                rhs, candidate.values, candidate.t_now, candidate.tstep
+            )
+        if constraint is not None:
+            if isinstance(matrix, DeviceBSR):
+                matrix = matrix.host()
+            matrix = constraint.T @ matrix @ constraint
+            matrix.sort_indices()
+            rhs = constraint.T @ np.asarray(rhs)
+        return candidate, matrix, rhs
 
-    state, matrix, rhs = system(state, physics)
-    if rmp is not None:
-        rhs = rmp.prepare(state).apply(rhs, state.values, state.t_now, state.tstep)
+    def unpack(candidate, increment):
+        if constraint is not None:
+            increment = constraint @ increment
+        return unpack_increment(candidate, increment)
+
+    state, matrix, rhs = system(state, physics, predictor=True)
     extra = {"mode_families": mode_families}
     if krylov != "gmres":
         extra["krylov"] = krylov
@@ -435,11 +458,21 @@ def advance(
             result = solve_correction(matrix, rhs, None, 0)
         else:
             result = solve_newton(
-                state, physics, matrix, rhs, newton, system, solve_correction, require_positive
+                state,
+                physics,
+                matrix,
+                rhs,
+                newton,
+                system,
+                solve_correction,
+                require_positive,
+                unpack=unpack,
             )
         if check_linear_residual:
             check = measure_linear_residual(matrix, rhs, result, solver_session)
             result = replace(result, linear_residual=check)
+        if constraint is not None:
+            result = replace(result, increment=constraint @ result.increment)
         delta = unpack_increment(state, result.increment)
         values = state.values + delta
         if linear_run:

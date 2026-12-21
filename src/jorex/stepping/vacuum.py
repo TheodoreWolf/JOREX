@@ -31,6 +31,8 @@ class VacuumState:
 
 def _interface(state, response):
     """Gather indices and the trace mass matrix in STARWALL order."""
+    if state.refinement is not None:
+        raise ValueError("Free-boundary evolution does not support cubic refinement")
     if (
         state.values.shape != (len(state.x), state.n_tor, 4, len(state.fields))
         or state.deltas.shape != state.values.shape

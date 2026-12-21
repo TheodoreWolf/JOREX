@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix, eye, vstack
 
 from .elements import _QUINTIC, _quintic_jets, cubic_basis
 from .mesh import CubicMesh
-from .restart import Restart
+from .restart import CubicRefinement, Restart
 
 _CORNERS = np.array([[0, 0], [1, 0], [1, 1], [0, 1]])
 _SIGNS = 1 - 2 * _CORNERS
@@ -82,11 +82,42 @@ def _check_pair(mesh, pair):
     a, b = [i, (i + 1) % 4], [(j + 1) % 4, j]
     if j != (i + 2) % 4 or not np.array_equal(mesh.vertex[e, a], mesh.vertex[f, b]):
         raise ValueError("Refinement requires matching s,t frames across each edge")
-    ratio = (mesh.size[e, a] * _SIGNS[a]) / (mesh.size[f, b] * _SIGNS[b])
+    _check_scales(i, mesh.size[e, a] * _SIGNS[a], mesh.size[f, b] * _SIGNS[b])
+
+
+def _check_scales(i, left, right):
+    ratio = left / right
     if not np.allclose(ratio[:, 1 + i % 2], 1, rtol=1e-12, atol=0) or not np.allclose(
         ratio[0], ratio[1], rtol=1e-12, atol=0
     ):
         raise ValueError("Incompatible tangent or normal scales across a shared edge")
+
+
+def _split_edges(mesh, edges, hanging):
+    """Match each coarse side to two opposing fine sides, including their frames."""
+    split = set()
+    for key, midpoint in hanging.items():
+        if len(edges.get(key, ())) != 1 or mesh.boundary[midpoint]:
+            raise ValueError("Invalid hanging node or coarse edge")
+        e, i = edges[key][0]
+        j = (i + 1) % 4
+        a, b = mesh.vertex[e, [i, j]]
+        frame = _frame(mesh, e, i)
+        sizes = [mesh.size[e, i] * _SIGNS[i], frame, mesh.size[e, j] * _SIGNS[j]]
+        half = np.ones(4)
+        half[[1 + i % 2, 3]] = 0.5
+        for k, (u, v) in enumerate(((a, midpoint), (midpoint, b))):
+            edge = _edge(u, v)
+            if len(edges.get(edge, ())) != 1 or edge in split:
+                raise ValueError("Missing or repeated hanging half-edge")
+            f, side = edges[edge][0]
+            pair = [(side + 1) % 4, side]
+            if side != (i + 2) % 4 or not np.array_equal(mesh.vertex[f, pair], [u, v]):
+                raise ValueError("Incompatible hanging edge orientation")
+            _check_scales(i, sizes[k : k + 2] * half, mesh.size[f, pair] * _SIGNS[pair])
+            split.add(edge)
+        split.add(key)
+    return split
 
 
 def _axis_nodes(mesh):
@@ -213,10 +244,12 @@ class BezierSpace:
         return result.reshape(*self.index.shape, *values.shape[2:])
 
     def prolong_restart(self, state: Restart) -> Restart:
-        """Transfer element inputs. Keep this space for constrained assembly."""
+        """Transfer geometry, solution, history and constraints for host advance."""
         if self.order != 3 or not _same_mesh(state, self._source):
             raise ValueError("Expected a cubic restart matching the parent mesh")
 
+        if state.refinement is not None:
+            bezier_space(state, polar_axis=self.polar_axis)
         axis = _axis_nodes(self.mesh) if self.polar_axis else None
 
         def transfer(data):
@@ -227,9 +260,14 @@ class BezierSpace:
                 raise ValueError("Restart polynomial has inconsistent values on the polar axis")
             return values
 
+        refinement = None
+        if self.polar_axis or self.hanging:
+            triples = tuple(sorted((int(a), int(b), int(m)) for (a, b), m in self.hanging.items()))
+            refinement = CubicRefinement(self.polar_axis, triples)
         return replace(
             state,
             **vars(self.mesh),
+            refinement=refinement,
             values=transfer(state.values.swapaxes(1, 2)).swapaxes(1, 2),
             deltas=transfer(state.deltas.swapaxes(1, 2)).swapaxes(1, 2),
             fprof_eq=None if state.fprof_eq is None else transfer(state.fprof_eq),
@@ -345,10 +383,53 @@ def _space(mesh, order, polar_axis, hanging, parent, origin, scale, prolongation
     )
 
 
-def bezier_space(mesh: CubicMesh | Restart, *, order=3, polar_axis=False) -> BezierSpace:
-    """Build a matching-frame space on a conforming cubic mesh or restart."""
-    if isinstance(mesh, Restart):
+def _check_fields(state, axis, hanging, edges):
+    """Existing axis offsets are native. Only increments use the axis chain rule."""
+    if hanging:
+        mids = list(hanging.values())
+        sample = _sample(state, 3, [edges[key][0] for key in hanging])
+    for name in ("x", "values", "deltas", "fprof_eq"):
+        data = getattr(state, name)
+        if data is None:
+            continue
+        if data.ndim == 4:
+            data = data.swapaxes(1, 2)
+        # _axis_nodes already checks the geometric collapse to mesh tolerance.
+        if name != "x" and len(axis) and np.any(data[axis, 0] != data[axis[0], 0]):
+            raise ValueError(f"Inconsistent {name} on the polar axis")
+        if hanging:
+            expected = sample @ data.reshape(sample.shape[1], -1)
+            if not np.allclose(
+                data[mids].reshape(expected.shape), expected, rtol=1e-12, atol=1e-14
+            ):
+                raise ValueError(f"Inconsistent hanging node {name}")
+
+
+def _restart_constraints(state, order, polar_axis):
+    ref = state.refinement
+    if ref is None:
+        return {}, polar_axis
+    if order != 3 or (polar_axis is not None and polar_axis != ref.polar_axis):
+        raise ValueError("Cubic refinement disagrees with requested order or polar_axis")
+    hanging = {(a, b): m for a, b, m in ref.hanging}
+    nodes = len(state.x)
+    if (
+        len(hanging) != len(ref.hanging)
+        or len(set(hanging.values())) != len(hanging)
+        or any(not (0 <= a < b < nodes and 0 <= m < nodes) for (a, b), m in hanging.items())
+    ):
+        raise ValueError("Invalid or duplicate hanging nodes")
+    return hanging, ref.polar_axis
+
+
+def bezier_space(mesh: CubicMesh | Restart, *, order=3, polar_axis=None) -> BezierSpace:
+    """Build a space on a conforming mesh or recover the leaves of a refined restart."""
+    state = mesh if isinstance(mesh, Restart) else None
+    hanging = {}
+    if state is not None:
         mesh = CubicMesh(**{f.name: getattr(mesh, f.name) for f in fields(CubicMesh)})
+        hanging, polar_axis = _restart_constraints(state, order, polar_axis)
+    polar_axis = bool(polar_axis)
     if order not in (3, 5) or (polar_axis and order != 3):
         raise ValueError("Expected cubic or quintic fields, with cubic fields at a polar axis")
     axis = _axis_nodes(mesh) if polar_axis else np.empty(0, dtype=int)
@@ -366,7 +447,11 @@ def bezier_space(mesh: CubicMesh | Restart, *, order=3, polar_axis=False) -> Bez
         )
     ):
         raise ValueError("Expected nonzero tensor-product sizes")
-    for (a, b), pair in _edges(mesh.vertex).items():
+    edges = _edges(mesh.vertex)
+    split = _split_edges(mesh, edges, hanging)
+    for (a, b), pair in edges.items():
+        if (a, b) in split:
+            continue
         if len(pair) == 2:
             _check_pair(mesh, pair)
         elif len(pair) != 1 or (
@@ -374,13 +459,15 @@ def bezier_space(mesh: CubicMesh | Restart, *, order=3, polar_axis=False) -> Bez
             and not mesh.boundary[a] & mesh.boundary[b] & (1 + pair[0][1] % 2)
         ):
             raise ValueError("Expected a conforming grid with marked exterior edges")
+    if state is not None and state.refinement is not None:
+        _check_fields(state, axis, hanging, edges)
     ne = len(mesh.vertex)
     total = len(mesh.x) * (4 if order == 3 else 9)
     return _space(
         mesh,
         order,
         polar_axis,
-        {},
+        hanging,
         np.arange(ne),
         np.zeros((ne, 2)),
         np.ones(ne),

@@ -280,9 +280,13 @@ def interpolate_planes_device(
         axis = _axis_flux_device(
             psi_grid.reshape(n, 16), rz_flat, jnp.asarray(_quadrature()[0]), basis
         )
-        axis = jax.lax.cond(jnp.isfinite(axis), lambda: axis, lambda: _axis_flux(psi_grid, rz_grid))
+        axis = jax.lax.cond(
+            jnp.isfinite(axis) & (axis < bound),
+            lambda: axis,
+            lambda: _axis_flux(psi_grid, rz_grid, bound),
+        )
     elif axis is None:
-        axis = _axis_flux(psi_grid, rz_grid)
+        axis = _axis_flux(psi_grid, rz_grid, bound)
     valid_flux = jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
 
     vals = values[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, n_tor, -1)

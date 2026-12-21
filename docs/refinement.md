@@ -20,10 +20,12 @@ transferred = finer.prolong(u)
 updated = solve_scalar(finer, source=1.0)
 ```
 
-Keep the returned space. Its `mesh` contains the cubic geometry and the
+The returned space's `mesh` contains the cubic geometry and the
 native connectivity. Its `hanging` dictionary maps each pair of coarse
-edge endpoints to a midpoint node. A plain mesh or restart cannot encode
-these dependencies. Call `fine.refine(...)` for another round.
+edge endpoints to a midpoint node. Keep the space for scalar fields.
+For MHD, `fine.prolong_restart(state)` attaches the constraints to the
+transferred state. Call `bezier_space(state)` to recover the current
+space from such a state, including after loading a compact checkpoint.
 
 ## Exact subdivision and independent coefficients
 
@@ -91,31 +93,73 @@ signed cubic s and t sizes raised to powers i and j. This preserves the
 tensor-product traces through second order in compatible reference
 frames. Physical second derivatives can jump if the geometry is only C¹.
 
-## Cubic restart increments
+## Cubic evolution and continuation
 
-The following example uses the repository's axisymmetric Model 199 fixture
-and its existing element kernel.
+Start from the repository's axisymmetric Model 199 fixture. This example
+changes the step length, keeps Gear history, runs nonlinear corrections
+and splits a second time after reloading.
 
 ```python
-from jorex import load_restart
-from jorex.models.reference.planes import ordered_batches
-from jorex.solvers.galerkin import solve_increment
+from dataclasses import replace
+from pathlib import Path
 
-state = load_restart("tests/data/trajectories/axisymmetric_199/initial.h5")
+from jorex import (
+    NewtonOptions, advance, load_namelist, load_restart, modal_energies, write_checkpoint,
+)
+from jorex.core.refinement import bezier_space
+
+case = Path("tests/data/trajectories/axisymmetric_199")
+state = load_restart(case / "initial.h5")
+physics = replace(load_namelist(case / "input", state).physics, theta=1.0, zeta=0.5)
+options = dict(physics=physics, batch_size=8, require_positive=True)
 space = bezier_space(state, polar_axis=True).refine([12, 13])
-child = space.prolong_restart(state)
-delta = solve_increment(space, child, ordered_batches(child, batch_size=8))
+state = space.prolong_restart(state)
+state, info = advance(state, tstep=100.0, device_assembly=False, **options)
+state, info = advance(state, tstep=150.1, newton=NewtonOptions(), **options)
+write_checkpoint("refined.h5", state)  # creates a new file
+
+state = load_restart("refined.h5")
+state, info = advance(state, tstep=110.0, **options)
+finer = bezier_space(state).refine([13])
+state = finer.prolong_restart(state)
+state, info = advance(state, tstep=130.0, device_assembly=False, **options)
+print(state.index_now, state.t_now, modal_energies(state))
 ```
 
 `prolong_restart` transfers all harmonics, previous increments and any
-equilibrium F profile. It leaves history and time metadata unchanged.
-`solve_increment` accepts native ordered element batches, retains the host
-assembler's wall and optional linear-run penalties, and returns the
-constrained increment in `(node, harmonic, degree, field)` order. The
-axis transform applies to the increment. Existing fields are never
-projected onto a different axis convention. Some native restarts have
-nonzero angular offsets on the collapsed edge. If subdivision would assign
-different values to the shared axis index, `prolong_restart` raises.
+equilibrium F profile. It preserves step numbers, times and the initial
+flux normalization. In a linear run the mean field and its prior increment
+stay frozen. The polar chain rule applies to **increments**. Native
+restarts can have nonzero angular offsets on the collapsed edge. Existing
+offsets are preserved. If splitting an axis cell would assign different
+values to the same axis index, transfer raises an error.
+
+Both `advance` and `advance_adaptive` assemble the native equations,
+including boundary penalties, and solve in independent coordinates.
+Every Newton tangent, load and residual uses the same reduction. Each
+trial expands its increment before evaluating fields or checking
+positivity. `Solve.increment` is the usual flat native vector. The optional
+`linear_residual` checks the projected predictor equations. Dependent
+rows of the native system can carry reactions. For a standalone sparse
+LU solve on ordered element batches use
+`jorex.solvers.galerkin.solve_increment(space, state, batches)`.
+
+Compact checkpoints store the current leaves and two extra integer
+datasets for constrained states. `jorex_polar_axis` selects the axis
+transform and `jorex_hanging` has one column of one-based endpoint and
+midpoint IDs per split edge. On read, JOREX checks the two half-edges,
+their frames, geometry, fields and history and rebuilds the sparse map.
+Once all hanging edges on a nonpolar grid disappear, ordinary conforming
+connectivity suffices. Parent transfer operators and coarsening history
+are not saved.
+
+Use the same physics and timestep schedule after loading. Keep the default
+`restart_history=False` for continuous Gear evolution. The separate
+`restart_history=True` option emulates a fresh JOREK process. Supply a new
+`SolverSession` whenever the mesh changes. Compact files omit solver
+factors and diagnostic time series. For bitwise replay, use the same
+assembly settings and fresh factors on both paths. Record diagnostics
+such as `modal_energies` at each accepted step if needed.
 
 ## Limits and verification
 
@@ -124,18 +168,91 @@ different values to the shared axis index, `prolong_restart` raises.
   across a shared edge. Rotated patch joins, diverted X-point frames,
   fixed-axis grids with disabled offsets, and quintic polar axes are
   unsupported. Refinement uses midpoint splits in both directions.
-- The bases support JAX evaluation. Mesh changes, sparse reduction and LU
-  solves run on the host. Quintic support covers fields on cubic geometry.
-  Restart I/O and the MHD kernels remain cubic. The ordinary `advance`,
-  device stepper and checkpoint format do not carry these constraints.
-  Keep the space alongside any transferred state and use the constrained
-  solver for increments.
+- The bases support JAX evaluation. Mesh changes and sparse reduction
+  run on the host. With the default `device_assembly=True`, host
+  `advance` copies the native blocks to the host for reduction.
+  `device_assembly=False` assembles the same blocks on the host. The
+  differentiable `DeviceStepper`, free-boundary evolution, native JOREK
+  refinement trees and `JorekHistory` output do not support these
+  constraints. Use compact checkpoints. This path uses cubic fields.
 - The tests check polynomial restriction, independent fine-grid traces,
   repeated balancing, physical axis gradients, manufactured Poisson
-  solutions, convergence, history transfer and a projected Model 199
-  residual. Pass `--jorek-src` to compile the upstream quintic basis with
+  solutions, convergence, constrained Model 199 Newton trials, exact
+  continuation through another split and Model 710 frozen-mean history.
+  Pass `--jorek-src` to compile the upstream quintic basis with
   gfortran in a temporary directory and compare all six derivative rows.
 
 ```sh
-python -m pytest tests/test_quintic.py tests/test_mesh_refinement.py --jorek-src "$JOREK_SRC"
+python -m pytest tests/test_quintic.py tests/test_mesh_refinement.py tests/test_refined_advance.py --jorek-src "$JOREK_SRC"
 ```
+
+## Model 199 refinement study
+
+The [evolution test](../tests/test_refined_advance.py) perturbs the central
+flux coefficient of the rectangular fixture by +10⁻⁴ and runs three steps
+of length 20 without resetting the fields. The two conforming controls use
+unmodified [JOREK 638fdb26](https://github.com/iterorganization/JOREK/tree/638fdb26833e6369143ccdd49384cefa8d14027b)
+on 100 and 400 cells. JOREX supplies both starting files by exact restriction
+of the same initial polynomial. The locally refined runs use JOREX only.
+The Fortran comparison measures convergence toward the uniform solution.
+It does not exercise JOREK's own hanging-node implementation.
+
+The table gives relative errors at time 60 against the 400-cell Fortran
+run. For each field, subtract its initial values at the original 121 nodes
+and compare the signed changes in the Euclidean norm. The last column
+compares the integrated kinetic energy. The patch is the central square of
+the original 10 × 10 cell array.
+
+| JOREX split | Leaves | Hanging nodes | Δψ | Δu | Δzj | Kinetic energy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | 100 | 0 | 67.66% | 51.09% | 41.24% | 43.79% |
+| 6 × 6 | 208 | 24 | 32.04% | 19.97% | 6.30% | 11.91% |
+| 8 × 8 | 292 | 32 | 13.66% | 5.49% | 2.37% | 0.53% |
+| All | 400 | 0 | 3.11e-7% | 1.85e-7% | 3.44e-8% | <1e-6% |
+
+For example, the final central Δψ is −7.85437e-6 in the fine JOREK run
+and −7.88677e-6 with the 6 × 6 patch. The larger error across the full
+mesh shows why the test also compares the signed changes away from the
+center. The test stores three signed probes and kinetic energy at every
+time for each Fortran control. It uses the checked uniform JOREX run for
+the all-node comparison and exercises factor reuse on each fixed mesh.
+
+To reproduce the controls, use the [trajectory build instructions](../tests/data/trajectories/README.md#build-and-replay-jorek)
+for Model 199 with one harmonic, one plane and one period. The capture
+used a clean git archive, MUMPS, HDF5, one MPI rank and one OpenMP thread.
+The archive build leaves the revision string empty. From the JOREX root,
+prepare two fresh directories with the following code.
+
+```python
+from dataclasses import replace
+from pathlib import Path
+
+from jorex import JorekHistory, load_namelist, load_restart
+from jorex.core.refinement import bezier_space
+
+case = Path("tests/data/trajectories/rectangle_199")
+old = load_restart(case / "initial.h5")
+state = replace(old, n_tor=1, n_plane=1, tstep=20.0,
+                values=old.values[:, :1].copy(), deltas=old.deltas[:, :1].copy())
+state.values[60, 0, 0, 0] += 1e-4
+cfg = load_namelist(case / "input", state)
+text = (case / "input").read_text().replace("tstep_n = 250.", "tstep_n = 20.")
+text = text.replace("nstep_n = 6", "nstep_n = 3\n axis_srch_radius = 0.5")
+fine = bezier_space(state).refine(range(100)).prolong_restart(state)
+for name, current in (("coarse", state), ("uniform", fine)):
+    folder = Path(name)
+    folder.mkdir()
+    (folder / "input").write_text(text)
+    JorekHistory(current, cfg).write(folder / "jorek_restart.h5")
+```
+
+Run `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 1 "$JOREK_199" < input`
+in each directory. The search radius excludes stationary wall corners in
+Fortran. With a limiter, JOREX keeps the first converged candidate below
+the boundary flux. Uniform subdivision can otherwise make a wall corner
+rank ahead of the magnetic axis. In the numbered HDF5 outputs, read
+`values` via `load_restart` and kinetic energy via `energies[-1, 1, 0]`.
+For the local cases, split `np.arange(100).reshape(10, 10)[2:8, 2:8].ravel()`
+or use `[1:9, 1:9]` for the larger patch. Use `advance` with the same
+physics, `device_assembly=False`, batches of eight and one `SolverSession`
+per mesh.

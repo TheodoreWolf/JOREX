@@ -1066,6 +1066,8 @@ def prepare_stepper(
     max_steps_no_update: int = 10_000_000,
 ) -> DeviceStepper:
     """Prepare a differentiable device stepper for a fixed-boundary restart."""
+    if state.refinement is not None:
+        raise ValueError("Cubic refinement requires host advance")
     validate_krylov(krylov, mode_families)
     if batch_size < 1 or gmres_restart < 1 or max_iter < 1 or not (0 < gmres_rtol < 1):
         raise ValueError("Invalid stepper batch size or GMRES limits")

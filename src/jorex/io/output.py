@@ -212,6 +212,8 @@ class JorekHistory:
 
     def __init__(self, initial: Restart, config=None, *, source=None, physics=None):
         _validate(initial)
+        if initial.refinement is not None:
+            raise ValueError("Cubic refinement requires compact checkpoint output")
         if initial.mode_numbers != physical_modes(initial.n_tor, initial.n_period):
             raise ValueError("Sparse modes require compact output. JOREK assumes consecutive modes")
         if initial.regions is not None:
@@ -286,6 +288,8 @@ class JorekHistory:
         """Record one accepted update, including the original equilibrium search."""
         _validate(state)
         before = self._state
+        if state.refinement is not None:
+            raise ValueError("Cubic refinement requires compact checkpoint output")
         if (
             state.index_now != before.index_now + 1
             or state.t_now <= before.t_now

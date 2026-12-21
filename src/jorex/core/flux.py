@@ -1,4 +1,4 @@
-"""Flux normalization on unrefined, fixed-boundary bicubic meshes."""
+"""Flux normalization on fixed-boundary bicubic meshes."""
 
 from typing import NamedTuple
 
@@ -41,7 +41,7 @@ def _stationary_point(psi, start):
     return jnp.sum(cubic_basis(*point)[0] * psi), converged, point
 
 
-def _axis_location(psi, rz):
+def _axis_location(psi, rz, bound=None):
     # diagnostics/find_axis.f90 ranks elements by the smallest physical
     # gradient at a Gauss point. The search radius covers this entire mesh.
     q, _ = gauss4()
@@ -56,6 +56,11 @@ def _axis_location(psi, rz):
     starts = points[jnp.argmin(norm, axis=1)]
     flux, converged, roots = jax.vmap(_stationary_point)(psi, starts)
     scores = jnp.where(converged, norm.min(axis=1), jnp.inf)
+    if bound is not None:
+        # After subdivision, a stationary limiter corner can rank ahead
+        # of the axis. Keep the first converged root below the wall flux.
+        interior = jnp.where(flux < bound, scores, jnp.inf)
+        scores = jnp.where(jnp.isfinite(interior.min()), interior, scores)
     # As in find_axis.f90, if every attempt failed, recover the best
     # iterate from the element with the smallest initial physical gradient.
     # The caller must still check finite geometry and a positive flux span.
@@ -63,8 +68,8 @@ def _axis_location(psi, rz):
     return jnp.where(jnp.isfinite(norm.min()), flux[best], jnp.nan), best, roots[best]
 
 
-def _axis_flux(psi, rz):
-    return _axis_location(psi, rz)[0]
+def _axis_flux(psi, rz, bound=None):
+    return _axis_location(psi, rz, bound)[0]
 
 
 _TANGENT = np.array([1, 2, 1, 2], dtype=np.int32)
@@ -85,6 +90,11 @@ def limiter_edges(state: Restart) -> np.ndarray:
     if np.any(counts > 2):
         raise ValueError("More than two elements share an edge")
     exterior = counts[ids].reshape(a.shape) == 1
+    if isinstance(state, Restart) and state.refinement is not None:
+        # A split interface also has one incidence per edge. The midpoint
+        # is unmarked, but both endpoints of the long side can be on walls.
+        split = [u * len(state.x) + v for u, v, _ in state.refinement.hanging]
+        exterior &= ~np.isin(keys, split)
     return exterior & ((state.boundary[a] & state.boundary[b] & _TANGENT) != 0)
 
 
@@ -309,10 +319,10 @@ def _flux_locations(psi, rz, edges):
     """Flux and coordinates at the axis and active X-point or limiter."""
     if edges.shape[1] == 3:
         return _diverted_locations(psi, rz, edges)
-    axis, cell, uv = _axis_location(psi, rz)
-    axis_rz = jnp.einsum("vd,vdj->j", cubic_basis(*uv)[0], rz[cell])
     values, positions, _ = _boundary_candidates(psi, edges)
     values = jnp.stack(values)
+    axis, cell, uv = _axis_location(psi, rz, jnp.min(values))
+    axis_rz = jnp.einsum("vd,vdj->j", cubic_basis(*uv)[0], rz[cell])
     k, cell, side = jnp.unravel_index(jnp.argmin(values), values.shape)
     p = jnp.stack(positions)[k, cell, side]
     s = jnp.array([p, 1.0, 1.0 - p, 0.0])[side]
@@ -337,7 +347,7 @@ def _circular_fluxes_device(values, x, vertex, size, boundary):
         locations, saddles = _diverted_locations(psi, rz, edges, include_saddles=True)
         return locations[0], locations[3], jnp.array(True), saddles
     bound, has_outer = _boundary_flux_device(psi, edges)
-    axis = _axis_flux(psi, rz)
+    axis = _axis_flux(psi, rz, bound)
     return axis, bound, has_outer, None
 
 

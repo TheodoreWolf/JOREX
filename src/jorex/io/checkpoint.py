@@ -7,6 +7,7 @@ import numpy as np
 
 from ..core.fourier import validate_spectrum
 from ..core.mesh import _validate_regions
+from ..core.refinement import bezier_space
 from ..core.restart import Restart
 from ..diagnostics.magnetic import first_harmonic_norms
 
@@ -72,6 +73,8 @@ def _validate(state: Restart) -> None:
         raise ValueError("vertex contains out-of-range node IDs")
     if state.index.min() != 0 or state.index.max() != np.unique(state.index).size - 1:
         raise ValueError("index must number the global blocks consecutively from zero")
+    if state.refinement is not None:
+        bezier_space(state)
 
 
 def write_checkpoint(path: str | Path, state: Restart) -> None:
@@ -121,6 +124,10 @@ def _write_state(f, state, *, compact):
     if compact and state.regions is not None:
         f["jorex_regions"] = state.regions.T
         f["jorex_boundary_regions"] = state.boundary_regions.T
+    if compact and state.refinement is not None:
+        f["jorex_polar_axis"] = np.array([state.refinement.polar_axis], dtype=integer)
+        triples = np.asarray(state.refinement.hanging, dtype=integer).reshape(-1, 3)
+        f["jorex_hanging"] = triples.T + 1
     f["x"] = state.x[:, None, :, :].T
     for name in ("vertex", "index"):
         f[name] = np.asarray(getattr(state, name), dtype=integer).T + 1
@@ -160,6 +167,8 @@ def compare_step(
             raise ValueError(f"{name}: got {a}, expected {b}")
     if actual.mode_numbers != expected.mode_numbers:
         raise ValueError("Physical modes disagree")
+    if actual.refinement != expected.refinement:
+        raise ValueError("Mesh mismatch in refinement constraints")
     for name in (*_MESH, "fprof_eq", "regions", "boundary_regions"):
         if not np.array_equal(getattr(actual, name), getattr(expected, name)):
             raise ValueError(f"Mesh mismatch in {name}")

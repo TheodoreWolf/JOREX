@@ -73,7 +73,18 @@ def _time_weights(theta, full_mhd, n_fields, n_tor, n_rows):
     return theta * jnp.tile(jnp.repeat(factors, n_tor), n_rows)
 
 
-def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, require_positive):
+def solve_newton(
+    state,
+    physics,
+    matrix,
+    rhs,
+    options,
+    assemble,
+    linear_solve,
+    require_positive,
+    *,
+    unpack=unpack_increment,
+):
     """Inexact solves with an updated tangent and residual-decreasing backtracking.
 
     The mass coefficients and Gear history are evaluated at the beginning of
@@ -101,7 +112,7 @@ def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, r
             state.full_mhd,
             len(state.fields),
             state.n_tor,
-            int(state.index.max()) + 1,
+            len(matrix.indptr) - 1,
         )
 
     history = [1.0]
@@ -118,7 +129,7 @@ def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, r
         for backtrack in range(options.max_backtracks + 1):
             scale = 0.5**backtrack
             candidate = increment + scale * correction.increment
-            values = state.values + unpack_increment(state, candidate)
+            values = state.values + unpack(state, candidate)
             if physics.linear_run:
                 values[:, 0] = state.values[:, 0]
             if not np.isfinite(values).all():
@@ -164,7 +175,7 @@ def solve_newton(state, physics, matrix, rhs, options, assemble, linear_solve, r
                 replace(
                     state,
                     values=values,
-                    deltas=unpack_increment(state, scale * correction.increment),
+                    deltas=unpack(state, scale * correction.increment),
                 ),
                 physics,
             )
