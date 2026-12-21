@@ -874,6 +874,21 @@ _MODEL600_SPECIES_KEYS = frozenset(
 _MODEL750_SPECIES_KEYS = frozenset({"zk_i_perp_num", "zk_e_perp_num"})
 
 
+def _selected_particle_groups(nml):
+    """Follow JOREK's explicit group selection, retaining the input slot for errors."""
+    ids = _numbers(nml.get("part_groups_in_use", "non"))
+    selected = {str(name).rstrip() for name in ids if name is not None}
+    explicit = ids and ids[0] is not None and str(ids[0]).rstrip() != "non"
+    for index, group in enumerate(_numbers(nml.get("part_group_configs", [])), start=1):
+        if group is None:
+            continue  # f90nml pads sparse arrays with empty records or None.
+        if not isinstance(group, dict):
+            raise TypeError(f"Expected a particle group record in part_group_configs({index})")
+        if explicit and "id" in group and str(group["id"]).rstrip() not in selected:
+            continue
+        yield index, group
+
+
 def _check_charge_exchange(nml, model):
     # Neither modular fluid model has a CX switch. The upstream kinetic
     # switch is nested inside a Fortran array of particle group records.
@@ -881,14 +896,7 @@ def _check_charge_exchange(nml, model):
         if _logical(nml, key):
             raise ValueError(f"Model {model} has no fluid charge exchange option {key}")
 
-    ids = _numbers(nml.get("part_groups_in_use", "non"))
-    for index, group in enumerate(_numbers(nml.get("part_group_configs", [])), start=1):
-        if not group:
-            continue  # f90nml pads sparse arrays with empty records or None.
-        if not isinstance(group, dict):
-            raise TypeError(f"Expected a particle group record in part_group_configs({index})")
-        if ids and ids[0] not in (None, "non") and "id" in group and group["id"] not in ids:
-            continue
+    for index, group in _selected_particle_groups(nml):
         if _logical(dict(group), "use_kin_cx"):
             raise ValueError(
                 f"Unsupported kinetic charge exchange in Model {model} "
@@ -1054,20 +1062,20 @@ def load_namelist(
                     raise ValueError(f"xpoint requires positive {key}")
     if _logical(nml, "grid_to_wall") and not xpoint:
         raise ValueError("grid_to_wall requires xpoint")
+
     # JOREK selects kinetic runaway coupling per particle group. A group
     # requests particle evolution even when starting without a restart.
-    kinetic_runaways = _logical(nml, "use_rep")
-    for group in [nml, *_numbers(nml.get("part_group_configs", []))]:
-        if group is None:
-            continue
-        if not isinstance(group, dict):
-            raise TypeError("Expected a JOREK part_group_configs entry")
-        if (
+    def requests_runaways(group):
+        return (
             str(group.get("coupling_scheme", "")).strip().lower() == "rep"
             or str(group.get("init_function", "")).strip().lower() == "re_gaussian"
-        ):
-            kinetic_runaways = True
-    if kinetic_runaways:
+        )
+
+    if (
+        _logical(nml, "use_rep")
+        or requests_runaways(nml)
+        or any(requests_runaways(group) for _, group in _selected_particle_groups(nml))
+    ):
         raise ValueError(
             f"Model {layout.model} cannot evolve kinetic runaway particles (rep). "
             "Only Model 600 accepts prescribed RunawayMoments via ReducedMHD.runaways"

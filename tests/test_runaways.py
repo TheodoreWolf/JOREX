@@ -147,6 +147,27 @@ def test_reject_runaway_fluid_and_kinetic_evolution(tmp_path, model):
     assert load_namelist(path, model).physics.model == model
 
 
+def test_selection_of_kinetic_groups(tmp_path):
+    path = tmp_path / "input"
+    settings = """
+        part_group_configs(1)%id='D1 '
+        part_group_configs(1)%coupling_scheme='ncs'
+        part_group_configs(1)%use_kin_cx=.true.
+        part_group_configs(3)%id='R01'
+        part_group_configs(3)%coupling_scheme='rep'
+        part_group_configs(3)%init_function='re_gaussian'
+        part_group_configs(4)%id='P01'
+    """
+    path.write_text(f"&in1\n{settings}\npart_groups_in_use='P01'\n/")
+    assert "part_group_configs" in load_namelist(path, 600).ignored_keys
+    path.write_text(f"&in1\n{settings}\npart_groups_in_use='P01','R01'\n/")
+    with pytest.raises(ValueError, match="RunawayMoments"):
+        load_namelist(path, 600)
+    path.write_text(f"&in1\n{settings}\npart_groups_in_use='D1'\n/")
+    with pytest.raises(ValueError, match=r"\(1\)%use_kin_cx"):
+        load_namelist(path, 600)
+
+
 def test_read_projected_moments(tmp_path):
     path = tmp_path / "restart.h5"
     # JOREK writes the array in Fortran order and assigns indices at runtime.
