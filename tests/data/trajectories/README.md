@@ -228,6 +228,8 @@ These timings include advancement and the residual check, excluding trajectory c
 
 ## Modular reduced MHD
 
+Separate comparisons cover [evolving impurity mass](../../../docs/impurity600.md), [kinetic neutral charge exchange](../../../docs/kinetic_neutrals.md), [full-orbit runaway electrons](../../../docs/kinetic_runaways.md) and [diverted transport and target conditions](../../../docs/diverted-validation.md). Each guide describes its initial data and disabled controls.
+
 The pure-plasma Model 600 controls here use parallel flow and either seven fields (T) or eight (Ti and Te). For each build, use `model=600` in the configuration command above and set `with_TiTe=.false.` or `with_TiTe=.true.`. Keep `with_neutrals`, `with_impurities` and `with_refluid` off. A JOREK v2 restart records its width but omits these build switches. Only use restarts from the specified configurations. For an unmarked eight-field restart with T and neutral density, pass `neutrals=True` to `load_restart`. See [Model 600 neutrals](../../../docs/neutral600.md) for both neutral builds and their separate controls. A fresh JOREX start infers Ti and Te from species profiles or accepts `--two-temperature` with `--model 600`.
 
 In Python, `ReducedMHD(parallel=ParallelFlow(), modular=ModularTransport(...))` selects Model 600. Add `two_temperature=TwoTemperature(...)` for separate species. Use the same central density in both settings. The species normalization supplies it for the split equations. The namelist reader sets both from `central_density`. Viscous heat goes into the combined pressure or the ions. Its two coefficients are independent of the momentum viscosities. The Coulomb logarithm scales resistivity relative to the center. A nonpositive logarithm makes an enabled step invalid. The [upstream notes](../../../UPSTREAM_JOREK_ISSUES.md#the-coulomb-log-correction-rescales-the-resistivity-slopes-twice) describe the coefficient derivatives and the density factor in collisional exchange.
@@ -260,6 +262,8 @@ The Gaussian and the signed table transfer particles across the profile. The max
 The `heat_table_600` run reads two distinct conductivity tables from `ZK_i_perp_file` and `ZK_e_perp_file`. Their coordinates are normalized flux. Each table replaces the corresponding perpendicular conductivity. In the six-step CPU replay the largest relative magnetic-field difference was 1.45e-8. The signed final ion and electron responses are compared separately to `species_600`. JOREX also accepts these two tables in the two-temperature 401 and 750 layouts.
 
 ## Modular full MHD
+
+For the three-step [impurity transport and ADAS comparison](../../../docs/impurity750.md), enable `with_impurities` and use the separate [signed response fixture](impurity_750.txt). The six-step controls below use the original plasma and neutral layouts.
 
 Use a separate Model 750 build for each temperature and neutral layout. Keep `with_impurities` disabled. Switch `with_TiTe` off for `single_750` and `neutral_single_750`, and switch `with_neutrals` on for the neutral cases (`neutral_750`, `neutral_single_750`, `neutral_diffusion_750`, `ionization_cost_750`, `neutral_gear_750` and `recombination_750`). JOREK restarts store the number of variables and omit the build switches, so a raw nine-field file without the JOREX `jorex_neutrals` attribute is ambiguous between `Ti, Te` and `T, rhon`; pass `neutrals=True` / `--neutrals` when loading an unmarked single-temperature neutral restart.
 

@@ -9,7 +9,7 @@ implements the charge-exchange part of JOREK's neutral coupling scheme
 ## Coupling one step
 
 Start with a plasma restart `state` and matching `physics` from a fluid
-configuration without fluid neutrals or prescribed charge exchange.
+configuration without fluid neutrals, evolving fluid impurities or prescribed charge exchange. Particle projection requires a mesh without hanging nodes.
 The example positions must lie in the mesh. The constant rate below is
 a synthetic test value.
 
@@ -39,6 +39,9 @@ updated, solve, step = advance_kinetic_neutrals(state, markers, **options)
   in the corresponding local frame in m/s. Mass is in atomic mass units.
   Weight counts atoms. An optional boolean `active` vector excludes lost
   markers. The input arrays are left unchanged.
+* To use a local hydrogenic [CCD table](charge_exchange.md#rate-lookup),
+  set `options["ccd"] = jorex.read_ccd("adas/ccd96_h.dat")` after importing
+  `jorex`. The callable uses SI density and electron temperature in eV.
 * Supply a scalar coefficient in m³/s or a callable `ccd(ne_m3, te_ev)`
   accepting two vectors and returning a scalar or one value per eligible
   marker in m³/s. The callback receives corrected electron density in m⁻³

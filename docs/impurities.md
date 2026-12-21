@@ -82,4 +82,4 @@ For the three-step comparison, the relative error is the norm of the difference 
 | species_600 | Ar fit | 1.85e−9 | 3.72e−8 |
 | species_600 | C | 8.49e−10 | 1.33e−8 |
 
-Model 750 only calls its ADAS radiation constructor from `impurities_modeling`, which requires an evolved impurity. Its upstream neutral-only path resets the temporary background fit before assembly. JOREX retains the existing optional neutral-fluid fit for compatibility. Explicit ADAS cooling in Model 750, evolving impurities in either model, injection and transport of individual charge states remain unsupported.
+For evolving mass and radiation, see [Model 600](impurity600.md) and [Model 750](impurity750.md). Model 750 calls the ADAS radiation constructor from `impurities_modeling`, which requires an evolving impurity. Its upstream neutral-only path resets the temporary background fit before assembly. JOREX retains the existing optional neutral-fluid fit for compatibility. Neither model transports individual charge states.

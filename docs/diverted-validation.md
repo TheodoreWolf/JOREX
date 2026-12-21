@@ -3,7 +3,7 @@
 The [regression tests](../tests/test_diverted_validation.py) run Model 600
 with [private-flux transport](transport-cutoffs.md) and [integral target
 conditions](sheath.md) together. A baseline and ten controls each advance
-four Gears steps of length 0.0002 from the same plasma at rest. Both codes
+four Gear steps of length 0.0002 from the same plasma at rest. Both codes
 compute their own magnetic geometry, loads, matrices and increments after
 startup. The largest relative error in the cumulative change of any field
 over all 44 solves was below **3.53 × 10⁻⁸**.

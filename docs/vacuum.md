@@ -65,9 +65,9 @@ The implementation follows [vacuum_response.f90](https://github.com/iterorganiza
 
 ## Scope
 
-This is a standalone Python host path for small, unrefined cubic Model 199 limiter meshes with a single oriented contour, distinct boundary degrees and an evolving mean. It requires a resistive response with the mean first, at least one PF coil, no other coil types, and more wall modes than coils. The response and coupled factorization must fit host memory. The standard namelist loader, CLI, device rollouts and checkpoint writers remain fixed-boundary paths. The free-boundary input below is for the Fortran reference run.
+This Python host path uses unrefined cubic Model 199 meshes. The example uses a smooth limiter, an evolving mean and a STARWALL response with the mean first, at least one PF coil, no other coil types and more wall modes than coils. See [diverted contours](diverted-wall.md) for separate corner tangents and [CARIDDI](cariddi.md) for other coil groups and staggered restart histories. The response and coupled factorization must fit host memory. The free-boundary input below is for the Fortran reference run.
 
-Starting from a fixed equilibrium can produce a transient if the external field is inconsistent with that equilibrium. For a fresh limiter solve, use [free-boundary Grad–Shafranov initialization](free-equilibrium.md) with optional plasma current control. The evolution path excludes automatic coil fitting, feedback, current limits, restart current offsets, CARIDDI, separate coil-field files, full MHD, diverted meshes and corners.
+Starting from a fixed equilibrium can produce a transient if the external field is inconsistent with that equilibrium. For a fresh limiter solve, use [free-boundary Grad–Shafranov initialization](free-equilibrium.md) with optional plasma current control. The evolution path excludes automatic coil fitting, feedback, current limits, separate coil-field files and full MHD. The [device checks](device-vacuum.md) cover static vacuum fields. The time-dependent controls use synthetic wall operators.
 
 ## Reproduce the comparison
 

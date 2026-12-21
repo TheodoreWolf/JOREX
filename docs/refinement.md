@@ -174,7 +174,7 @@ such as `modal_energies` at each accepted step if needed.
   `device_assembly=False` assembles the same blocks on the host. The
   differentiable `DeviceStepper`, free-boundary evolution, native JOREK
   refinement trees and `JorekHistory` output do not support these
-  constraints. Use compact checkpoints. This path uses cubic fields.
+  constraints. Use compact checkpoints. For higher order on fixed boundaries, see the [quintic Model 199 stepper](quintic-mhd.md).
 - The tests check polynomial restriction, independent fine-grid traces,
   repeated balancing, physical axis gradients, manufactured Poisson
   solutions, convergence, constrained Model 199 Newton trials, exact

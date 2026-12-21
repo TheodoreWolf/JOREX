@@ -3,7 +3,7 @@
 
 # JOREX
 
-JOREX runs fixed-boundary tokamak simulations in double precision on CPUs and GPUs. It ports the finite elements and MHD equations of [JOREK](https://github.com/iterorganization/JOREK) to JAX. The reference tests compare evolving fields, mode energies, growth rates and solver residuals.
+JOREX runs tokamak simulations in double precision on CPUs and GPUs. It ports the finite elements and MHD equations of [JOREK](https://github.com/iterorganization/JOREK) to JAX. The reference tests compare evolving fields, mode energies, growth rates and solver residuals.
 
 ## Quick start
 
@@ -33,18 +33,19 @@ The Newton convergence test is `newton_relative_residual`. The separately report
 
 ## Supported simulations
 
-- Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. The [Model 600](tests/data/trajectories/README.md#modular-reduced-mhd) builds add conservative momentum, pinch and viscous heating. Model 710 evolves compressible full MHD. [Model 750](tests/data/trajectories/README.md#modular-full-mhd) supports one or two temperatures in full MHD, with optional diffusive hydrogenic neutrals (`FluidNeutrals` / `--neutrals`). Model 600 also supports [diffusive neutrals](docs/neutral600.md), [fixed impurity radiation](docs/impurities.md), [prescribed runaway moments](docs/runaways.md) and [projected kinetic charge exchange](docs/charge_exchange.md).
-- Start from a JOREK restart, an analytic equilibrium, a tabulated boundary or the closed core of an EQDSK equilibrium. A varying wall flux prescribes an [external poloidal field](docs/startup.md#external-poloidal-fields) on a fixed limiter. Standard timesteppers use axisymmetric cubic Bézier quadrilaterals. Separate [host Galerkin solves](docs/refinement.md) support local refinement and hanging nodes.
-- Generate [single- or double-null grids](docs/diverted.md) with open and private flux, divertor targets and optional wall layers. These grids use an analytic Solov'ev family. Models 303, 401 and 600 can enable [Mach-one outflow and sheath heat flux](docs/sheath.md) at the targets. Field-line tracing reports which physical boundary was hit. Use compact checkpoints for these grids and for sparse mode lists.
+- Models 199, 303 and 401 cover reduced MHD, parallel flow and separate ion and electron temperatures. [Model 600](tests/data/trajectories/README.md#modular-reduced-mhd) adds conservative momentum, pinch and viscous heating. Models 710 and [750](tests/data/trajectories/README.md#modular-full-mhd) evolve compressible full MHD.
+- Models [600](docs/impurity600.md) and [750](docs/impurity750.md) support shared or separate temperatures, diffusive neutrals (`--neutrals`) and an evolving impurity with ADAS radiation (`--impurities`). Supply the atomic tables separately. Model 600 also supports [fixed impurity radiation](docs/impurities.md), [kinetic neutral charge exchange](docs/kinetic_neutrals.md) and [full-orbit runaway tracking](docs/kinetic_runaways.md).
+- Start from a JOREK restart, an analytic equilibrium, a tabulated boundary or the closed core of an EQDSK equilibrium. A varying wall flux prescribes an [external poloidal field](docs/startup.md#external-poloidal-fields) on a fixed limiter. Standard timesteppers use axisymmetric cubic Bézier quadrilaterals. Host steps and compact checkpoints support [local refinement and hanging nodes](docs/refinement.md). A separate [quintic stepper](docs/quintic-mhd.md) evolves Model 199 on fixed boundaries.
+- Generate [single- or double-null grids](docs/diverted.md) with open and private flux, divertor targets and optional wall layers. These grids use an analytic Solov'ev family. Models 303, 401 and 600 can enable [Mach-one outflow and sheath heat flux](docs/sheath.md) at the targets. [Nodal outflow and Model 600 recycling](docs/target-recycling.md) have separate controls. Field-line tracing reports which physical boundary was hit. Use compact checkpoints for these grids and for sparse mode lists.
 - Supply `Fprofile_file` in all six models and `Phi_file` in reduced MHD. Positive `nu_phi_source` relaxes the flow toward the potential target. The [profile guide](tests/data/trajectories/PROFILES.md) covers the reduced-model extensions, species heating and the `with_TiTe` layout flag. See [cold-edge transport](docs/transport-cutoffs.md) and [viscosity and hyperdiffusion](docs/viscosity.md) for the model-specific options.
 - Models 303, 401 and 710 support the Sauter bootstrap current on closed flux surfaces. Use `--bootstrap sauter` with a namelist for resolved pitch integrals. See [bootstrap conventions](tests/data/trajectories/README.md#bootstrap-current-and-controls) for replay and the effective radius.
 - Apply a fixed-wall resonant perturbation with `RMP` or `RMP_on` and the two JOREK profile files. The [drive guide](tests/data/trajectories/README.md#driven-boundary-tests) covers harmonic order, timing and ramp choices.
-- Couple a Model 199 limiter plasma to a [STARWALL v6 response](docs/vacuum.md) with time-dependent PF coil currents and a resistive wall. This uses the standalone host solver.
+- Couple Model 199 to [STARWALL v6](docs/vacuum.md) or [CARIDDI](docs/cariddi.md) on the host. STARWALL supports [free-boundary equilibrium initialization](docs/free-equilibrium.md) on smooth limiters and [diverted evolution](docs/diverted-wall.md) on prepared meshes. The [device comparisons](docs/device-vacuum.md) cover static fields.
 - Select `--krylov gmres` (default), `fgmres` or `bicgstab`. For a wide graph, try `--dissection-leaf-size 40`. To bound local factor sizes, try [restricted additive Schwarz](docs/subdomains.md) with `--subdomain-size 16 --subdomain-overlap 48 --check-linear-residual`. Larger timesteps may require larger patches. See the [solver comparisons](tests/data/trajectories/README.md#krylov-solvers) for accuracy, memory and compilation costs.
 - `prepare_stepper` provides differentiable steps, adaptive retries and rollouts. `prepare_equilibrium` provides a differentiable equilibrium solve. Mesh construction and file I/O run on the host.
 - `modal_energies`, `volume_integrals`, `flux_surfaces` and `compare_trajectory` expose physical diagnostics.
 
-Check the reported unused namelist keys before interpreting a new input. Diverted EQDSK reconstruction, evolving impurity transport, free-boundary equilibrium initialization and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
+Check the reported unused namelist keys before interpreting a new input. Diverted EQDSK reconstruction, native JOREK refinement trees and distributed multi-GPU runs remain outside the supported scope. See [feature coverage and roadmap](MISSING_FEATURES.md) and [upstream JOREK findings](UPSTREAM_JOREK_ISSUES.md).
 
 ## Batch independent trajectories on one GPU
 
@@ -94,6 +95,8 @@ python -m pytest tests
 ```
 
 The [validation guide](tests/data/trajectories/README.md) covers full Fortran replays, restarts across codes, equilibrium inputs and physics tolerances. The included regression data can be used without a Fortran build. Optional live tests accept `--jorek-src` and `--restart`. Use `--require-gpu` to fail if JAX selects CPU.
+
+For the optional atomic comparisons, set `JOREX_ADAS_DIR` to a directory containing the [carbon](docs/impurities.md) and [neon](docs/impurity600.md) ADF11 files. Set `JOREX_CCD_DIR` to the directory containing `ccd96_h.dat` for the [live hydrogen rate comparison](docs/charge_exchange.md#checks). The tests read local files and never download tables.
 
 ## Citations
 

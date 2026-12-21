@@ -94,7 +94,7 @@ direct electron heating.
 2. Supply the two projected fields as `ChargeExchangeFeedback` on
    `ReducedMHD.charge_exchange`. Each array has the shape
    `(nodes, harmonics, 4)` and dtype `float64`. The solver samples both on
-   each toroidal plane. This requires Model 600 without fluid neutrals.
+   each toroidal plane. This requires Model 600 without fluid neutrals or evolving fluid impurities.
 
 ```python
 from dataclasses import replace
