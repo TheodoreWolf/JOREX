@@ -442,6 +442,7 @@ def initial_state(
     random_seed=None,
     normalized_velocity_profile=True,
     neutrals=False,
+    impurities=False,
 ):
     """Project a fixed-boundary equilibrium and seed each real Fourier slot.
 
@@ -460,7 +461,9 @@ def initial_state(
         )
     electron = equilibrium.profiles.electron_temperature
     two_temp = (electron is not None) if model in (600, 750) else None
-    layout = FieldLayout.for_model(model, two_temperature=two_temp, neutrals=neutrals)
+    layout = FieldLayout.for_model(
+        model, two_temperature=two_temp, neutrals=neutrals, impurities=impurities
+    )
     if layout.two_temperature != (electron is not None):
         raise ValueError("Field layout and separate ion and electron temperature profiles disagree")
     fields = layout.fields
@@ -550,6 +553,7 @@ def initial_state(
         index_now=0,
         model=layout.model,
         neutrals=layout.neutrals,
+        impurities=layout.impurities,
         fprof_eq=fprof,
     )
 
@@ -690,6 +694,7 @@ def initialize_from_namelist(
     ion_fraction=None,
     two_temperature=None,
     neutrals=None,
+    impurities=None,
 ):
     """Build a fresh state and its run configuration without an input restart.
 
@@ -712,6 +717,7 @@ def initialize_from_namelist(
         modes=modes,
         two_temperature=two_temperature,
         neutrals=neutrals,
+        impurities=impurities,
         eqdsk=eqdsk,
         eqdsk_edge=eqdsk_edge,
         ion_fraction=ion_fraction,
@@ -836,6 +842,7 @@ def initialize_from_namelist(
         seeds=seeds,
         random_seed=random_seed,
         neutrals=physics.layout.neutrals,
+        impurities=physics.layout.impurities,
         normalized_velocity_profile=(
             physics.parallel.normalized_velocity_profile if model in (303, 401, 600) else True
         ),

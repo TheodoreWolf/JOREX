@@ -23,6 +23,7 @@ from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap, _bootstrap_delta
 from ..physics.charge_exchange import ChargeExchangeFeedback
 from ..physics.cutoffs import TransportCutoffs
+from ..physics.impurity600 import Impurity600, ImpurityPoint, impurity_coefficients
 from ..physics.modular import ModularPoint, ModularTransport, modular_coefficients
 from ..physics.neutral600 import NeutralPoint, neutral_coefficients, neutral_sources
 from ..physics.neutrals import FluidNeutrals
@@ -69,6 +70,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "neoclassical",
     "modular",
     "neutrals",
+    "impurity",
     "nu_phi_source",
     "cutoffs",
     "sheath",
@@ -229,6 +231,7 @@ class ReducedMHD:
     neutrals: FluidNeutrals | None = None
     runaways: RunawayMoments | None = None
     charge_exchange: ChargeExchangeFeedback | None = None
+    impurity: Impurity600 | None = None
 
     @property
     def has_projected_fields(self):
@@ -319,6 +322,16 @@ class ReducedMHD:
             if self.parallel is None or not isinstance(self.modular, ModularTransport):
                 raise ValueError("Model 600 requires ParallelFlow and ModularTransport")
             self.modular.validate()
+        if self.impurity is not None:
+            if self.modular is None or not isinstance(self.impurity, Impurity600):
+                raise ValueError("Evolving impurities require Model 600 and Impurity600 settings")
+            self.impurity.validate()
+            if self.parallel.tau_ic is not None or self.sheath is not None:
+                raise ValueError("Model 600 impurities require fixed walls and tauIC=0")
+            if len(self.modular.impurities) > 4 or any(
+                bg.table is None for bg in self.modular.impurities
+            ):
+                raise ValueError("Evolving impurities allow up to four ADAS backgrounds")
         if self.neutrals is not None:
             if self.modular is None:
                 raise ValueError("Reduced fluid neutrals require Model 600")
@@ -326,7 +339,7 @@ class ReducedMHD:
                 raise TypeError("Expected FluidNeutrals settings")
             self.neutrals.validate()
             if (
-                self.modular.impurities
+                (self.modular.impurities or self.impurity is not None)
                 and not _is_jax_value(self.neutrals.nimp_bg)
                 and self.neutrals.nimp_bg
             ):
@@ -390,6 +403,7 @@ class ReducedMHD:
                 "cutoffs",
                 "sheath",
                 "neutrals",
+                "impurity",
                 "runaways",
                 "charge_exchange",
             ):
@@ -482,6 +496,7 @@ class Profiles(NamedTuple):
     potential: tuple[float, float, float] | None = None
     deta_num_dT: float | None = None
     neutrals: NeutralPoint | None = None
+    impurity: ImpurityPoint | None = None
     runaways: _RunawayPoint | None = None
     charge_exchange: ChargeExchangeFeedback | None = None
 
@@ -535,6 +550,7 @@ def _point_system(change, state, previous, rz, p, profiles):
     # The trial variations and spatial derivatives keep their original signs.
     flow, split = profiles.parallel, profiles.species
     neutrals = profiles.neutrals
+    imp = profiles.impurity
     base = state.at[0, 4:].set(jnp.abs(state[0, 4:])) if flow is None else state
     value, ds, dt, *hessian, dp = base + change
     dr, dz = gradient(ds, dt)
@@ -545,12 +561,43 @@ def _point_system(change, state, previous, rz, p, profiles):
     rho_hat_z = r2 * dz[rho]
     te = 7 if split is not None else temp
     rhon = 8 if split is not None else 7
+    ri = rhon + int(neutrals is not None)
 
-    def pressure_derivative(derivative, field):
-        return derivative[rho] * value[field] + value[rho] * derivative[field]
+    if imp is not None:
+        # Vary each tabulated quantity with its prescribed matrix slope.
+        alpha_e = imp.alpha_e + imp.dalpha * change[0, te]
+        dalpha = imp.dalpha + imp.d2alpha * change[0, te]
+        imp_corr = imp.density + change[0, ri]
+        ne_corr = flow.density + change[0, rho] + alpha_e * imp_corr
 
-    ps = pressure_derivative(ds, temp)
-    pt = pressure_derivative(dt, temp)
+    def mixture(i):
+        if split is None:
+            return 0.5 * (imp.alpha_i + alpha_e), 0.5 * dalpha
+        if i == te:
+            return alpha_e, dalpha
+        return imp.alpha_i, 0.0
+
+    def pressure_density(i):
+        if imp is None:
+            return value[rho]
+        return value[rho] + mixture(i)[0] * value[ri]
+
+    def pressure_derivative(derivative, field, *, background=None):
+        result = derivative[rho] * value[field] + value[rho] * derivative[field]
+        if imp is not None:
+            a, da = mixture(field)
+            result += (
+                a * derivative[ri] * value[field]
+                + (a + da * value[field]) * value[ri] * derivative[field]
+            )
+            if background is not None and split is None:
+                # construct_pressure uses Te=T/2 in alpha_e_bis. The T
+                # column of the matrix uses the combined alpha_imp_bis.
+                result -= 0.25 * imp.dalpha * base[0, temp] * value[ri] * background[temp]
+        return result
+
+    ps = pressure_derivative(ds, temp, background=base[1])
+    pt = pressure_derivative(dt, temp, background=base[2])
     if split is not None:
         ps += pressure_derivative(ds, te)
         pt += pressure_derivative(dt, te)
@@ -565,6 +612,9 @@ def _point_system(change, state, previous, rz, p, profiles):
     if modular is not None:
         eta += modular.d_eta_drho * change[0, rho]
         ohmic += modular.d_ohm_drho * change[0, rho]
+        if imp is not None:
+            eta += modular.d_eta_dimp * change[0, ri]
+            ohmic += modular.d_ohm_dimp * change[0, ri]
 
     def bracket(a, b):
         return ds[a] * dt[b] - dt[a] * ds[b]
@@ -615,9 +665,23 @@ def _point_system(change, state, previous, rz, p, profiles):
         momentum += coupled_mass * base[0, vpar] * (psr * dpr + psz * dpz)
 
         def pressure_mass(index, temperature):
-            return (
-                v * radius * (parallel_mass * increment[0, index] + temperature * increment[0, rho])
-            )
+            if imp is not None:
+                temperature = base[0, index]
+            result = parallel_mass * increment[0, index] + temperature * increment[0, rho]
+            if imp is not None:
+                a, da = mixture(index)
+                t = base[0, index]
+                result += (
+                    imp.density * (a + t * da) * increment[0, index] + a * t * increment[0, ri]
+                )
+                if index == te and imp.potential is not None:
+                    e = imp.potential
+                    result += (2.0 / 3.0) * (
+                        e.main * increment[0, rho]
+                        + (e.impurity - e.main) * increment[0, ri]
+                        + base[0, ri] * e.slope * increment[0, te]
+                    )
+            return v * radius * result
 
         ion = pressure_mass(temp, base[0, temp] if split is None else split.ti)
         terms = (*terms, ion, v * momentum / radius)
@@ -625,6 +689,8 @@ def _point_system(change, state, previous, rz, p, profiles):
             terms = (*terms, pressure_mass(te, split.te))
         if neutrals is not None:
             terms = (*terms, v * radius * increment[0, rhon])
+        if imp is not None:
+            terms = (*terms, v * radius * increment[0, ri])
         return jac * jnp.stack(terms, axis=-1)
 
     # Poloidal brackets are already multiplied by the signed mapping Jacobian.
@@ -692,8 +758,14 @@ def _point_system(change, state, previous, rz, p, profiles):
         def along(i):
             return along_b(dr[i], dz[i], dp[i])
 
-        def along_pressure(i):
-            return value[rho] * along(i) + value[i] * along(rho)
+        def along_pressure(i, *, momentum=False):
+            if imp is None:
+                return value[rho] * along(i) + value[i] * along(rho)
+            background = None
+            if momentum and split is None:
+                br, bz = gradient(base[1], base[2])
+                background = along_b(br, bz, base[-1])
+            return pressure_derivative(along_b(dr, dz, dp), i, background=background)
 
         gamma = gm1 + 1
         velocity = value[vpar]
@@ -708,7 +780,7 @@ def _point_system(change, state, previous, rz, p, profiles):
         if neutrals is not None:
             # Diffusive neutrals are stationary. Both momentum equations
             # include the net particle loading even in conservative form.
-            production, ionization, ion_loss, electron_loss = neutral_sources(
+            reactions = neutral_sources(
                 neutrals,
                 value[rho],
                 value[rhon],
@@ -717,15 +789,18 @@ def _point_system(change, state, previous, rz, p, profiles):
                 change[0, rhon],
                 change[0, te],
                 separate=split is not None,
+                impurity=imp,
+                rimp=value[ri] if imp is not None else 0.0,
+                dimp=change[0, ri] if imp is not None else 0.0,
             )
-            loading += production
-            density += v * radius * jac * production
+            loading += reactions.loading
+            density += v * radius * jac * reactions.plasma
             gas = neutrals.gas
             neutral = (
                 -radius
                 * jac
                 * (
-                    v * production
+                    v * reactions.neutral
                     + gas.d_neutral_x * vr * dr[rhon]
                     + gas.d_neutral_y * vz * dz[rhon]
                     + gas.d_neutral_p * vp * dp[rhon] / r2
@@ -733,7 +808,22 @@ def _point_system(change, state, previous, rz, p, profiles):
             )
         momentum += radius**3 * loading * dot_grad(u) * jac
         density -= v * radius * jac * parallel_divergence
-        bp_grad = along_pressure(temp)
+        bp_grad = along_pressure(temp, momentum=True)
+        if imp is not None:
+            # rho includes impurity mass. Replace only the portion of its
+            # diffusive flux carried by the separately transported species.
+            diffusion = transport(ri, imp.d_par, imp.d_perp) * jac
+            density += (
+                v * radius * jac * imp.source + transport(ri, p.d_par, p.d_perp) * jac - diffusion
+            )
+            impurity = (
+                v * r2 * bracket(ri, u)
+                + v
+                * radius
+                * jac
+                * (imp.source + value[ri] * (2 * dz[u] - compression) - velocity * along(ri))
+                - diffusion
+            )
 
         def pressure_equation(i, kpar, slope, kperp, source):
             poloidal = pressure_derivative(ds, i) * dt[u] - pressure_derivative(dt, i) * ds[u]
@@ -745,7 +835,7 @@ def _point_system(change, state, previous, rz, p, profiles):
                 * radius
                 * jac
                 * (
-                    gamma * value[rho] * value[i] * (2 * dz[u] - compression)
+                    gamma * pressure_density(i) * value[i] * (2 * dz[u] - compression)
                     - velocity * along_pressure(i)
                 )
                 - transport(i, thermal, kperp) * jac
@@ -755,15 +845,19 @@ def _point_system(change, state, previous, rz, p, profiles):
             energy = pressure_equation(temp, p.zk_par, flow.dconductivity, p.zk_perp, heating)
         else:
             bp_grad += along_pressure(te)
-            ex = split.exchange
+            ex = imp.exchange if imp is not None else split.exchange
             # Use equal and opposite source and matrix contributions, so
             # the transfer cancels when the two pressure equations are added.
-            transfer = (
-                ex.heating
-                + ex.density * change[0, rho]
-                + ex.ion * change[0, temp]
-                + ex.electron * change[0, te]
-            )
+            transfer = 0.0
+            if ex is not None:
+                transfer = (
+                    ex.heating
+                    + ex.density * change[0, rho]
+                    + ex.ion * change[0, temp]
+                    + ex.electron * change[0, te]
+                )
+                if imp is not None:
+                    transfer += ex.impurity * change[0, ri]
             ion, elec = split.ion, split.electron
             energy = pressure_equation(
                 temp,
@@ -792,6 +886,70 @@ def _point_system(change, state, previous, rz, p, profiles):
             )
         )
         if modular is not None:
+            if imp is not None:
+                rate, slope = imp.radiation
+                ne = ne_corr
+                if split is not None:
+                    ne += (imp.total_density_slope - 1.0) * change[0, rho]
+                loss = v * radius * jac * ne * imp_corr * (rate + slope * change[0, te])
+                if imp.potential is not None:
+                    # The potential is carried with each mass flux. There
+                    # is no corresponding energy source for cold injection.
+                    e = imp.potential
+
+                    def advect(i):
+                        return v * (r2 * bracket(i, u) - radius * jac * velocity * along(i))
+
+                    def flux(i):
+                        return (
+                            advect(i)
+                            + v * radius * jac * value[i] * (2 * dz[u] - compression)
+                            - jac * transport(i, p.d_par, p.d_perp)
+                        )
+
+                    loss -= gm1 * (
+                        e.main * (flux(rho) - flux(ri))
+                        + e.impurity * (impurity - v * radius * jac * imp.source)
+                        + e.slope * value[ri] * advect(te)
+                    )
+                energy += (
+                    v
+                    * radius
+                    * jac
+                    * 0.5
+                    * gm1
+                    * (speed2 + velocity**2 * b2)
+                    * (imp.source + profiles.particles)
+                )
+                if split is None:
+                    # In the shared T RHS only, the poloidal parallel-flow
+                    # term uses rn0 in place of rimp0 (JOREK line 2013).
+                    a = 0.5 * (imp.alpha_i + imp.alpha_e + imp.dalpha * base[0, temp])
+                    rn = base[0, rhon] if neutrals is not None else 0.0
+                    energy += (
+                        v
+                        * base[0, vpar]
+                        * (base[0, ri] - rn)
+                        * a
+                        * (base[1, temp] * base[2, psi] - base[2, temp] * base[1, psi])
+                    )
+                    # The toroidal Vpar column in the shared T matrix
+                    # compresses rho alone (amat_n, JOREK line 4372).
+                    energy += (
+                        v
+                        * gamma
+                        * base[0, temp]
+                        * base[0, ri]
+                        * 0.5
+                        * (imp.alpha_i + imp.alpha_e)
+                        * p.f0
+                        / radius
+                        * change[-1, vpar]
+                        * jac
+                    )
+                    energy -= loss
+                else:
+                    electrons -= loss
             if modular.radiation is not None:
                 # The density variation acts only on the explicit rho
                 # prefactor. ADAS density dependence is frozen in the matrix.
@@ -801,8 +959,10 @@ def _point_system(change, state, previous, rz, p, profiles):
                     * radius
                     * jac
                     * (
-                        (flow.density + change[0, rho]) * rate
-                        + flow.density * slope * change[0, te]
+                        (flow.density + change[0, rho] if imp is None else ne_corr) * rate
+                        + (flow.density if imp is None else imp.electron_density)
+                        * slope
+                        * change[0, te]
                     )
                 )
                 if split is None:
@@ -847,12 +1007,12 @@ def _point_system(change, state, previous, rz, p, profiles):
             energy += v * radius * jac * cx.pressure(velocity, gamma)
 
         if neutrals is not None:
-            friction = 0.5 * gm1 * (speed2 + velocity**2 * b2) * ionization
-            energy += v * radius * jac * (friction - ion_loss)
+            friction = 0.5 * gm1 * (speed2 + velocity**2 * b2) * reactions.ionization
+            energy += v * radius * jac * (friction - reactions.ion_loss)
             if split is None:
-                energy -= v * radius * jac * electron_loss
+                energy -= v * radius * jac * reactions.electron_loss
             else:
-                electrons -= v * radius * jac * electron_loss
+                electrons -= v * radius * jac * reactions.electron_loss
 
         if flow.tgnum is not None:
             # Taylor-Galerkin stabilization. The outer residual multiplies
@@ -874,7 +1034,20 @@ def _point_system(change, state, previous, rz, p, profiles):
             momentum -= tg[1] * scale * rho_hat * radius**3 * across(w) * across_test
             drho = regularization(rho)
             density -= tg[4] * drho
-            energy -= tg[5] * (value[temp] * drho + value[rho] * regularization(temp))
+            if imp is not None:
+                dimp = regularization(ri)
+                impurity -= tg[ri] * dimp
+
+            def stabilize(i):
+                result = value[i] * drho + value[rho] * regularization(i)
+                if imp is not None:
+                    a, da = mixture(i)
+                    result += a * value[i] * dimp + (a + da * value[i]) * value[
+                        ri
+                    ] * regularization(i)
+                return result
+
+            energy -= tg[5] * stabilize(temp)
             parallel -= (
                 tg[6]
                 * scale
@@ -885,7 +1058,7 @@ def _point_system(change, state, previous, rz, p, profiles):
                 * (value[rho] * along_test + v * along(rho))
             )
             if split is not None:
-                electrons -= tg[7] * (value[te] * drho + value[rho] * regularization(te))
+                electrons -= tg[7] * stabilize(te)
 
         if flow.tau_ic is not None:
             # A single T represents Ti + Te, with equal species temperatures.
@@ -952,6 +1125,8 @@ def _point_system(change, state, previous, rz, p, profiles):
             terms = (*terms, electrons)
         if neutrals is not None:
             terms = (*terms, neutral)
+        if imp is not None:
+            terms = (*terms, impurity)
         forcing = jnp.stack(terms, axis=-1)
     zeta = p.zeta * 2 * p.dt / (p.dt + p.dt_prev)
     # The two elliptic constraints do not use the time integration factors.
@@ -960,6 +1135,9 @@ def _point_system(change, state, previous, rz, p, profiles):
         previous * p.dt / p.dt_prev, history=True
     )
     lhs = (1 + zeta) * mass(change) - jnp.where(evolution, p.theta * p.dt, 1.0) * forcing
+    if imp is not None and imp.potential is not None:
+        # The dE_ion/dT diffusive flux column is fully implicit for any theta.
+        lhs = lhs.at[:, te].add(gm1 * p.dt * imp.potential.slope * change[0, te] * diffusion)
     return lhs, rhs
 
 
@@ -1192,6 +1370,9 @@ def reduced_element_system(
     radius = rz[:, 0, 0]
     cutoffs = physics.cutoffs
     raw = fields[..., 5 if split is None else 7]
+    # In the evolving mixture both species are continued on the total
+    # temperature scale before evaluating the electron resistivity.
+    scale = 0.5 if physics.impurity is not None and split is not None else 1.0
     coeff = transport(
         raw,
         signed=flow is not None,
@@ -1200,8 +1381,8 @@ def reduced_element_system(
         visco=physics.visco,
         eta_ohmic=physics.eta_ohmic,
         t_0=physics.t_0 if split is None else split.electron.t_0,
-        t_1=physics.t_1,
-        t_min_neg=physics.t_min_neg,
+        t_1=scale * physics.t_1,
+        t_min_neg=scale * physics.t_min_neg,
         corr_neg_temp_coef=physics.corr_neg_temp_coef,
         t_max_eta=physics.t_max_eta,
         t_max_eta_ohm=physics.t_max_eta_ohm,
@@ -1236,15 +1417,20 @@ def reduced_element_system(
     if physics.heat_diffusivity is not None:
         k = physics.heat_diffusivity.evaluate(coordinates.diffusion, k)
     d_par = physics.d_par
+    impurity = charge = None
+    if physics.impurity is not None:
+        d, d_par, di, dpi = physics.impurity.diffusion(fields, norm, d, d_par, cutoffs)
+        impurity, charge = impurity_coefficients(fields, physics, di, dpi)
     if cutoffs is not None:
         # Model 199 takes magnitudes of the background, unlike the flow models.
         rho, temp = fields[..., 4], fields[..., 5]
         if flow is None:
             rho, temp = jnp.abs(rho), jnp.abs(temp)
         threshold, replacement = cutoffs.density
-        d = jnp.where(rho < threshold, replacement, d)
-        if physics.modular is not None:
-            d_par = jnp.where(rho < threshold, replacement, d_par)
+        if impurity is None:
+            d = jnp.where(rho < threshold, replacement, d)
+            if physics.modular is not None:
+                d_par = jnp.where(rho < threshold, replacement, d_par)
         if split is None:
             k = cutoffs.heat.perpendicular_value(temp, k)
     parallel = None
@@ -1275,6 +1461,8 @@ def reduced_element_system(
                 coeff,
                 physics,
                 None if stress is None else stress[0],
+                impurity=impurity,
+                charge=charge,
             )
         slope = 0.0
         if split is None and flow.zkpar_t_dependent:
@@ -1354,6 +1542,7 @@ def reduced_element_system(
         species=species,
         modular=modular,
         potential=potential,
+        impurity=impurity,
         neutrals=neutral_coefficients(fields, physics) if physics.neutrals is not None else None,
         runaways=runaways,
         charge_exchange=(
@@ -1401,6 +1590,9 @@ def reduced_element_system(
         if physics.neutrals is not None:
             rn = physics.layout.rhon
             p, rp = biharmonic(p, rp, rn, rn, physics.neutrals.dn_perp_num, volume)
+        if physics.impurity is not None:
+            ri = physics.layout.rhoimp
+            p, rp = biharmonic(p, rp, ri, ri, physics.impurity.dn_perp_num, volume)
     nn = None
     if stress is not None:
         nn = _stress_tangent(p, stress, h, coeff.visco_T, modular.heating, dt * physics.theta, nf)

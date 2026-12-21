@@ -193,6 +193,33 @@ class CoronalRadiation:
     d_fractions: np.ndarray = field(repr=False)
     line: _ADF11 = field(repr=False)
     continuum: _ADF11 = field(repr=False)
+    ionization: tuple[float, ...] | None = None
+
+    def charge_moments(self, te):
+        """Model 600 charge closure at fixed 10²⁰ m⁻³, with eV slopes.
+
+        The mean, second moment and potential are linear combinations of
+        the charge fractions. Contract on the host before interpolating.
+        The matrix uses interpolated spline derivatives, independently
+        of the JAX derivative of the interpolated values.
+        """
+        k = 6  # log10(ne) = 20 on the 10-point coronal grid
+        p, dp = self.fractions[k], self.d_fractions[k]
+        z = np.arange(p.shape[-1], dtype=float)
+        energy = np.zeros_like(z) if self.ionization is None else np.cumsum((0.0, *self.ionization))
+        mean = p @ z
+        slope = dp @ z
+        spline = CubicSpline(_LOG_T, mean, bc_type="natural")
+        t = 10.0**_LOG_T
+        curvature = spline(_LOG_T, 2) / (np.log(10.0) * t) ** 2 - slope / t
+        grid = jnp.asarray(
+            np.stack(
+                (mean, slope, curvature, p @ z**2, dp @ z**2, p @ energy, dp @ energy), axis=-1
+            )
+        )
+        i, weight, _ = _interval(_LOG_T, jnp.log10(jnp.maximum(te, 1.0)))
+        values = grid[i - 1] + jnp.clip(weight, 0.0, 1.0)[..., None] * (grid[i] - grid[i - 1])
+        return tuple(jnp.moveaxis(values, -1, 0))
 
     def coefficient(self, ne, te, *, tangent=True):
         """Return L in W m³ and the JOREK matrix slope in W m³/eV.
@@ -217,8 +244,8 @@ class CoronalRadiation:
         return rate, gradient / jnp.sum(p, axis=-1)
 
 
-def read_adas(directory, species: str) -> CoronalRadiation:
-    """Load the four ADF11 files used for fixed background radiation."""
+def read_adas(directory, species: str, *, ionization=False) -> CoronalRadiation:
+    """Load ADF11 rates and optionally look for JOREK ionization energies."""
     if not isinstance(species, str) or species not in _SPECIES:
         raise ValueError(f"Unsupported ADAS imp_type {species!r}")
     suffix, charge = _SPECIES[species]
@@ -250,4 +277,19 @@ def read_adas(directory, species: str) -> CoronalRadiation:
     # A JIT may embed these arrays as constants. Keep the table immutable.
     for array in (power, p, dp, *line, *continuum):
         array.flags.writeable = False
-    return CoronalRadiation(species, power, p, dp, line, continuum)
+    energies = None
+    if ionization:
+        for ending in (suffix, suffix[2:]):
+            path = Path(directory) / f"ion{ending}.dat"
+            if path.is_file():
+                data = np.loadtxt(path, ndmin=2)
+                if (
+                    data.shape != (charge, 2)
+                    or not np.array_equal(data[:, 0], np.arange(charge))
+                    or not np.isfinite(data).all()
+                    or np.any(data[:, 1] < 0)
+                ):
+                    raise ValueError(f"Expected {charge} zero-based ionization energies in {path}")
+                energies = tuple(data[:, 1])
+                break
+    return CoronalRadiation(species, power, p, dp, line, continuum, energies)

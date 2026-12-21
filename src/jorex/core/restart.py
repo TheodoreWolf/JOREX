@@ -56,6 +56,7 @@ class Restart:
     modes: tuple[int, ...] | None = None  # physical numbers including zero, or consecutive
     regions: np.ndarray | None = None  # element
     boundary_regions: np.ndarray | None = None  # element, directed edge
+    impurities: bool = False
 
     def __post_init__(self):
         # JAX requires hashable static metadata even for manually built states.
@@ -68,7 +69,9 @@ class Restart:
 
     @property
     def layout(self) -> FieldLayout:
-        return FieldLayout.from_width(self.model, self.values.shape[-1], neutrals=self.neutrals)
+        return FieldLayout.from_width(
+            self.model, self.values.shape[-1], neutrals=self.neutrals, impurities=self.impurities
+        )
 
     @property
     def full_mhd(self) -> bool:
@@ -141,11 +144,15 @@ def _restart_tstep(file, index_now, t_now, tstep):
     return previous if previous != tstep else None
 
 
-def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
+def load_restart(
+    path: str | Path, *, neutrals: bool | None = None, impurities: bool | None = None
+) -> Restart:
     """Read a cubic, axisymmetric-geometry restart on the host.
 
     For unmarked eight-field Model 600 or nine-field Model 750 files,
     pass neutrals=True for a shared T and rhon. The default is Ti and Te.
+    Pass impurities=True for any unmarked file containing rhoimp. For
+    shared T with both extra fields, pass both switches explicitly.
     """
     with h5py.File(path, "r") as file:
 
@@ -164,7 +171,14 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
             raise TypeError("neutrals must be boolean")
         elif marker is not None and bool(marker) != neutrals:
             raise ValueError("Neutral layout disagrees with checkpoint")
-        layout = FieldLayout.from_width(model, width, neutrals=neutrals)
+        marker = file.attrs.get("jorex_impurities")
+        if impurities is None:
+            impurities = bool(marker) if marker is not None else False
+        elif not isinstance(impurities, bool):
+            raise TypeError("impurities must be boolean")
+        elif marker is not None and bool(marker) != impurities:
+            raise ValueError("Impurity layout disagrees with checkpoint")
+        layout = FieldLayout.from_width(model, width, neutrals=neutrals, impurities=impurities)
         neutrals = layout.neutrals
         fields = layout.fields
         required = {
@@ -237,6 +251,7 @@ def load_restart(path: str | Path, *, neutrals: bool | None = None) -> Restart:
             tstep=tstep,
             restart_tstep=restart_tstep,
             neutrals=neutrals,
+            impurities=impurities,
             modes=modes,
             regions=regions,
             boundary_regions=boundary_regions,

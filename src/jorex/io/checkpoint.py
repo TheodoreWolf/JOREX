@@ -89,6 +89,7 @@ def _write_state(f, state, *, compact):
     """Common state in the Fortran HDF5 layout. Full restarts use INTEGER(4)."""
     if state.model in (600, 750):
         f.attrs["jorex_neutrals"] = int(state.neutrals)
+        f.attrs["jorex_impurities"] = int(state.impurities)
     integer = np.int64 if compact else np.int32
     for name, value in {
         "rst_hdf5_version": 2,
@@ -145,7 +146,15 @@ def compare_step(
         raise ValueError("b1_rtol must be finite and nonnegative")
     _validate(actual)
     _validate(expected)
-    for name in ("model", "neutrals", *_COUNTS, *_TIMES, "initial_flux_width", "restart_tstep"):
+    for name in (
+        "model",
+        "neutrals",
+        "impurities",
+        *_COUNTS,
+        *_TIMES,
+        "initial_flux_width",
+        "restart_tstep",
+    ):
         a, b = getattr(actual, name), getattr(expected, name)
         if a != b:
             raise ValueError(f"{name}: got {a}, expected {b}")

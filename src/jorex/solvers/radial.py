@@ -20,7 +20,7 @@ def harmonic_counts(width):
     """Possible numbers of real Fourier slots for a field-block width."""
     counts = tuple(width // n for n in VALID_FIELD_COUNTS if width % n == 0 and (width // n) % 2)
     if not counts:
-        raise ValueError("Expected six to ten fields times an odd number of harmonics")
+        raise ValueError("Expected six to eleven fields times an odd number of harmonics")
     return counts
 
 

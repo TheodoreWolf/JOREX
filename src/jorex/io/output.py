@@ -231,13 +231,23 @@ class JorekHistory:
         elif source is not None and initial.full_mhd:
             with h5py.File(source) as f:
                 if "psi_eq" in f:
-                    compare_step(initial, load_restart(source, neutrals=initial.neutrals), atol=0)
+                    compare_step(
+                        initial,
+                        load_restart(
+                            source, neutrals=initial.neutrals, impurities=initial.impurities
+                        ),
+                        atol=0,
+                    )
                     self._mesh["psi_eq"] = f["psi_eq"][:]
 
     def _restore(self, source):
         state = self._state
         n = state.index_now
-        compare_step(state, load_restart(source, neutrals=state.neutrals), atol=0)
+        compare_step(
+            state,
+            load_restart(source, neutrals=state.neutrals, impurities=state.impurities),
+            atol=0,
+        )
         with h5py.File(source) as f:
             shapes = {"energies": (n, 2, state.n_tor), **{k: (2, n) for k in _XPOINT}}
             for key in ("xtime", "psi_axis_t", "psi_bnd_t", "energies"):

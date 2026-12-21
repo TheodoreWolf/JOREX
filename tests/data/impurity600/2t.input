@@ -1,0 +1,16 @@
+&in1
+ restart=.false., nstep_n=3, tstep_n=0.2, nout=1
+ R_geo=10., Z_geo=0., amin=1., ellip=1., freeboundary=.false., xpoint=.false.
+ n_radial=4, n_pol=8, n_flux=0, n_R=0, n_Z=0
+ F0=10., eta=1.d-6, visco=1.d-7, D_par=0., D_perp=1.d-7
+ FF_0=1.173, FF_1=0., FF_coef=-1.,0.,0.,0.03,5.,1.,10.,1.
+ rho_coef=0.,0.,0.,1.,5., rho_0=1., rho_1=1., particlesource=0., central_density=0.25
+ Ti_0=1.75d-4, Te_0=1.4d-4, Ti_1=4.d-5, Te_1=3.d-5
+ Ti_coef=-0.8,0.,0.,1.,5., Te_coef=-0.8,0.,0.,1.,5.
+ ZK_i_par=0.001, ZK_e_par=0.002, ZK_i_perp=0.5d-7, ZK_e_perp=1.d-7
+ heatsource_i=0., heatsource_e=0., thermalization=.true.
+ n_adas=1, imp_type="Ne", index_main_imp=1, adas_dir="adas/"
+ D_perp_imp=0.003, D_par_imp=0.08, Dn_perp_num=1.d-8, constant_imp_source=0.001
+ eta_ohmic=1.d-7, ne_SI_min=1.d18, Te_eV_min=1.d0
+ gmres=.false., gmres_tol=1.d-10, use_mumps=.true., use_pastix=.false., use_strumpack=.false.
+/

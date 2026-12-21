@@ -124,7 +124,7 @@ class Exchange(NamedTuple):
 class _SpeciesPoint(NamedTuple):
     ion: _HeatPoint
     electron: _HeatPoint
-    exchange: Exchange
+    exchange: Exchange | None
     ti: float
     te: float
 
@@ -176,10 +176,11 @@ def species_coefficients(fields, flux, physics, *, source_flux=None):
 
         return jax.jvp(f, (value,), (jnp.ones_like(value),))
 
-    rho, drho = corrected(fields[..., 4], flow.rho_1, flow.rho_min_neg, flow.corr_neg_dens_coef)
-
     def species(temp, model, cutoffs):
-        t, dt = corrected(temp, physics.t_1, physics.t_min_neg, physics.corr_neg_temp_coef)
+        scale = 0.5 if physics.impurity is not None else 1.0
+        t, dt = corrected(
+            temp, scale * physics.t_1, scale * physics.t_min_neg, physics.corr_neg_temp_coef
+        )
         parallel, slope = model.zk_par, 0.0
         if flow.zkpar_t_dependent:
             value = parallel * (t / model.t_0) ** 2.5
@@ -206,6 +207,10 @@ def species_coefficients(fields, flux, physics, *, source_flux=None):
     limits = physics.cutoffs
     ion, ti, dti = species(fields[..., 5], cfg.ion, limits and limits.heat)
     electron, te, dte = species(fields[..., 7], cfg.electron, limits and limits.electron)
-    ex = electron_ion_exchange(rho, ti, te, cfg, per_particle=physics.model == 600)
-    slopes = Exchange(ex.heating, ex.density * drho, ex.ion * dti, ex.electron * dte)
+    slopes = None
+    if physics.impurity is None:
+        # Evolving mixtures use their own charge-weighted exchange.
+        rho, drho = corrected(fields[..., 4], flow.rho_1, flow.rho_min_neg, flow.corr_neg_dens_coef)
+        ex = electron_ion_exchange(rho, ti, te, cfg, per_particle=physics.model == 600)
+        slopes = Exchange(ex.heating, ex.density * drho, ex.ion * dti, ex.electron * dte)
     return _SpeciesPoint(ion, electron, slopes, ti, te)

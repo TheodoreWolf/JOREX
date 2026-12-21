@@ -41,6 +41,8 @@ def _field_errors(actual, reference):
         columns = (*columns, layout.vpar)
     if layout.rhon is not None:
         columns = (*columns, layout.rhon)
+    if layout.rhoimp is not None:
+        columns = (*columns, layout.rhoimp)
     fields = reference.values[..., columns]
     return _relative(norm(actual.values[..., columns] - fields), norm(fields))
 
@@ -59,6 +61,7 @@ class PhysicsSample:
     shape_error: np.ndarray
     parallel_error: float | None = None
     neutral_error: float | None = None
+    impurity_error: float | None = None
 
 
 def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> PhysicsSample:
@@ -102,6 +105,7 @@ def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> Ph
         np.array([fit.shape for fit in fits], dtype=float),
         parallel_error,
         neutral_error,
+        float(next(extra)) if layout.rhoimp is not None else None,
     )
 
 
@@ -183,6 +187,8 @@ class TrajectoryComparison:
             errors["parallel_velocity"] = float(np.max([s.parallel_error for s in self.samples]))
         if self.samples[0].neutral_error is not None:
             errors["neutral_density"] = float(np.max([s.neutral_error for s in self.samples]))
+        if self.samples[0].impurity_error is not None:
+            errors["impurity_density"] = float(np.max([s.impurity_error for s in self.samples]))
         return errors
 
     def assert_matches(self, rtol=0.01):

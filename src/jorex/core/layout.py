@@ -15,7 +15,7 @@ MODEL_FIELDS = {
     750: (*FULL_FIELDS[:7], "Ti", "Te"),
 }
 SUPPORTED_MODELS = (199, 303, 401, 600, 710, 750)
-VALID_FIELD_COUNTS = (6, 7, 8, 9, 10)
+VALID_FIELD_COUNTS = (6, 7, 8, 9, 10, 11)
 
 
 def is_jax_value(value) -> bool:
@@ -89,6 +89,7 @@ class FieldLayout:
     full_mhd: bool
     two_temperature: bool
     neutrals: bool
+    impurities: bool = False
 
     @property
     def n_fields(self) -> int:
@@ -132,6 +133,10 @@ class FieldLayout:
         return self.fields.index("rhon") if "rhon" in self.fields else None
 
     @property
+    def rhoimp(self) -> int | None:
+        return self.fields.index("rhoimp") if "rhoimp" in self.fields else None
+
+    @property
     def thermal_indices(self) -> tuple[int, ...]:
         return tuple(i for i, name in enumerate(self.fields) if name in ("rho", "T", "Ti", "Te"))
 
@@ -148,11 +153,18 @@ class FieldLayout:
             keys.update({"v_pinch", "nimp_bg"})
             if self.neutrals:
                 keys.add("rhon")
+            if self.impurities:
+                keys.add("d_perp_imp")
         return frozenset(keys)
 
     @classmethod
     def for_model(
-        cls, model: int, *, two_temperature: bool | None = None, neutrals: bool = False
+        cls,
+        model: int,
+        *,
+        two_temperature: bool | None = None,
+        neutrals: bool = False,
+        impurities: bool = False,
     ) -> "FieldLayout":
         """Construct the field layout from a JOREK model ID and build switches."""
         if model not in SUPPORTED_MODELS:
@@ -160,6 +172,9 @@ class FieldLayout:
         if not isinstance(neutrals, bool):
             raise TypeError("neutrals must be boolean")
         modular = model in (600, 750)
+        check_bool(impurities, "impurities")
+        if impurities and not modular:
+            raise ValueError("Evolving impurities require Model 600 or 750")
         if neutrals and not modular:
             raise ValueError("Fluid neutrals require Model 600 or 750")
         if two_temperature is None:
@@ -177,38 +192,53 @@ class FieldLayout:
             base = MODEL_FIELDS[303]
         else:
             base = MODEL_FIELDS[199]
-        fields = base + (("rhon",) if neutrals else ())
+        fields = base + (("rhon",) if neutrals else ()) + (("rhoimp",) if impurities else ())
         return cls(
             model=model,
             fields=fields,
             full_mhd=full_mhd,
             two_temperature=two_temperature,
             neutrals=neutrals,
+            impurities=impurities,
         )
 
     @classmethod
-    def from_width(cls, model: int, n_var: int | None, *, neutrals: bool | None = None):
+    def from_width(
+        cls,
+        model: int,
+        n_var: int | None,
+        *,
+        neutrals: bool | None = None,
+        impurities: bool = False,
+    ):
         """Infer a layout from JOREK's recorded model number and variable count.
 
-        Modular restarts omit build switches. Among supported layouts only
-        nine fields in 600 or ten in 750 imply Ti, Te and rhon. Ambiguous
-        widths default to the pure plasma unless explicitly marked.
+        Unmarked files retain the historical interpretation. Select
+        impurities explicitly before inferring the remaining plasma fields.
         """
+        check_bool(impurities, "impurities")
+        if impurities and model not in (600, 750):
+            raise ValueError("Evolving impurities require Model 600 or 750")
+        width = None if n_var is None else n_var - int(impurities)
         if neutrals is None:
-            neutrals = (model, n_var) in ((600, 9), (750, 10))
+            neutrals = (model, width) in ((600, 9), (750, 10))
         elif not isinstance(neutrals, bool):
             raise TypeError("neutrals must be boolean")
         if neutrals and model not in (600, 750):
             raise ValueError("Fluid neutrals require Model 600 or 750")
-        plasma_vars = None if n_var is None else n_var - int(neutrals)
+        plasma_vars = None if width is None else width - int(neutrals)
         if model == 600:
             if plasma_vars not in (7, 8):
                 raise ValueError("Model 600 requires 7 plasma fields or 8 with separate Ti and Te")
-            return cls.for_model(600, two_temperature=plasma_vars == 8, neutrals=neutrals)
+            return cls.for_model(
+                600, two_temperature=plasma_vars == 8, neutrals=neutrals, impurities=impurities
+            )
         if model == 750:
             if plasma_vars not in (8, 9):
                 raise ValueError("Model 750 requires 8 plasma fields or 9 with separate Ti and Te")
-            return cls.for_model(750, two_temperature=plasma_vars == 9, neutrals=neutrals)
+            return cls.for_model(
+                750, two_temperature=plasma_vars == 9, neutrals=neutrals, impurities=impurities
+            )
         if model not in MODEL_FIELDS:
             raise ValueError(f"Unsupported jorek_model={model}")
         return cls.for_model(model, two_temperature=model == 401, neutrals=False)
@@ -220,16 +250,23 @@ class FieldLayout:
             physics.model,
             two_temperature=physics.two_temperature is not None,
             neutrals=getattr(physics, "neutrals", None) is not None,
+            impurities=getattr(physics, "impurity", None) is not None,
         )
 
 
-def field_layout(model: int, n_var: int | None, *, neutrals: bool | None = None) -> int:
+def field_layout(
+    model: int, n_var: int | None, *, neutrals: bool | None = None, impurities: bool = False
+) -> int:
     """Return the canonical base layout model ID (199, 303, 401, 710, 750)."""
-    return FieldLayout.from_width(model, n_var, neutrals=neutrals).layout_model
+    return FieldLayout.from_width(
+        model, n_var, neutrals=neutrals, impurities=impurities
+    ).layout_model
 
 
 def thermal_indices(
-    model: int, n_var: int | None = None, *, neutrals: bool | None = None
+    model: int, n_var: int | None = None, *, neutrals: bool | None = None, impurities: bool = False
 ) -> tuple[int, ...]:
     """Positions of rho and all temperatures. Models 401 and 710 both have eight fields."""
-    return FieldLayout.from_width(model, n_var, neutrals=neutrals).thermal_indices
+    return FieldLayout.from_width(
+        model, n_var, neutrals=neutrals, impurities=impurities
+    ).thermal_indices

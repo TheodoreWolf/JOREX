@@ -178,6 +178,8 @@ class ModularPoint(NamedTuple):
     # Physical poloidal gradient of d²u/dphi². Absent in the old setup.
     grad_pp: tuple[jax.Array, jax.Array] | None
     radiation: RadiationPoint | None = None
+    d_eta_dimp: jax.Array = 0.0
+    d_ohm_dimp: jax.Array = 0.0
 
 
 def coulomb_log(density, temperature, central_density, *, separate):
@@ -209,7 +211,9 @@ def viscosity_temperature(raw, corrected, settings):
     )
 
 
-def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
+def modular_coefficients(
+    fields, density, norm, width, coeff, physics, grad_pp, *, impurity=None, charge=None
+):
     """Include the viscosity limits, heating and normalized Spitzer correction."""
     m = physics.modular
     split = physics.two_temperature
@@ -235,23 +239,42 @@ def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
         d_eta = jnp.where(low, 0.0, d_eta)
         d_ohm = jnp.where(low, 0.0, d_ohm)
     d_eta_drho, d_ohm_drho = 0.0, 0.0
+    d_eta_dimp, d_ohm_dimp = 0.0, 0.0
+    ne = density
+    if impurity is not None:
+        ne = impurity.electron_density
+        if physics.eta_t_dependent:
+            # mod_plasma_functions scales eta before forming the charge slopes.
+            eta, ohm = eta * charge.value, ohm * charge.value
+            d_eta = d_eta * charge.value + eta * charge.temperature
+            d_ohm = d_ohm * charge.value + ohm * charge.temperature
+            d_eta_drho, d_ohm_drho = eta * charge.density, ohm * charge.density
+            d_eta_dimp, d_ohm_dimp = eta * charge.impurity, ohm * charge.impurity
     if m.eta_coul_log_dep:
         central = m.central_density if split is None else split.central_density
-        log, d_temp, d_density = coulomb_log(
-            density, corrected, central, separate=split is not None
-        )
+        log, d_temp, d_density = coulomb_log(ne, corrected, central, separate=split is not None)
         core, _, _ = coulomb_log(1.0, axis, central, separate=split is not None)
         # A nonpositive logarithm is outside the collision model. Do not
         # accept an anti-diffusive step or flip the sign of resistivity.
         ratio = jnp.where((log > 0) & (core > 0), log / core, jnp.nan)
         d_temp = jnp.where(raw < corrected, 0.0, d_temp) / core
-        d_density = jnp.where(fields[..., 4] < density, 0.0, d_density) / core
-        d_eta_drho = eta * d_density
-        d_ohm_drho = ohm * d_density
+        if impurity is not None:
+            # JOREK retains the density slope even at its logarithm floor.
+            dn = -0.5 / jnp.maximum(ne, 1e-4 / central) / core
+            d_temp += dn * impurity.dalpha * impurity.density
+            d_imp = jnp.where(fields[..., -1] < impurity.density, 0.0, dn * impurity.alpha_e)
+            d_density = jnp.where(fields[..., 4] < density, 0.0, dn)
+            eta, ohm = eta * ratio, ohm * ratio
+            d_eta_dimp = d_eta_dimp * ratio + eta * d_imp
+            d_ohm_dimp = d_ohm_dimp * ratio + ohm * d_imp
+        else:
+            d_density = jnp.where(fields[..., 4] < density, 0.0, d_density) / core
+        d_eta_drho = d_eta_drho * ratio + eta * d_density
+        d_ohm_drho = d_ohm_drho * ratio + ohm * d_density
         d_eta = d_eta * ratio + eta * d_temp
         d_ohm = d_ohm * ratio + ohm * d_temp
-        eta = eta * ratio
-        ohm = ohm * ratio
+        if impurity is None:
+            eta, ohm = eta * ratio, ohm * ratio
     coeff = coeff._replace(
         eta_T=eta,
         eta_T_ohm=ohm,
@@ -268,7 +291,9 @@ def modular_coefficients(fields, density, norm, width, coeff, physics, grad_pp):
         d_eta_drho,
         d_ohm_drho,
         grad_pp,
-        background_radiation(raw, density, norm, physics) if m.impurities else None,
+        background_radiation(raw, ne, norm, physics) if m.impurities else None,
+        d_eta_dimp,
+        d_ohm_dimp,
     )
     return coeff, point
 

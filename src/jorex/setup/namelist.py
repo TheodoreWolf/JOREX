@@ -18,6 +18,7 @@ from ..physics.adas import read_adas
 from ..physics.bootstrap import Bootstrap
 from ..physics.cutoffs import HeatCutoffs, TransportCutoffs
 from ..physics.impurities import BackgroundImpurity
+from ..physics.impurity600 import Impurity600
 from ..physics.modular import FullTransport, ModularTransport
 from ..physics.neutrals import FluidNeutrals
 from ..physics.profiles import (
@@ -291,6 +292,7 @@ _PROFILE_NAMES = {
     "ffprime",
     "fprofile",
     "d_perp",
+    "d_perp_imp",
     "zk_perp",
     "zk_i_perp",
     "zk_e_perp",
@@ -321,6 +323,7 @@ def _tables(nml, directory):
                 "rho",
                 "rhon",
                 "d_perp",
+                "d_perp_imp",
                 "zk_perp",
                 "zk_i_perp",
                 "zk_e_perp",
@@ -422,7 +425,9 @@ def _diffusivity(nml, tables, name, layout: FieldLayout):
         return vals[0], Diffusivity(table=table)
     if not vals[1]:
         return vals[0], None
-    return vals[0], Diffusivity(*vals[1:5], vals[5] if layout.full_mhd else 0.0)
+    return vals[0], Diffusivity(
+        *vals[1:5], vals[5] if layout.full_mhd or name == "d_perp_imp" else 0.0
+    )
 
 
 def _gaussians(nml, name):
@@ -458,7 +463,7 @@ def _transport_cutoffs(real, layout, xpoint):
         settings["t_min"] = real("t_min", 1.0e-20)
     if not layout.full_mhd:
         threshold, replacement = pair("d_prof_neg", 1.0e-5)
-        if layout.model == 600:
+        if layout.model == 600 and not layout.impurities:
             # Without impurities, total and main-ion densities coincide.
             threshold = max(threshold, real("d_prof_tot_neg_thresh", 0.0))
         settings["density"] = (threshold, replacement)
@@ -477,13 +482,17 @@ def _hyper_tanh(nml, name):
     return (amplitude, center, width) if amplitude else None
 
 
-def _background_impurities(nml, directory, tables):
+def _impurities600(nml, directory, tables, layout, gas, real):
     count = _integer(nml.pop("n_adas", 1), "n_adas", 1)
     if count > 5:
         raise ValueError("n_adas must be at most five")
-    if _integer(nml.pop("index_main_imp", 0), "index_main_imp"):
+    main = _integer(nml.pop("index_main_imp", int(layout.impurities)), "index_main_imp")
+    if layout.impurities and main != 1:
+        # construct_imp_charge_states always uses imp_cor(1).
+        raise ValueError("Model 600 with_impurities requires index_main_imp=1")
+    if not layout.impurities and main:
         raise ValueError("A nonzero index_main_imp requires an evolving impurity field")
-    use_adas = _logical(nml, "use_imp_adas", True)
+    use_adas = _logical(nml, "use_imp_adas", True) or layout.impurities
     if not use_adas and count != 1:
         raise ValueError("Multiple background impurities require use_imp_adas")
     densities = _array(nml, "nimp_bg", (0.0,) * count)
@@ -502,19 +511,42 @@ def _background_impurities(nml, directory, tables):
     folder = nml.pop("adas_dir", "")
     if not isinstance(folder, str):
         raise TypeError("Expected a directory name for adas_dir")
-    if not any(densities):
-        return ()
-    if not densities[0]:
+    if not layout.impurities and not any(densities):
+        return None, ()
+    if not layout.impurities and not densities[0]:
         raise ValueError("JOREK initializes ADAS only when nimp_bg(1) is positive")
     if len(symbols) != count or not all(isinstance(s, str) for s in symbols):
-        raise ValueError("Expected one imp_type per ADAS species")
+        raise ValueError("Expected one imp_type per ADAS species for nimp_bg or with_impurities")
+    active = None
     result = []
-    for density, symbol, profile in zip(densities, symbols, profiles, strict=True):
+    if layout.impurities:
+        if not math.isclose(real("gamma", 5.0 / 3.0), 5.0 / 3.0, rel_tol=1.0e-12):
+            raise ValueError("Model 600 with_impurities requires gamma=5/3")
+        if any(_logical(nml, key) for key in ("using_spi", "jet_mgi", "asdex_mgi")) or any(
+            _real(value, "ns_amplitude")
+            for value in _numbers(nml.pop("ns_amplitude", 0))
+            if value is not None
+        ):
+            raise ValueError("Impurity injection is unsupported. Use constant_imp_source")
+        base, shape = _diffusivity(nml, tables, "d_perp_imp", layout)
+        active = Impurity600(
+            table=read_adas(directory / folder.strip(), symbols[0].strip(), ionization=True),
+            d_perp=base,
+            diffusivity=shape,
+            d_par=real("d_par_imp", 0.0),
+            dn_perp_num=gas.dn_perp_num if gas else real("dn_perp_num", 0.0),
+            constant_source=real("constant_imp_source", 0.0),
+            density_threshold=real("d_prof_imp_neg_thresh", -1.0e3),
+            total_threshold=real("d_prof_tot_neg_thresh", 0.0),
+        )
+    for density, symbol, profile in zip(
+        densities[main:], symbols[main:], profiles[main:], strict=True
+    ):
         if not use_adas and symbol.strip() != "Ar":
             raise ValueError("Only imp_type='Ar' supports use_imp_adas=.false.")
         data = read_adas(directory / folder.strip(), symbol.strip()) if use_adas else None
         result.append(BackgroundImpurity(density, data, profile))
-    return tuple(result)
+    return active, tuple(result)
 
 
 def _physics(
@@ -681,6 +713,8 @@ def _physics(
         parallel = None
         if layout.has_parallel:
             tg = _array(nml, "tgnum", (0.0,) * layout.n_fields)
+            if layout.impurities:
+                tg = (*tg[:-1], real("tgnum_rhoimp", tg[-1]))
             parallel = ParallelFlow(
                 tgnum=tg if any(tg) else None,
                 visco_par=real("visco_par", 1.0e-5),
@@ -698,8 +732,9 @@ def _physics(
                 rho_min_neg=real("rho_min_neg", -1.0e12),
                 corr_neg_dens_coef=_array(nml, "corr_neg_dens_coef", (0.5, 0.5)),
             )
-        extra = None
+        extra = active = None
         if layout.modular:
+            active, backgrounds = _impurities600(nml, directory, tables, layout, gas, real)
             cutoff = None
             if not _logical(nml, "keep_current_prof_open", True):
                 cutoff = (
@@ -714,7 +749,7 @@ def _physics(
                 central_mass=central_mass,
                 rho_min=real("rho_min", 1.0e-20) if layout.neutrals else 1.0e-20,
                 rn0_min=real("rn0_min", 1.0e-8) if layout.neutrals else 1.0e-8,
-                impurities=_background_impurities(nml, directory, tables),
+                impurities=backgrounds,
                 ne_si_min=real("ne_si_min", 1.0e18),
                 te_ev_min=real("te_ev_min", 5.0),
                 v_pinch_gauss=real("v_pinch_gauss", 0.0),
@@ -737,6 +772,7 @@ def _physics(
             )
         return ReducedMHD(
             modular=extra,
+            impurity=active,
             bootstrap=bootstrap,
             parallel=parallel,
             two_temperature=split,
@@ -905,30 +941,42 @@ def _check_charge_exchange(nml, model):
             )
 
 
-def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout:
+def _resolve_layout(nml, model, state, two_temperature, neutrals, impurities) -> FieldLayout:
     if model not in SUPPORTED_MODELS or nml.pop("jorek_model", model) != model:
         raise ValueError("Expected matching Model 199, 303, 401, 600, 710 or 750")
     modular = model in (600, 750)
     if modular:
         _check_charge_exchange(nml, model)
-    selected = _logical(nml, "with_neutrals") if "with_neutrals" in nml else None
-    if neutrals is None:
-        neutrals = selected if selected is not None else (state.neutrals if state else False)
-    if not isinstance(neutrals, bool):
-        raise TypeError("neutrals must be boolean")
-    if selected is not None and selected != neutrals:
-        raise ValueError("Conflicting neutral settings")
-    if neutrals and not modular:
-        raise ValueError(f"Unsupported Model {model} build option with_neutrals")
-    if state and state.neutrals != neutrals:
-        raise ValueError("Neutral layout disagrees with restart")
+
+    def build_switch(key, value, previous, label):
+        selected = _logical(nml, key) if key in nml else None
+        if value is None:
+            value = selected if selected is not None else previous
+        if not isinstance(value, bool):
+            raise TypeError(f"{key} must be boolean")
+        if selected is not None and selected != value:
+            raise ValueError(f"Conflicting {label} settings")
+        if value and not modular:
+            raise ValueError(f"Unsupported Model {model} build option {key}")
+        if state and previous != value:
+            raise ValueError(f"{label.capitalize()} layout disagrees with restart")
+        return value
+
+    neutrals = build_switch(
+        "with_neutrals", neutrals, state.neutrals if state else False, "neutral"
+    )
+    impurities = build_switch(
+        "with_impurities", impurities, state.impurities if state else False, "impurity"
+    )
+    if impurities and model != 600:
+        raise ValueError(f"Unsupported Model {model} build option with_impurities")
     selected_tite = _logical(nml, "with_tite") if "with_tite" in nml else None
     if modular:
         if model == 600:
             for key in ("with_rho", "with_vpar"):
                 if not _logical(nml, key, True):
                     raise ValueError(f"Model 600 requires {key}")
-        for key in ("with_impurities", "with_runaways", "with_refluid", "with_re"):
+        for key in ("with_runaways", "with_refluid", "with_re"):
             if _logical(nml, key):
                 raise ValueError(f"Unsupported Model {model} build option {key}")
         if selected_tite is not None:
@@ -961,7 +1009,9 @@ def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout
             raise ValueError("two_temperature selects the Model 600 or 750 build only")
         if selected_tite is not None and selected_tite != (model == 401):
             raise ValueError(f"Unsupported Model {model} build option with_TiTe")
-    return FieldLayout.for_model(model, two_temperature=two_temperature, neutrals=neutrals)
+    return FieldLayout.for_model(
+        model, two_temperature=two_temperature, neutrals=neutrals, impurities=impurities
+    )
 
 
 def _sheath(nml, layout, xpoint):
@@ -1020,6 +1070,7 @@ def load_namelist(
     ion_fraction=None,
     two_temperature=None,
     neutrals=None,
+    impurities=None,
 ) -> RunConfiguration:
     """Read a JOREK input for a given model or check it against a restart.
 
@@ -1032,7 +1083,9 @@ def load_namelist(
     """
     nml = _group(path)
     state = model if isinstance(model, Restart) else None
-    layout = _resolve_layout(nml, state.model if state else model, state, two_temperature, neutrals)
+    layout = _resolve_layout(
+        nml, state.model if state else model, state, two_temperature, neutrals, impurities
+    )
     n_tor, _, _, _ = _spectrum(
         nml, n_tor=n_tor, n_plane=n_plane, n_period=n_period, modes=modes, state=state
     )

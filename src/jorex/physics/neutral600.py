@@ -91,7 +91,18 @@ def neutral_coefficients(fields, physics):
     return NeutralPoint(gas, cost, rn_corr, NeutralRates(*values, bg), NeutralRates(*slopes, dbg))
 
 
-def neutral_sources(point, rho, rn, ti, rho_corr, drn, dtemp, *, separate):
+class NeutralSources(NamedTuple):
+    plasma: jax.Array
+    neutral: jax.Array
+    loading: jax.Array
+    ionization: jax.Array
+    ion_loss: jax.Array
+    electron_loss: jax.Array
+
+
+def neutral_sources(
+    point, rho, rn, ti, rho_corr, drn, dtemp, *, separate, impurity=None, rimp=0.0, dimp=0.0
+):
     """Return net production, ionization and the two thermal pressure sinks.
 
     rho and rn are uncorrected trial values. rho_corr is the corrected
@@ -99,19 +110,43 @@ def neutral_sources(point, rho, rn, ti, rho_corr, drn, dtemp, *, separate):
     background. ti is Ti or total T.
     """
     rate = jax.tree.map(lambda x, dx: x + dtemp * dx, point.rates, point.slopes)
-    ionization = rho * rn * rate.ionization
-    production = ionization - rho**2 * rate.recombination
+    electrons = rho
+    ne_corr = main_corr = rho_corr
+    if impurity is not None:
+        electrons += impurity.alpha_e * rimp
+        # The deuterium energy terms omit the impurity column in the
+        # matrix. The momentum loading includes the charge slope.
+        alpha = impurity.alpha_e + dtemp * impurity.dalpha
+        ne_corr += alpha * impurity.density
+        main_corr -= impurity.density
+    ionization = electrons * rn * rate.ionization
+    production = ionization - electrons * (rho - rimp) * rate.recombination
+    neutral = loading = production
+    ionization_cost = ionization
+    if impurity is not None:
+        charge_change = dtemp * impurity.dalpha * rimp
+        loading += charge_change * (rn * rate.ionization - (rho - rimp) * rate.recombination)
+        ionization_cost = (rho + alpha * (rimp - dimp)) * rn * rate.ionization
+        if separate:
+            ionization += charge_change * rn * rate.ionization
+        else:
+            # The shared-temperature neutral row lags the impurity
+            # correction in the T column of the two reaction rates.
+            neutral += dtemp * (
+                (rho - electrons) * rn * point.slopes.ionization
+                + (electrons * (rho - rimp) - rho**2) * point.slopes.recombination
+            )
     # JOREK varies corrected densities with unit slope in the radiation
     # terms. In the Te row the rhon column uses the raw plasma density.
     rn_corr = point.corrected_density + drn
-    line = rho_corr * rn_corr
+    line = ne_corr * rn_corr
     if separate:
-        line += (rho - rho_corr) * drn
-    electron_loss = point.ionization_energy * ionization + line * rate.line
-    electron_loss += rho_corr * (rho_corr * rate.continuum + rate.background)
+        line += (electrons - ne_corr) * drn
+    electron_loss = point.ionization_energy * ionization_cost + line * rate.line
+    electron_loss += ne_corr * (main_corr * rate.continuum + rate.background)
     # The Ti row lags the recombination coefficient in the Te column.
     if separate:
         ion_loss = ti * rho_corr**2 * point.rates.recombination
     else:
         ion_loss = (1.0 / 3.0) * ti * rho_corr**2 * rate.recombination
-    return production, ionization, ion_loss, electron_loss
+    return NeutralSources(production, neutral, loading, ionization, ion_loss, electron_loss)

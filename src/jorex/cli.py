@@ -89,6 +89,12 @@ def _build_parser():
         default=None,
         help="Select a Model 600 or 750 fluid neutral density, including raw T+rhon restarts",
     )
+    startup.add_argument(
+        "--impurities",
+        action="store_true",
+        default=None,
+        help="Select the evolving impurity density, including raw rhoimp restarts",
+    )
     startup.add_argument("--n-tor", type=int)
     startup.add_argument("--n-plane", type=int)
     startup.add_argument("--n-period", type=int)
@@ -371,6 +377,7 @@ def _load_initial_state(parser, args):
                 args.model or 199,
                 two_temperature=args.two_temperature,
                 neutrals=args.neutrals,
+                impurities=args.impurities,
                 n_tor=args.n_tor,
                 n_plane=args.n_plane,
                 n_period=args.n_period,
@@ -382,7 +389,7 @@ def _load_initial_state(parser, args):
                 **imported,
             )
         else:
-            state = load_restart(args.restart, neutrals=args.neutrals)
+            state = load_restart(args.restart, neutrals=args.neutrals, impurities=args.impurities)
             config = load_namelist(args.namelist, state, **imported) if args.namelist else None
         physics = config.physics if config else _physics(args.case or "tear_circ_199", args.physics)
     except (OSError, TypeError, ValueError) as exc:
@@ -651,7 +658,9 @@ def _run_trajectory(
         if args.save_steps:
             save(args.save_steps / f"{state.index_now}.h5", state)
         if args.reference:
-            ref = load_restart(args.reference[i], neutrals=state.neutrals)
+            ref = load_restart(
+                args.reference[i], neutrals=state.neutrals, impurities=state.impurities
+            )
             samples.append(compare_physics(state, ref, mesh_atol=args.mesh_atol))
             if args.atol is not None or args.b1_rtol is not None:
                 if args.atol is not None:
