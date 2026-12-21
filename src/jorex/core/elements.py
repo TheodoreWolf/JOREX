@@ -1,4 +1,4 @@
-"""Cubic Bézier and real Fourier bases in JOREK's nodal convention."""
+"""Cubic and quintic Bézier and real Fourier bases in JOREK's nodal convention."""
 
 from operator import index
 
@@ -20,6 +20,15 @@ def gauss4() -> tuple[jax.Array, jax.Array]:
         dtype=jnp.float64,
     )
     return points, weights
+
+
+def gauss8() -> tuple[jax.Array, jax.Array]:
+    """Return the eight-point rule from elements/gauss.f90 on [0, 1]."""
+    x = [0.019855071751232, 0.101666761293187, 0.237233795041836, 0.408282678752176]
+    w = [0.050614268145188, 0.111190517226687, 0.156853322938944, 0.181341891689181]
+    return jnp.array(
+        x + [0.591717321247825, 0.762766204958165, 0.898333238706813, 0.980144928248768]
+    ), jnp.array(w + w[::-1])
 
 
 def _cubic_line(x: float | jax.Array) -> jax.Array:
@@ -51,6 +60,44 @@ def cubic_basis(s: float | jax.Array, t: float | jax.Array) -> jax.Array:
     b = _cubic_line(t)[dt, jnp.array([0, 0, 1, 1])]
     # The s coefficient varies fastest within each vertex.
     return (b[..., :, None] * a[..., None, :]).reshape(6, 4, 4)
+
+
+# (s, t) derivative orders, in mod_node_indices.f90 order.
+_QUINTIC = ((0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 1), (1, 2), (2, 2))
+
+
+def _quintic_line(x):
+    """Value, inward first difference and second difference at each end."""
+    x = jnp.asarray(x, dtype=jnp.float64)
+    if x.ndim:
+        raise ValueError("s and t must be scalars. Use vmap for multiple points.")
+    u = jnp.stack((x, 1 - x))
+    v = u[::-1]
+    # B0+B1+B2, B1+2*B2, B2 in the degree-five Bernstein basis.
+    h = jnp.stack((v**3 * (1 + 3 * u + 6 * u**2), 5 * u * v**3 * (1 + 3 * u), 10 * u**2 * v**3))
+    d = jnp.stack(
+        (-30 * u**2 * v**2, 5 * v**2 * (1 + 2 * u - 15 * u**2), 10 * u * v**2 * (2 - 5 * u))
+    )
+    dd = jnp.stack(
+        (60 * u * v * (u - v), 60 * u * v * (5 * u - 3), 20 * v * (1 - 8 * u + 10 * u**2))
+    )
+    return jnp.stack((h, d * jnp.array([1, -1]), dd)).swapaxes(1, 2)
+
+
+def _quintic_jets(s, t):
+    ds, dt = jnp.array(_QUINTIC).T
+    a = _quintic_line(s)[ds[:, None], jnp.array([0, 1, 1, 0])]
+    b = _quintic_line(t)[dt[:, None], jnp.array([0, 0, 1, 1])]
+    return a[..., ds] * b[..., dt]
+
+
+def quintic_basis(s: float | jax.Array, t: float | jax.Array) -> jax.Array:
+    """Six rows as in cubic_basis, with nine coefficients per vertex.
+
+    The additional columns are ss, tt, sst, stt and sstt. Divide inward
+    derivatives by 5 for each first order and 20 for each second order.
+    """
+    return _quintic_jets(s, t)[:6]
 
 
 def fourier_basis(
