@@ -11,7 +11,7 @@ import numpy as np
 from scipy.sparse import bsr_matrix
 
 from ..core.restart import Restart
-from ..physics.sheath import _target_plan, _target_system, _Targets
+from ..physics.sheath import _NODAL_PENALTY, _target_plan, _target_system, _Targets
 
 
 def _fixed_blocks(state: Restart) -> np.ndarray:
@@ -37,7 +37,16 @@ class _Layout:
     targets: _Targets | None
 
 
-def _layout(state, linear_run, fix_axis_nodes, driven_slots=(), *, open_targets=False):
+def _layout(
+    state,
+    linear_run,
+    fix_axis_nodes,
+    driven_slots=(),
+    *,
+    open_targets=False,
+    open_neutrals=False,
+    nodal=False,
+):
     width = len(state.fields) * state.n_tor
     if state.full_mhd or fix_axis_nodes:
         # Only the polar axis has a collapsed edge. The four local frames
@@ -78,10 +87,16 @@ def _layout(state, linear_run, fix_axis_nodes, driven_slots=(), *, open_targets=
         if linear_run:
             raise ValueError("Mach-one targets require an evolving axisymmetric background")
         targets = _target_plan(state, ids, slots)
-        # Release plasma rows only. The diffusive neutral density keeps
-        # its fixed wall value until a recycling condition is supplied.
+        # At marker 3 the pinned nodal routine fixes both directions of
+        # rho, T and rhon. Only Mach one overwrites the plate velocity.
+        # Retain the established integral plasma trace at these junctions.
+        nodes = state.vertex[targets.elements[:, None], targets.local[:, :4] // 4]
+        interior = targets.active & (state.boundary[nodes] != 3)
+        plasma = interior if nodal else targets.active
         end = width - int(state.neutrals) * state.n_tor
-        wall_values[targets.rows[targets.active], 4 * state.n_tor : end] = 0.0
+        wall_values[targets.rows[plasma], 4 * state.n_tor : end] = 0.0
+        if open_neutrals:
+            wall_values[targets.rows[interior], end:] = 0.0
     if state.full_mhd:
         # A3 fixes all wall derivatives in addition to the field constraints.
         wall = np.unique(state.index[state.boundary != 0])
@@ -124,9 +139,19 @@ def _batches(batches, layout, convert):
         raise ValueError(f"Received {cursor} of {ne} elements")
 
 
-def _target_terms(state, targets, physics):
+def _target_options(state, physics):
+    if physics is None:
+        return {}
     if physics.layout != state.layout or getattr(physics, "sheath", None) is None:
         raise ValueError("Expected matching reduced physics with sheath targets enabled")
+    return {
+        "open_targets": True,
+        "open_neutrals": physics.sheath.open_neutrals,
+        "nodal": not physics.sheath.mach_one_bnd_integral,
+    }
+
+
+def _target_terms(state, targets, physics):
     return _target_system(
         targets,
         state.values,
@@ -150,6 +175,7 @@ def assemble(
     diagonal_out: np.ndarray | None = None,
     driven_slots: tuple[int, ...] = (),
     sheath_physics=None,
+    scale_nodal=False,
 ) -> tuple[bsr_matrix, np.ndarray]:
     """Assemble ordered (start, ELM, RHS) batches from the mesh replay.
 
@@ -159,10 +185,16 @@ def assemble(
     If supplied, diagonal_out receives the scalar diagonal before the wall and
     axis overwrites, with shape (number of blocks, block width).
     Pass the enabled ReducedMHD configuration as sheath_physics to add
-    target integrals to the volume batches and release their plasma rows.
+    target fluxes and impose integral or nodal Mach-one conditions.
+    With scale_nodal, divide complete nodal equations by the penalty
+    before the solver's column equilibration.
     """
     layout = _layout(
-        state, linear_run, fix_axis_nodes, driven_slots, open_targets=sheath_physics is not None
+        state,
+        linear_run,
+        fix_axis_nodes,
+        driven_slots,
+        **_target_options(state, sheath_physics),
     )
     n, width = len(layout.indptr) - 1, layout.width
     blocks = np.zeros((len(layout.cols), width, width))
@@ -184,9 +216,10 @@ def assemble(
         np.add.at(blocks, layout.slots[start:stop], local)
         np.add.at(rhs, layout.ids[start:stop], vector.reshape(count, 16, width))
 
+    nodal = None
     if layout.targets is not None:
         targets = layout.targets
-        edge, load = _target_terms(state, targets, sheath_physics)
+        edge, load, nodal = _target_terms(state, targets, sheath_physics)
         edge, load = np.asarray(edge), np.asarray(load)
         if not np.isfinite(edge).all() or not np.isfinite(load).all():
             raise ValueError("Non-finite sheath contribution")
@@ -205,6 +238,15 @@ def assemble(
     # Penalties retain all off-diagonal couplings and the forcing.
     diag, field, values = layout.penalties
     blocks[diag, field, field] = values
+    if nodal is not None:
+        coefficients, load = np.asarray(nodal.coefficients), np.asarray(nodal.load)
+        if not np.isfinite(coefficients).all() or not np.isfinite(load).all():
+            raise ValueError("Non-finite nodal Mach-one contribution")
+        blocks[nodal.slots, nodal.velocity, nodal.col_fields] = coefficients
+        rhs[nodal.rows, nodal.velocity] = load
+        if scale_nodal:
+            blocks[targets.row_slots[:, None], nodal.velocity] *= 1 / _NODAL_PENALTY
+            rhs[nodal.rows, nodal.velocity] *= 1 / _NODAL_PENALTY
     matrix = bsr_matrix((blocks, layout.cols, layout.indptr), shape=(n * width, n * width))
     return matrix, rhs.ravel()
 

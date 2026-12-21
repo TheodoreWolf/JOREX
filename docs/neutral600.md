@@ -56,8 +56,10 @@ the reference implementation. Neutral mass and Gear history are independent
 of the plasma pressure rows.
 
 The scope is stationary, diffusive neutrals with γ = 5/3 and fixed wall
-values. Neutral convection, recycling, injection, kinetic neutrals, evolving
-neutral velocity or temperature, diverted Z-dependent profile shaping,
+values by default. Diverted targets support [recycling and prescribed line
+sources](target-recycling.md). Neutral convection, volumetric injection,
+kinetic neutrals, evolving neutral velocity or temperature,
+diverted Z-dependent profile shaping,
 the legacy atomic fits and external deuterium ADAS tables are outside this
 closure. The plasma positivity check covers ρ and the temperatures. It
 does not guarantee nonnegative ρₙ.

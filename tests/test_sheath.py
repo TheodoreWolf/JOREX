@@ -327,7 +327,6 @@ def test_two_species_input_and_unsupported_combinations(tmp_path):
     for model, options, error in (
         (199, "", "bc_natural_open"),
         (710, "", "bc_natural_open"),
-        (303, "mach_one_bnd_integral=.false.", "integral Mach-one"),
         (303, "no_mach1_bc=.true.", "integral Mach-one"),
         (303, "min_sheath_angle=1", "Model 600"),
         (401, "gamma_sheath=4", "temperature layout"),

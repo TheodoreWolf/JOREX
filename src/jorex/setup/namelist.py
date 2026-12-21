@@ -1076,14 +1076,28 @@ def _sheath(nml, layout, xpoint):
     enabled = _logical(nml, "bc_natural_open")
     integral = _logical(nml, "mach_one_bnd_integral", enabled)
     smooth = _logical(nml, "vpar_smoothing")
+    line_keys = (
+        "neutral_line_source",
+        "neutral_line_r_start",
+        "neutral_line_z_start",
+        "neutral_line_r_end",
+        "neutral_line_z_end",
+    )
+    has_lines = any(key in nml for key in line_keys)
+    if (has_lines or "neutral_reflection" in nml) and (
+        not enabled or not layout.neutrals or layout.model != 600
+    ):
+        raise ValueError(
+            "Neutral target fluxes require bc_natural_open and Model 600 with fluid neutrals"
+        )
     if not enabled:
         if integral or smooth:
             raise ValueError("Integral Mach-one outflow and smoothing require bc_natural_open")
         return None
     if not xpoint or layout.model not in (303, 401, 600):
         raise ValueError("bc_natural_open requires diverted Model 303, 401 or 600")
-    if not integral or _logical(nml, "no_mach1_bc") or not _logical(nml, "with_vpar", True):
-        raise ValueError("Only integral Mach-one targets with parallel flow are supported")
+    if _logical(nml, "no_mach1_bc") or not _logical(nml, "with_vpar", True):
+        raise ValueError("Nodal and integral Mach-one targets require parallel flow and Mach one")
     if "bcs" in nml:
         raise ValueError("Individual bcs overrides are unsupported for labeled targets")
     gamma = 5.0 / 3.0
@@ -1092,6 +1106,13 @@ def _sheath(nml, layout, xpoint):
     if not smooth and "vpar_smoothing_coef" in nml:
         raise ValueError("vpar_smoothing_coef requires vpar_smoothing")
     coeff = _array(nml, "vpar_smoothing_coef", (0.01, 0.0, 0.0)) if smooth else None
+    sources = ()
+    if has_lines:
+        arrays = [
+            _array(nml, key, (default,) * 10)
+            for key, default in zip(line_keys, (0.0, 1e20, 1e20, 2e20, 2e20), strict=True)
+        ]
+        sources = tuple(s for s in zip(*arrays, strict=True) if s[0])
 
     def optional(name):
         return _real(nml.pop(name), name) if name in nml else None
@@ -1112,6 +1133,9 @@ def _sheath(nml, layout, xpoint):
         density_reflection=_real(nml.pop("density_reflection", 0.0), "density_reflection"),
         min_sheath_angle=optional("min_sheath_angle"),
         vpar_smoothing_coef=coeff,
+        mach_one_bnd_integral=integral,
+        neutral_reflection=optional("neutral_reflection"),
+        neutral_line_sources=sources,
     )
 
 

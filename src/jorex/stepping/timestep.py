@@ -17,7 +17,7 @@ from ..models.reference.planes import ordered_batches
 from ..physics.bootstrap import bootstrap_surfaces
 from ..physics.rmp import RMP
 from ..solvers import positivity
-from ..solvers.assembly import assemble, unpack_increment
+from ..solvers.assembly import _target_options, assemble, unpack_increment
 from ..solvers.device_assembly import DeviceBSR, _get_chunk_schedules, _get_device_mesh, _get_plan
 from ..solvers.krylov import validate_krylov
 from ..solvers.linear import (
@@ -239,7 +239,7 @@ def _step_system(
                 state,
                 linear_run=linear_run,
                 fix_axis_nodes=fix_axis,
-                open_targets=physics.sheath is not None,
+                **_target_options(state, physics if physics.sheath is not None else None),
             )
             block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
             x_dev, vertex_dev, size_dev, edges_dev, _ = _get_device_mesh(state, edges)
@@ -283,6 +283,7 @@ def _step_system(
                 linear_run=linear_run,
                 fix_axis_nodes=fix_axis,
                 sheath_physics=physics if physics.sheath is not None else None,
+                scale_nodal=True,
             )
     elif state.model == 199 and physics is None:
         if batch_size < 1 or not np.isfinite(state.tstep) or state.tstep <= 0:

@@ -21,11 +21,13 @@ from ..physics.bootstrap import _bootstrap_surfaces
 from ..physics.profiles import EquilibriumProfiles
 from ..physics.rmp import RMP, _BoundaryLoad
 from ..physics.sheath import _target_system, _Targets
+from ..solvers.assembly import _target_options
 from ..solvers.device_assembly import (
     DeviceBSR,
     _get_chunk_schedules,
     _get_device_mesh,
     _get_plan,
+    _impose_nodal,
     _scatter_targets,
     assemble_chunked,
 )
@@ -129,10 +131,15 @@ def _assemble_199_general_device(
         linear_stride=n_tor if physics.linear_run else 0,
     )
     if targets is not None:
-        edge, load = _target_system(
+        edge, load, nodal = _target_system(
             targets, values, x, vertex, size, dt, physics, n_plane, n_period, modes
         )
         blocks, rhs = _scatter_targets(blocks, rhs.reshape(n_rows, -1), targets, edge, load)
+        # Complete edge integrals may touch fixed corners. The scalar
+        # Dirichlet overwrite precedes the special nodal Mach entries.
+        diag, field, penalty = penalties
+        blocks = blocks.at[diag, field, field].set(penalty, unique_indices=True)
+        blocks, rhs = _impose_nodal(blocks, rhs, nodal, targets.row_slots)
         rhs = rhs.ravel()
         valid_elem = valid_elem & jnp.isfinite(blocks).all() & jnp.isfinite(rhs).all()
     return blocks, rhs, valid_elem, has_outer, valid_flux
@@ -467,7 +474,13 @@ class DeviceStepper:
             raise TypeError(
                 f"Model {self.model} dynamic physics requires matching ReducedMHD parameters"
             )
-        if (physics.sheath is not None) != (self.targets is not None):
+        if (physics.sheath is not None) != (self.targets is not None) or (
+            self.targets is not None
+            and (
+                physics.sheath.open_neutrals != self.physics.sheath.open_neutrals
+                or physics.sheath.mach_one_bnd_integral != self.physics.sheath.mach_one_bnd_integral
+            )
+        ):
             raise ValueError("Dynamic physics must match the prepared sheath boundary setting")
         if physics.has_projected_fields:
             physics.check_projected_fields(len(self.x), self.n_tor)
@@ -1085,12 +1098,13 @@ def prepare_stepper(
         linear_stride = state.n_tor if linear_run else 0
         init_width = 0.0
 
+    sheath = physics.sheath if isinstance(physics, ReducedMHD) else None
     plan = _get_plan(
         state,
         linear_run=linear_run,
         fix_axis_nodes=fix_axis,
         driven_slots=driven_slots,
-        open_targets=isinstance(physics, ReducedMHD) and physics.sheath is not None,
+        **_target_options(state, physics if sheath is not None else None),
     )
     block_sched, row_sched = _get_chunk_schedules(plan, batch_size)
     n_blocks = len(plan.layout.cols)

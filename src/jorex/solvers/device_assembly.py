@@ -13,8 +13,8 @@ import numpy as np
 from scipy.sparse import bsr_matrix
 
 from ..core.layout import FieldLayout
-from ..physics.sheath import _Targets
-from .assembly import _batches, _layout, _target_terms
+from ..physics.sheath import _NODAL_PENALTY, _Targets
+from .assembly import _batches, _layout, _target_options, _target_terms
 
 
 @dataclass(frozen=True)
@@ -147,17 +147,50 @@ def _scatter_targets(blocks, rhs, targets, edge, load):
     return blocks, rhs
 
 
-def _assemble(elements, loads, blocks, rows, penalties, diagonal, *, linear_stride, boundary=None):
+def _impose_nodal(blocks, rhs, nodal, scale_slots=None):
+    if nodal is not None:
+        blocks = blocks.at[nodal.slots, nodal.velocity, nodal.col_fields].set(
+            nodal.coefficients, unique_indices=True
+        )
+        rhs = rhs.at[nodal.rows, nodal.velocity].set(nodal.load, unique_indices=True)
+        if scale_slots is not None:
+            # A 1e12 penalty in free temperature columns overwhelms the
+            # thermal equations in column equilibration. Scale the entire
+            # velocity row and its load together, preserving the solution.
+            blocks = blocks.at[scale_slots[:, None], nodal.velocity].multiply(
+                1 / _NODAL_PENALTY, unique_indices=True
+            )
+            rhs = rhs.at[nodal.rows, nodal.velocity].multiply(
+                1 / _NODAL_PENALTY, unique_indices=True
+            )
+    return blocks, rhs
+
+
+def _assemble(
+    elements,
+    loads,
+    blocks,
+    rows,
+    penalties,
+    diagonal,
+    *,
+    linear_stride,
+    boundary=None,
+    scale_slots=None,
+):
     valid = jnp.isfinite(elements).all() & jnp.isfinite(loads).all()
     a = _reduce(elements, blocks, linear_stride)
     b = _reduce(loads, rows, 0)
+    nodal = None
     if boundary is not None:
-        a, b = _scatter_targets(a, b, *boundary)
+        targets, edge, load, nodal = boundary
+        a, b = _scatter_targets(a, b, targets, edge, load)
     # Keep the complete diagonal before imposing penalties. Harmonic
     # corrections need the original diagonal at constrained rows.
     raw = None if diagonal is None else jnp.diagonal(a, axis1=1, axis2=2)[diagonal]
     diag, field, values = penalties
     a = a.at[diag, field, field].set(values, unique_indices=True)
+    a, b = _impose_nodal(a, b, nodal, scale_slots)
     b = b.ravel()
     valid = valid & jnp.isfinite(a).all() & jnp.isfinite(b).all()
     return a, b, valid, raw
@@ -322,6 +355,8 @@ class _DevicePlan:
     chunk_schedules: dict
     target_regions: np.ndarray | None
     targets: _Targets | None
+    open_neutrals: bool
+    nodal: bool
     block_groups: tuple | None = None
     row_groups: tuple | None = None
 
@@ -392,6 +427,8 @@ def _get_plan(
     need_groups=False,
     driven_slots=(),
     open_targets=False,
+    open_neutrals=False,
+    nodal=False,
 ):
     target_regions = state.boundary_regions if open_targets else None
     axis_zeros = state.size[:, :, 2:] == 0
@@ -403,6 +440,8 @@ def _get_plan(
             and plan.fix_axis_nodes == fix_axis_nodes
             and plan.driven_slots == driven_slots
             and (plan.targets is not None) == open_targets
+            and plan.open_neutrals == open_neutrals
+            and plan.nodal == nodal
             and np.array_equal(plan.target_regions, target_regions)
             and np.array_equal(plan.vertex, state.vertex)
             and np.array_equal(plan.index, state.index)
@@ -415,7 +454,15 @@ def _get_plan(
                 plan = replace(plan, block_groups=jax.device_put(bg), row_groups=jax.device_put(rg))
                 _PLAN_CACHE[idx] = plan
             return plan
-    layout = _layout(state, linear_run, fix_axis_nodes, driven_slots, open_targets=open_targets)
+    layout = _layout(
+        state,
+        linear_run,
+        fix_axis_nodes,
+        driven_slots,
+        open_targets=open_targets,
+        open_neutrals=open_neutrals,
+        nodal=nodal,
+    )
     bg = rg = None
     if need_groups:
         bg = jax.device_put(_groups(layout.slots))
@@ -438,6 +485,8 @@ def _get_plan(
         {},
         None if target_regions is None else target_regions.copy(),
         jax.device_put(layout.targets),
+        open_neutrals,
+        nodal,
         bg,
         rg,
     )
@@ -466,13 +515,14 @@ def assemble(
     fix_axis_nodes=False,
     keep_diagonal=False,
     sheath_physics=None,
+    scale_nodal=False,
 ):
     plan = _get_plan(
         state,
         linear_run=linear_run,
         fix_axis_nodes=fix_axis_nodes,
         need_groups=True,
-        open_targets=sheath_physics is not None,
+        **_target_options(state, sheath_physics),
     )
     boundary = None
     if plan.targets is not None:
@@ -490,6 +540,7 @@ def assemble(
         plan.penalties,
         plan.diagonal if keep_diagonal else None,
         boundary=boundary,
+        scale_slots=plan.targets.row_slots if scale_nodal and plan.targets is not None else None,
         linear_stride=state.n_tor if linear_run else 0,
     )
     if not bool(valid):
