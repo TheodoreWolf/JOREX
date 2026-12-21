@@ -1,8 +1,10 @@
-"""Host Model 199 free-boundary steps with JOREK's resistive STARWALL response."""
+"""Host Model 199 free-boundary steps with resistive STARWALL or CARIDDI response."""
 
 from dataclasses import dataclass, replace
 from numbers import Real
+from pathlib import Path
 
+import h5py
 import jax
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -10,7 +12,8 @@ from scipy.sparse.linalg import splu
 
 from ..core.elements import _cubic_line, gauss4
 from ..core.fourier import validate_spectrum
-from ..core.restart import Restart
+from ..core.restart import Restart, _read, load_restart
+from ..io.cariddi import CariddiResponse
 from ..io.starwall import StarwallResponse, _boundary
 from ..models.model199 import ReducedMHD
 from ..physics.two_temperature import _AMU, _MU_ZERO
@@ -27,10 +30,11 @@ class VacuumState:
     wall_curr: np.ndarray
     dwall_curr: np.ndarray
     old_dpsibnd_vec: np.ndarray
+    restart_history: bool = False
 
 
 def _interface(state, response):
-    """Gather indices and the trace mass matrix in STARWALL order."""
+    """Gather indices and the trace mass matrix in response order."""
     if state.refinement is not None:
         raise ValueError("Free-boundary evolution does not support cubic refinement")
     if (
@@ -41,11 +45,11 @@ def _interface(state, response):
     numbers = validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
     physical = [1] + [slot for n in numbers[1:] for slot in (2 * n, 2 * n + 1)]
     if not set(response.i_tor).issubset(physical):
-        raise ValueError("STARWALL i_tor contains harmonics outside the plasma spectrum")
+        raise ValueError("Vacuum i_tor contains harmonics outside the plasma spectrum")
     slots = np.array([physical.index(i) for i in response.i_tor])
     nodes, directions, ends, size = _boundary(state)
     if len(ends) != response.n_bnd:
-        raise ValueError("STARWALL n_bnd does not match the mesh")
+        raise ValueError("Vacuum n_bnd does not match the mesh")
     # H1 includes the inward Bézier offsets. dA is arc length times the
     # unnormalized toroidal plane sum, with no factor of major radius.
     q, weights = gauss4()
@@ -81,24 +85,39 @@ def _finite(array, name):
 
 @dataclass(frozen=True, eq=False)
 class FreeBoundary:
-    """Prescribe PF sources (ampere-turns) on a common grid in JOREK time."""
+    """Prescribe PF and optional CARIDDI RMP sources on a common JOREK time grid.
 
-    response: StarwallResponse
+    Columns are ordered within each coil group, in file-convention ampere-turns.
+    Diagnostic coils have zero imposed current. All wall modes remain coupled.
+    """
+
+    response: StarwallResponse | CariddiResponse
     times: np.ndarray
     pf_currents: np.ndarray
     central_density: float = 1.0
     central_mass: float = 2.01410177811
     wall_resistivity_fact: float = 1.0
+    rmp_currents: np.ndarray | None = None
 
     def __post_init__(self):
-        if not isinstance(self.response, StarwallResponse):
-            raise TypeError("Expected a STARWALL response")
+        if not isinstance(self.response, (StarwallResponse, CariddiResponse)):
+            raise TypeError("Expected a STARWALL or CARIDDI response")
         times = _finite(self.times, "PF times")
         currents = _finite(self.pf_currents, "PF currents")
         if times.ndim != 1 or len(times) < 2 or not np.all(np.diff(times) > 0):
             raise ValueError("Expected strictly increasing PF times")
-        if currents.shape != (len(times), len(self.response.coil_names)):
-            raise ValueError("Expected one PF current column per STARWALL coil")
+        sr = self.response
+        n_pf = len(sr.pf_indices) if isinstance(sr, CariddiResponse) else len(sr.coil_names)
+        if currents.shape != (len(times), n_pf):
+            raise ValueError("Expected one PF current column per PF coil")
+        if self.rmp_currents is not None:
+            rmp = _finite(self.rmp_currents, "RMP currents")
+            if not isinstance(sr, CariddiResponse) or rmp.shape != (
+                len(times),
+                len(sr.rmp_indices),
+            ):
+                raise ValueError("Expected one RMP current column per CARIDDI RMP coil")
+            object.__setattr__(self, "rmp_currents", rmp)
         object.__setattr__(self, "times", times)
         object.__setattr__(self, "pf_currents", currents)
         for key in ("central_density", "central_mass", "wall_resistivity_fact"):
@@ -109,10 +128,22 @@ class FreeBoundary:
                 raise ValueError(f"Expected positive {key}")
 
     def currents_at(self, time):
-        """Sample the imposed PF source at the beginning of a plasma step."""
+        """Return imposed I_coils at step start in response.coil_names order."""
         if not self.times[0] <= time <= self.times[-1]:
-            raise ValueError("Step starts outside the PF time trace")
-        return np.array([np.interp(time, self.times, column) for column in self.pf_currents.T])
+            raise ValueError("Step starts outside the coil time trace")
+
+        def sample(currents):
+            return np.array([np.interp(time, self.times, column) for column in currents.T])
+
+        pf = sample(self.pf_currents)
+        sr = self.response
+        if isinstance(sr, StarwallResponse):
+            return pf
+        sources = np.zeros(len(sr.coil_names))
+        sources[sr.pf_indices] = pf
+        if self.rmp_currents is not None:
+            sources[sr.rmp_indices] = sample(self.rmp_currents)
+        return sources
 
     def initialize(self, plasma: Restart, *, wall_curr=None) -> VacuumState:
         """Switch on coupling with zero history and optional normalized wall potentials."""
@@ -126,6 +157,51 @@ class FreeBoundary:
             raise ValueError("Incorrect wall_curr shape")
         return VacuumState(plasma, current, zeros, np.zeros(len(self.response.ee)))
 
+    def restart(self, path: str | Path) -> tuple["FreeBoundary", VacuumState]:
+        """Resume a JOREK HDF5 run, including the source offsets of a new process.
+
+        Use the returned drive for all subsequent steps. The same response,
+        geometry and coil order must be supplied as in the original run.
+        """
+        plasma = load_restart(path)
+        sr = self.response
+        with h5py.File(path, "r") as file:
+            for key in ("freeboundary", "resistive_wall"):
+                if key not in file or file[key].shape != (1,) or file[key][0] != b"T":
+                    raise ValueError(f"Expected {key} in the coupled JOREK restart")
+            for key, n in (
+                ("n_wall_curr", len(sr.yy)),
+                ("n_dof_starwall", len(sr.ee)),
+                ("n_coils", len(sr.coil_names)),
+            ):
+                if _read(file, key, integer=True) != n:
+                    raise ValueError(f"Restart {key} does not match the vacuum response")
+            wall = _read(file, "wall_curr", sr.yy.shape)
+            dwall = _read(file, "dwall_curr", sr.yy.shape)
+            old = _read(file, "old_dpsibnd_vec", (len(sr.ee),))
+            saved = _read(file, "I_coils", (len(sr.coil_names),)) if sr.coil_names else np.empty(0)
+        state = replace(
+            self.initialize(plasma, wall_curr=wall),
+            dwall_curr=dwall,
+            old_dpsibnd_vec=old,
+            restart_history=True,
+        )
+        # coil_current_source initializes delta_Icoils_0 once per process.
+        # I_coils in the restart is the source from the last step's start.
+        offset = saved - self.currents_at(plasma.t_now)
+        if isinstance(sr, StarwallResponse):
+            return replace(self, pf_currents=self.pf_currents + offset), state
+        if np.any(offset[sr.diag_indices]):
+            raise ValueError("Unsupported diagnostic coil source in CARIDDI restart")
+        rmp = self.rmp_currents
+        if sr.rmp_indices:
+            if rmp is None:
+                rmp = np.zeros((len(self.times), len(sr.rmp_indices)))
+            rmp = rmp + offset[sr.rmp_indices]
+        return replace(
+            self, pf_currents=self.pf_currents + offset[sr.pf_indices], rmp_currents=rmp
+        ), state
+
     def _wall_step(self, state, physics, dt, trace):
         """Evolve the stored wall history, then eliminate the next wall increment."""
         sr, plasma = self.response, state.plasma
@@ -136,7 +212,7 @@ class FreeBoundary:
             if np.shape(data) != expected.shape or not np.isfinite(data).all():
                 raise ValueError("Incompatible or non-finite wall history")
 
-        source = sr.pf_to_wall @ (_MU_ZERO * self.currents_at(plasma.t_now))
+        source = sr.coil_to_wall @ (_MU_ZERO * self.currents_at(plasma.t_now))
         density = self.central_density * 1e20 * self.central_mass * _AMU
         eta = self.wall_resistivity_fact * sr.eta_thin_w * np.sqrt(density / _MU_ZERO)
         # update_response uses the input zeta even when the plasma Gear
@@ -158,7 +234,7 @@ class FreeBoundary:
         tangent = sr.ee + sr.ey @ (a[:, None] * sr.ye)
         load = sr.ee @ psi + sr.ey @ (y + b * (y - source) + c * (dy + induced))
         if not all(np.isfinite(a).all() for a in (tangent, load, y, dy, dpsi)):
-            raise LinearSolveError("Non-finite STARWALL response")
+            raise LinearSolveError("Non-finite vacuum response")
         return tangent, load, y, dy, dpsi
 
     def advance(
@@ -183,6 +259,12 @@ class FreeBoundary:
         if not np.isfinite(time) or time <= plasma.t_now:
             raise ValueError("The timestep must advance time to a finite value")
         previous_dt = plasma.tstep if plasma.index_now else dt
+        if state.restart_history:
+            # jorek2_main reconstructs the Gear history once from xtime.
+            if plasma.index_now <= 1:
+                previous_dt = dt
+            elif plasma.restart_tstep is not None:
+                previous_dt = plasma.restart_tstep
         if not np.isfinite(previous_dt) or previous_dt <= 0:
             raise ValueError("Expected a positive finite previous timestep")
         plasma = replace(plasma, tstep=float(dt))
