@@ -67,7 +67,7 @@ The implementation follows [vacuum_response.f90](https://github.com/iterorganiza
 
 This is a standalone Python host path for small, unrefined cubic Model 199 limiter meshes with a single oriented contour, distinct boundary degrees and an evolving mean. It requires a resistive response with the mean first, at least one PF coil, no other coil types, and more wall modes than coils. The response and coupled factorization must fit host memory. The standard namelist loader, CLI, device rollouts and checkpoint writers remain fixed-boundary paths. The free-boundary input below is for the Fortran reference run.
 
-The path excludes free-boundary Grad–Shafranov initialization, automatic coil fitting, feedback, current limits, restart current offsets, CARIDDI, separate coil-field files, full MHD, diverted meshes and corners. Starting from a fixed equilibrium can produce a transient if the external field is inconsistent with that equilibrium.
+Starting from a fixed equilibrium can produce a transient if the external field is inconsistent with that equilibrium. For a fresh limiter solve, use [free-boundary Grad–Shafranov initialization](free-equilibrium.md) with optional plasma current control. The evolution path excludes automatic coil fitting, feedback, current limits, restart current offsets, CARIDDI, separate coil-field files, full MHD, diverted meshes and corners.
 
 ## Reproduce the comparison
 
