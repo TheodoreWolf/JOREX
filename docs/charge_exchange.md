@@ -2,7 +2,8 @@
 
 JOREK revision `638fdb26833e6369143ccdd49384cefa8d14027b` implements
 hydrogenic charge exchange in the kinetic neutral coupling scheme (NCS).
-JOREX evaluates individual events and their Model 600 feedback weights.
+JOREX reads hydrogenic CCD rates and evaluates individual events and
+their Model 600 feedback weights.
 The fluid solver can use projected momentum and energy fields. Particle
 evolution and projection of the event weights are still external. Neither modular fluid-neutral build has a charge-exchange term.
 
@@ -35,16 +36,40 @@ request before stepping. An explicitly deselected particle group or a
 disabled switch leaves the fluid equations unchanged. Particle settings
 remain visible in `RunConfiguration.ignored_keys`.
 
+## Rate lookup
+
+Supply a local unresolved hydrogen [OPEN-ADAS ADF11](https://open.adas.ac.uk/adf11)
+CCD table. Use the same table for the JOREK and JOREX runs. The atomic
+data are distributed separately.
+
+```python
+from jorex import read_ccd
+
+ccd = read_ccd("adas/ccd96_h.dat")
+rate = ccd(4.0e19, 12.0)  # m³/s at 4 × 10¹⁹ m⁻³ and 12 eV
+```
+
+Read the file once on the host. The returned callable supports JIT,
+broadcasting and derivatives. It selects charge block 1 for a neutral
+hydrogen isotope. The log₁₀ rate is a natural cubic spline in log₁₀
+electron temperature and linear in log₁₀ electron density. Outside either
+grid, the two nearest points define a linear extrapolation on that axis.
+Nonpositive inputs return zero. The density and coefficient are converted
+from cm-based units to SI. Temperature stays in eV because using kelvin
+shifts the log grid and the query by the same constant.
+
+The upstream reader in `tools/mod_openadas.f90` (90) warns that CCD support
+is incomplete. Agreement with the reader checks numerical compatibility.
+It does not establish the physical validity of a table for a particular plasma.
+
 ## Model 600 event and integration points
 
 `jorex.physics.charge_exchange.kinetic_charge_exchange` implements the local
 event in `particles/mod_particle_evolution.f90` (389–401, 462–512). The
 caller supplies post-ionization weight, local fields, the interpolated
-ADAS coefficient `CCD(q+1, log10(ne), log10(Te))` and uniform draws. The
-table uses density in m⁻³ and temperature in kelvin. The function accepts
-species temperatures in eV. For shared T, pass the electron half. The
-upstream reader in `tools/mod_openadas.f90` (90) warns that CCD support is
-incomplete. The function assumes a supplied rate in m³/s.
+ADAS coefficient `ccd=ccd(ne, te)` in m³/s and uniform draws. Use corrected
+electron fields for this lookup. The function accepts species temperatures
+in eV. For shared T, pass the electron half.
 
 For positive surviving weight, raw density above 10¹⁴ m⁻³ and raw species
 temperatures above 1 eV, the event probability is
@@ -88,6 +113,12 @@ matrix varies `vpar` while keeping the projected sources fixed. See
 3467 and 4328. Supply updated feedback for each new set of particle data.
 
 ## Checks
+
+Run `python -m pytest tests/test_ccd.py --jorek-src=/path/to/JOREK` with
+gfortran to compare rates and both derivatives with the upstream reader
+and spline routines. The test uses 512 seeded points, including
+extrapolation, on a synthetic density-dependent table. Set `JOREX_CCD_DIR`
+to a directory containing `ccd96_h.dat` to repeat it on hydrogen data.
 
 `tests/test_charge_exchange.py` records two isolated Fortran evaluations
 with and without `WITH_TiTe`. They use the pinned Box–Muller function

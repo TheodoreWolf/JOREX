@@ -76,7 +76,7 @@ def _read_adf11(path, charge, *, recombining):
         reason = str(exc) or "truncated data"
         raise ValueError(f"Invalid ADF11 file {path}: {reason}") from exc
 
-    # ACD/PRB start at charge 1. SCD/PLT start at 0. The unused end of
+    # ACD/CCD/PRB start at charge 1. SCD/PLT start at 0. The unused end of
     # each ladder is initialized to log10(rate in cm^3 units) = -60.
     missing = np.full((nd, nt), -60.0)
     blocks.insert(0 if recombining else charge, missing)
@@ -102,6 +102,64 @@ def _interval(axis, x):
     i = jnp.clip(jnp.searchsorted(axis, x, side="right"), 1, len(axis) - 1)
     width = axis[i] - axis[i - 1]
     return i, (x - axis[i - 1]) / width, width
+
+
+@jax.tree_util.register_static
+@dataclass(frozen=True, eq=False)
+class ChargeExchangeRate:
+    """Fixed neutral hydrogen CCD table. Construct with read_ccd."""
+
+    density: np.ndarray = field(repr=False)
+    temperature: np.ndarray = field(repr=False)
+    coefficients: np.ndarray = field(repr=False)
+
+    def __call__(self, ne, te):
+        """Return m³/s for electron density in m⁻³ and temperature in eV.
+
+        Nonpositive inputs give zero. The kinetic event applies separate
+        limits to the raw fields before sampling.
+        """
+        ne, te = jnp.asarray(ne, dtype=float), jnp.asarray(te, dtype=float)
+        valid = (ne > 0) & (te > 0)
+        # Select intervals in physical units. log10(1e4) can round down
+        # and pick the spline instead of the right-hand secant at a knot.
+        i = jnp.searchsorted(10.0**self.density, ne, side="right")
+        i = jnp.clip(i, 1, len(self.density) - 1)
+        j = jnp.searchsorted(10.0**self.temperature, te, side="right")
+        n = jnp.asarray(self.density)
+        t = jnp.asarray(self.temperature)
+        dn = jnp.log10(jnp.where(valid, ne, 1.0)) - n[i - 1]
+        fraction = dn / (n[i] - n[i - 1])
+        dx = jnp.log10(jnp.where(valid, te, 1.0)) - t[jnp.maximum(j - 1, 0)]
+        coeff = jnp.asarray(self.coefficients)
+
+        def evaluate(row):
+            a, b, c, d = jnp.moveaxis(coeff[row, j], -1, 0)
+            return ((a * dx + b) * dx + c) * dx + d
+
+        low = evaluate(i - 1)
+        log_rate = low + fraction * (evaluate(i) - low)
+        return jnp.where(valid, 10.0**log_rate, 0.0)
+
+
+def read_ccd(path):
+    """Read an unresolved hydrogenic ADF11 CCD file for kinetic neutrals."""
+    path = Path(path)
+    if not path.name.lower().startswith("ccd"):
+        raise ValueError("Expected a CCD file such as ccd96_h.dat")
+    n, t, rates = _read_adf11(path, 1, recombining=True)
+    # evolve_ncs_ics looks up q+1 for a neutral hydrogen isotope.
+    values = rates[:, :, 1]
+    # SL2Dinterp uses a natural spline inside the temperature grid and
+    # the end secants outside. Store both tails as extra polynomial pieces.
+    coefficients = np.zeros((len(n), len(t) + 1, 4))
+    coefficients[:, 1:-1] = CubicSpline(t, values, axis=1, bc_type="natural").c.T
+    for edge, other in ((0, 1), (-1, -2)):
+        coefficients[:, edge, 2] = (values[:, other] - values[:, edge]) / (t[other] - t[edge])
+        coefficients[:, edge, 3] = values[:, edge]
+    for array in (n, t, coefficients):
+        array.flags.writeable = False
+    return ChargeExchangeRate(n, t, coefficients)
 
 
 def _bilinear(n, t, table, x, y, *, slope=False):

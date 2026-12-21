@@ -29,7 +29,7 @@ from .io.vtk import write_field_lines, write_vtk
 from .models.model199 import ParallelFlow, ReducedMHD
 from .models.model710 import FullMHD
 from .models.reference.kink import CircularProfile
-from .physics.adas import CoronalRadiation, read_adas
+from .physics.adas import ChargeExchangeRate, CoronalRadiation, read_adas, read_ccd
 from .physics.bootstrap import Bootstrap, BootstrapSurfaces, bootstrap_surfaces
 from .physics.charge_exchange import ChargeExchangeFeedback, kinetic_charge_exchange
 from .physics.cutoffs import HeatCutoffs, TransportCutoffs
@@ -84,6 +84,7 @@ __all__ = [
     "BoundaryRegion",
     "CellRegion",
     "ChargeExchangeFeedback",
+    "ChargeExchangeRate",
     "CircularProfile",
     "CoronalRadiation",
     "CubicMesh",
@@ -152,6 +153,7 @@ __all__ = [
     "prepare_equilibrium",
     "prepare_stepper",
     "read_adas",
+    "read_ccd",
     "read_eqdsk",
     "read_profile",
     "read_profile_files",
