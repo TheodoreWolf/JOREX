@@ -760,10 +760,35 @@ _MODEL600_SPECIES_KEYS = frozenset(
 _MODEL750_SPECIES_KEYS = frozenset({"zk_i_perp_num", "zk_e_perp_num"})
 
 
+def _check_charge_exchange(nml, model):
+    # Neither modular fluid model has a CX switch. The upstream kinetic
+    # switch is nested inside a Fortran array of particle group records.
+    for key in ("with_charge_exchange", "charge_exchange", "use_kin_cx"):
+        if _logical(nml, key):
+            raise ValueError(f"Model {model} has no fluid charge exchange option {key}")
+
+    ids = _numbers(nml.get("part_groups_in_use", "non"))
+    for index, group in enumerate(_numbers(nml.get("part_group_configs", [])), start=1):
+        if not group:
+            continue  # f90nml pads sparse arrays with empty records or None.
+        if not isinstance(group, dict):
+            raise TypeError(f"Expected a particle group record in part_group_configs({index})")
+        if ids and ids[0] not in (None, "non") and "id" in group and group["id"] not in ids:
+            continue
+        if _logical(dict(group), "use_kin_cx"):
+            raise ValueError(
+                f"Unsupported kinetic charge exchange in Model {model} "
+                f"(part_group_configs({index})%use_kin_cx). "
+                "This requires kinetic neutral particles and is incompatible with fluid neutrals."
+            )
+
+
 def _resolve_layout(nml, model, state, two_temperature, neutrals) -> FieldLayout:
     if model not in SUPPORTED_MODELS or nml.pop("jorek_model", model) != model:
         raise ValueError("Expected matching Model 199, 303, 401, 600, 710 or 750")
     modular = model in (600, 750)
+    if modular:
+        _check_charge_exchange(nml, model)
     selected = _logical(nml, "with_neutrals") if "with_neutrals" in nml else None
     if neutrals is None:
         neutrals = selected if selected is not None else (state.neutrals if state else False)
