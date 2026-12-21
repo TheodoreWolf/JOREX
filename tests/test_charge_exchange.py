@@ -164,3 +164,100 @@ def test_jorek_kinetic_namelist(pytestconfig):
     path = src / "reg_tests/testcases/particle_imp_xpoint_600/input"
     with pytest.raises(ValueError, match=r"kinetic charge exchange.*\(1\)%use_kin_cx"):
         load_namelist(path, 600)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_projected_feedback_signed_rows_and_tangent(synthetic_element, split):
+    from dataclasses import replace
+
+    from jorex import (
+        ChargeExchangeFeedback,
+        FluidNeutrals,
+        ModularTransport,
+        ParallelFlow,
+        ReducedMHD,
+        TwoTemperature,
+    )
+    from jorex.models.model199 import _quadrature, reduced_element_system
+
+    # Prescribed fields on a curved element. Reverse the node order of
+    # the projected fields to exercise the global-to-local gather.
+    _, _, x, size, _ = synthetic_element
+    p = ReducedMHD(
+        modular=ModularTransport(eta_coul_log_dep=False),
+        parallel=ParallelFlow(),
+        two_temperature=TwoTemperature() if split else None,
+        eta_t_dependent=False,
+        visco_t_dependent=False,
+    )
+    nf, dt = p.n_fields, 0.03
+    values = np.zeros((4, 3, 4, nf))
+    values[:, 0, 0, [4, 5, 6]] = [1.0, 1.0e-6, 0.07]
+    if split:
+        values[:, 0, 0, 7] = 1e-6
+    momentum, energy = np.zeros((2, 4, 3, 4))
+    momentum[:, 0] = x[::-1, :, 0] * 0.2
+    momentum[:, 1, 0] = -0.3
+    energy[:, 2, 0] = 0.06
+    feedback = ChargeExchangeFeedback(momentum, energy)
+    with pytest.raises(ValueError, match="without fluid neutrals"):
+        replace(p, charge_exchange=feedback, neutrals=FluidNeutrals())
+
+    @jax.jit
+    def element(physics):
+        return reduced_element_system(
+            values,
+            np.zeros_like(values),
+            x,
+            size,
+            0.0,
+            1.0,
+            dt,
+            dt,
+            physics,
+            vertex=jnp.arange(3, -1, -1),
+        )
+
+    a, rhs = element(replace(p, charge_exchange=feedback))
+    a0, rhs0 = element(p)
+    test, rz, weights = map(np.asarray, _quadrature(x, size, 3, 4, 1))
+    v, r = test[:, 0], rz[:, 0, 0]
+    measure = dt * weights * np.linalg.det(rz[:, 1:]) * r
+    phase = np.tile(np.pi / 2 * np.arange(4), 16)
+    mom = 0.2 * r - 0.3 * np.cos(phase)
+    heat = 0.06 * np.sin(phase) - (2 / 3) * 0.07 * mom
+    expected = np.zeros((16, nf, 3))
+    expected[:, 6] = (v.T @ (measure * mom)).reshape(16, 3)
+    expected[:, 5] = (v.T @ (measure * heat)).reshape(16, 3)
+    np.testing.assert_allclose(rhs - rhs0, expected.ravel(), atol=2e-15)
+    tangent = np.zeros((16, nf, 3, 16, nf, 3))
+    work = (v.T * (p.theta * (2 / 3) * measure * mom)) @ v
+    tangent[:, 5, :, :, 6] = work.reshape(16, 3, 16, 3)
+    np.testing.assert_allclose(a - a0, tangent.reshape(a.shape), atol=2e-15)
+
+
+def test_charge_exchange_on_mesh(tmp_path):
+    from dataclasses import replace
+
+    from jorex import ChargeExchangeFeedback, advance, initialize_from_namelist
+
+    path = tmp_path / "input"
+    path.write_text("""&in1
+        n_r=3 n_z=3 r_begin=9 r_end=11 z_begin=-1 z_end=1
+        nstep=1 tstep=0.001 n_tor=1 n_plane=1
+        eta=0. visco=0. d_perp=0. zk_perp=0. zk_par=0.
+        eta_t_dependent=.false. eta_coul_log_dep=.false. visco_t_dependent=.false.
+        T_0=1.d-6 T_1=1.d-6 particlesource=0. heatsource=0.
+        /""")
+    state, config = initialize_from_namelist(path, 600)
+    source = np.zeros_like(state.values[..., 0])
+    source[:, 0, 0] = 1e-6 * (1 + state.x[:, 0, 1])
+    p = replace(config.physics, charge_exchange=ChargeExchangeFeedback(source, -0.03 * source))
+    host, _ = advance(state, physics=p, batch_size=3, device_assembly=False)
+    device, _ = advance(state, physics=p, batch_size=3, device_assembly=True)
+    np.testing.assert_allclose(device.deltas, host.deltas, rtol=1.0e-7, atol=1.0e-15)
+    control, _ = advance(state, physics=config.physics, batch_size=3, device_assembly=False)
+    center = np.argmin(np.hypot(state.x[:, 0, 0] - 10.0, state.x[:, 0, 1]))
+    change = (host.deltas - control.deltas)[center, 0, 0]
+    assert change[6] > 1e-10
+    assert change[5] < -1e-12

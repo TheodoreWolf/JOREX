@@ -51,7 +51,7 @@ The stored $v_\parallel$ multiplies $\mathbf B$. Outflow gives $F>0$ on **both**
 
 The particle and heat matrix is minus theta times the load variation, including the tangential flux derivative, density, velocity and temperature columns. As in JOREK, Model 401 uses continued density in the reflection load and continued densities and temperatures in the matrix, with raw pressure in the heat load. The prescribed slopes omit derivatives of the continuation.
 
-The magnetic and poloidal-flow wall constraints remain fixed. At a target junction with a wall or dome the common value stays fixed and the target tangent is released. Mach one holds weakly against the free trace functions. On a coarse target, sampled velocities can differ appreciably from $c_s/|\mathbf B|$ near those endpoints. Refine `n_open`, `n_private` and any wall extension to resolve this variation. The large penalty also makes the first global relative residual a poor measure of thermal accuracy on its own.
+The magnetic and poloidal-flow wall constraints remain fixed. With Model 600 fluid neutrals, the neutral density also stays fixed at the target. The sheath terms apply only to the plasma. At a target junction with a wall or dome the common value stays fixed and the target tangent is released. Mach one holds weakly against the free trace functions. On a coarse target, sampled velocities can differ appreciably from $c_s/|\mathbf B|$ near those endpoints. Refine `n_open`, `n_private` and any wall extension to resolve this variation. The large penalty also makes the first global relative residual a poor measure of thermal accuracy on its own.
 
 ## Coefficients and smoothing
 

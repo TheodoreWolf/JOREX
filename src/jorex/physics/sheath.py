@@ -199,6 +199,11 @@ def _point_system(change, state, radius, dl, dt, physics):
         electron, electron_load = heat(7, bc.gamma_sheath_e, 3.0)
         lhs.append(dt * physics.theta * electron)
         rhs.append(-dt * electron_load)
+    if physics.neutrals is not None:
+        # The compact scatter spans every field from rho onward. Leave
+        # the final neutral density row empty and its wall penalty intact.
+        lhs.append(jnp.zeros_like(density))
+        rhs.append(jnp.zeros_like(density))
     return jnp.stack(lhs), jnp.stack(rhs)
 
 
@@ -236,7 +241,7 @@ def _edge_system(values, x, size, dt, physics, hz):
 
 @partial(jax.jit, static_argnames=("n_plane", "n_period", "modes"))
 def _target_system(targets, values, x, vertex, size, dt, physics, n_plane, n_period, modes):
-    """Compact BSR contributions for fields rho through the last temperature."""
+    """Compact BSR contributions for fields starting at plasma density."""
     e, local = targets.elements, targets.local
     node = vertex[e[:, None], local // 4]
     degree = local % 4

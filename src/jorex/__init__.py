@@ -31,6 +31,7 @@ from .models.model710 import FullMHD
 from .models.reference.kink import CircularProfile
 from .physics.adas import CoronalRadiation, read_adas
 from .physics.bootstrap import Bootstrap, BootstrapSurfaces, bootstrap_surfaces
+from .physics.charge_exchange import ChargeExchangeFeedback, kinetic_charge_exchange
 from .physics.cutoffs import HeatCutoffs, TransportCutoffs
 from .physics.impurities import BackgroundImpurity
 from .physics.modular import FullTransport, ModularTransport
@@ -82,6 +83,7 @@ __all__ = [
     "BootstrapSurfaces",
     "BoundaryRegion",
     "CellRegion",
+    "ChargeExchangeFeedback",
     "CircularProfile",
     "CoronalRadiation",
     "CubicMesh",
@@ -139,6 +141,7 @@ __all__ = [
     "harmonic_energies",
     "initial_state",
     "initialize_from_namelist",
+    "kinetic_charge_exchange",
     "load_namelist",
     "load_restart",
     "magnetic_comparison",

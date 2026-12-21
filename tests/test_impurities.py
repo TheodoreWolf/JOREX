@@ -206,6 +206,19 @@ def test_no_silent_adas_fallback(tmp_path):
     assert not load_namelist(path, 600).physics.modular.impurities
 
 
+def test_model600_neutrals_use_one_background_radiation_source(tmp_path):
+    path = tmp_path / "input"
+    path.write_text(
+        "&in1 with_neutrals=.true., nimp_bg=1d17, imp_type='Ar', use_imp_adas=.false. /"
+    )
+    physics = load_namelist(path, 600).physics
+    (argon,) = physics.modular.impurities
+    assert argon.density == 1e17 and argon.table is None
+    assert physics.neutrals.nimp_bg == 0
+    with pytest.raises(ValueError, match="background cooling only once"):
+        replace(physics, neutrals=replace(physics.neutrals, nimp_bg=1e17))
+
+
 def _carbon():
     directory = os.environ.get("JOREX_ADAS_DIR")
     if not directory:

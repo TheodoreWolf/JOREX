@@ -9,6 +9,8 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from ..core.fourier import synthesize
+from . import projected
 from .two_temperature import _AMU, _CHARGE, _MU_ZERO
 
 
@@ -17,6 +19,19 @@ class ChargeExchangeFeedback(NamedTuple):
 
     momentum: jax.Array
     energy: jax.Array
+
+    def validate(self):
+        """Validate mesh coefficients when used as prescribed feedback."""
+        projected.validate(self, "charge exchange")
+
+    def check_shape(self, nodes, harmonics):
+        projected.check_shape(self, "charge exchange", nodes, harmonics)
+
+    def _sample(self, vertex, h, n_tor, n_plane, n_period, modes):
+        if vertex is None:
+            self.check_shape(4, n_tor)
+        slots = jnp.stack([h[:, 0] @ projected.coefficients(f, vertex, n_tor) for f in self])
+        return ChargeExchangeFeedback(*synthesize(slots, n_plane, n_period, modes=modes))
 
     def pressure(self, vpar, gamma):
         """Ion or shared pressure source after projection onto the fluid mesh."""

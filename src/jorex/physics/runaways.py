@@ -9,6 +9,7 @@ import numpy as np
 
 from ..core.fourier import synthesize
 from ..core.restart import _read
+from . import projected
 
 
 class _RunawayPoint(NamedTuple):
@@ -57,18 +58,10 @@ class RunawayMoments(NamedTuple):
         return moments
 
     def validate(self):
-        for name, field in zip(self._fields, self, strict=True):
-            if getattr(field, "ndim", None) != 3 or field.shape[-1] != 4:
-                raise ValueError(f"Expected runaway {name} with shape (nodes, harmonics, 4)")
-            if field.dtype != np.float64:
-                raise TypeError(f"Expected float64 coefficients for runaway {name}")
-            if not isinstance(field, jax.core.Tracer) and not np.isfinite(field).all():
-                raise ValueError(f"Expected finite runaway {name}")
-        self.check_shape(*self.p_par.shape[:2])
+        projected.validate(self, "runaway")
 
     def check_shape(self, nodes, harmonics):
-        if any(field.shape != (nodes, harmonics, 4) for field in self):
-            raise ValueError(f"Expected runaway moments with shape ({nodes}, {harmonics}, 4)")
+        projected.check_shape(self, "runaway", nodes, harmonics)
 
     def _sample(self, vertex, h, n_tor, n_plane, n_period, modes):
         """Interpolate pressure derivatives and current on every toroidal plane."""
@@ -76,10 +69,7 @@ class RunawayMoments(NamedTuple):
             self.check_shape(4, n_tor)
 
         def coefficients(field):
-            a = jnp.asarray(field)
-            if vertex is not None:
-                a = a[vertex]
-            return a.transpose(0, 2, 1).reshape(16, n_tor)
+            return projected.coefficients(field, vertex, n_tor)
 
         pressure = coefficients(self.p_par) + coefficients(self.p_perp)
         slots = jnp.stack(

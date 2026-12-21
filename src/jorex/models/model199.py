@@ -21,6 +21,7 @@ from ..core.interpolation import interpolate
 from ..core.layout import FieldLayout
 from ..core.layout import is_jax_value as _is_jax_value
 from ..physics.bootstrap import Bootstrap, _bootstrap_delta
+from ..physics.charge_exchange import ChargeExchangeFeedback
 from ..physics.cutoffs import TransportCutoffs
 from ..physics.modular import ModularPoint, ModularTransport, modular_coefficients
 from ..physics.neutral600 import NeutralPoint, neutral_coefficients, neutral_sources
@@ -72,6 +73,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "cutoffs",
     "sheath",
     "runaways",
+    "charge_exchange",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -226,6 +228,16 @@ class ReducedMHD:
     sheath: Sheath | None = None
     neutrals: FluidNeutrals | None = None
     runaways: RunawayMoments | None = None
+    charge_exchange: ChargeExchangeFeedback | None = None
+
+    @property
+    def has_projected_fields(self):
+        return self.runaways is not None or self.charge_exchange is not None
+
+    def check_projected_fields(self, nodes, harmonics):
+        for fields in (self.runaways, self.charge_exchange):
+            if fields is not None:
+                fields.check_shape(nodes, harmonics)
 
     @property
     def layout(self) -> FieldLayout:
@@ -313,12 +325,28 @@ class ReducedMHD:
             if not isinstance(self.neutrals, FluidNeutrals):
                 raise TypeError("Expected FluidNeutrals settings")
             self.neutrals.validate()
+            if (
+                self.modular.impurities
+                and not _is_jax_value(self.neutrals.nimp_bg)
+                and self.neutrals.nimp_bg
+            ):
+                raise ValueError(
+                    "Specify background cooling only once in ModularTransport.impurities"
+                )
         if self.runaways is not None:
             if self.modular is None:
                 raise ValueError("Prescribed runaway moments require Model 600")
             if not isinstance(self.runaways, RunawayMoments):
                 raise TypeError("Expected RunawayMoments for Model 600")
             self.runaways.validate()
+        if self.charge_exchange is not None:
+            if self.modular is None or self.neutrals is not None:
+                raise ValueError(
+                    "Kinetic charge exchange requires Model 600 without fluid neutrals"
+                )
+            if not isinstance(self.charge_exchange, ChargeExchangeFeedback):
+                raise TypeError("Expected projected ChargeExchangeFeedback")
+            self.charge_exchange.validate()
         if self.neoclassical is not None and (
             self.parallel is None or not isinstance(self.neoclassical, Neoclassical)
         ):
@@ -363,6 +391,7 @@ class ReducedMHD:
                 "sheath",
                 "neutrals",
                 "runaways",
+                "charge_exchange",
             ):
                 continue
             val = getattr(self, name)
@@ -454,6 +483,7 @@ class Profiles(NamedTuple):
     deta_num_dT: float | None = None
     neutrals: NeutralPoint | None = None
     runaways: _RunawayPoint | None = None
+    charge_exchange: ChargeExchangeFeedback | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -808,6 +838,13 @@ def _point_system(change, state, previous, rz, p, profiles):
                     - v * heat_mu * (dr[u] * stress_r + dz[u] * stress_z)
                 )
             )
+
+        if profiles.charge_exchange is not None:
+            # CX transfers parallel momentum and energy, with zero mass
+            # source. The work of the momentum transfer varies with vpar.
+            cx = profiles.charge_exchange
+            parallel += v * radius * jac * cx.momentum
+            energy += v * radius * jac * cx.pressure(velocity, gamma)
 
         if neutrals is not None:
             friction = 0.5 * gm1 * (speed2 + velocity**2 * b2) * ionization
@@ -1319,6 +1356,11 @@ def reduced_element_system(
         potential=potential,
         neutrals=neutral_coefficients(fields, physics) if physics.neutrals is not None else None,
         runaways=runaways,
+        charge_exchange=(
+            physics.charge_exchange._sample(vertex, h, n_tor, n_plane, n_period, modes)
+            if physics.charge_exchange is not None
+            else None
+        ),
     )
     p, n, k, kn, rp, rk = _plane_system(
         poloidal_basis, rz, weights, state, previous, params, profiles

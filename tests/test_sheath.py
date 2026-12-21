@@ -208,7 +208,8 @@ def test_only_target_plasma_traces_are_released():
     assert np.count_nonzero(locked(modified)) > np.count_nonzero(locked(opened))
 
 
-def test_model600_target_assembly_and_unpenalized_diagonal(tmp_path):
+@pytest.mark.parametrize("neutrals", [False, True])
+def test_model600_target_assembly_and_unpenalized_diagonal(tmp_path, neutrals):
     path = tmp_path / "input"
     path.write_text("""&in1
  xpoint=.true., xcase=2, n_flux=3, n_tht=8, n_open=1, n_private=1, n_leg=3,
@@ -217,14 +218,15 @@ def test_model600_target_assembly_and_unpenalized_diagonal(tmp_path):
  vpar_smoothing=.true., vpar_smoothing_coef=0.02,0.016,0.005754
 /
 """)
-    state, config = initialize_from_namelist(path, model=600)
+    state, config = initialize_from_namelist(path, model=600, neutrals=neutrals)
     assert not config.ignored_keys
     # Isolate the target contribution. Zero vpar leaves only the minimum
     # angle in the heat and particle loads. Excite a nonzero cosine mode.
     state.values[:, 1, 0, 7] = 1e-6
     n = len(state.vertex)
-    batches = [(0, np.zeros((n, 384, 384)), np.zeros((n, 384)))]
-    raw = np.empty((state.index.max() + 1, 24))
+    width = len(state.fields) * state.n_tor
+    batches = [(0, np.zeros((n, 16 * width, 16 * width)), np.zeros((n, 16 * width)))]
+    raw = np.empty((state.index.max() + 1, width))
     host, b = assembly.assemble(state, batches, diagonal_out=raw, sheath_physics=config.physics)
     device, rhs = device_assembly.assemble(
         state, batches, keep_diagonal=True, sheath_physics=config.physics
@@ -233,7 +235,10 @@ def test_model600_target_assembly_and_unpenalized_diagonal(tmp_path):
     np.testing.assert_array_equal(device.data, host.data)
     np.testing.assert_array_equal(rhs, b)
     nodes = state.index[state.boundary == 1, 0]
-    load = b.reshape(-1, 8, 3)[nodes]
+    load = b.reshape(-1, len(state.fields), state.n_tor)[nodes]
+    if neutrals:
+        np.testing.assert_array_equal(load[:, 8], 0.0)
+        np.testing.assert_array_equal(host.diagonal().reshape(-1, width)[nodes, -3:], 1e12)
     assert np.all(load[:, 4, 0] < 0)
     assert np.all(load[:, 5, 0] > 0)
     assert np.all(load[:, 7, 0] < 0)

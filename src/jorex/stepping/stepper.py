@@ -97,7 +97,7 @@ def _assemble_199_general_device(
         "deltas": deltas[vertex],
         "x": x[vertex],
         "size": size,
-        "vertex": vertex if physics.runaways is not None else None,
+        "vertex": vertex if physics.has_projected_fields else None,
     }
     blocks, rhs, valid_elem, _ = assemble_chunked(
         lambda elem: reduced_element_system(
@@ -345,8 +345,8 @@ def _resolve_step_setup(
         physics = ReducedMHD(parallel=ParallelFlow())
     if isinstance(physics, (ReducedMHD, FullMHD)) and physics.layout != state.layout:
         raise ValueError(f"Incompatible physics for model {state.model}")
-    if isinstance(physics, ReducedMHD) and physics.runaways is not None:
-        physics.runaways.check_shape(len(state.values), state.n_tor)
+    if isinstance(physics, ReducedMHD) and physics.has_projected_fields:
+        physics.check_projected_fields(len(state.values), state.n_tor)
     if (
         state.model == 199
         and physics is None
@@ -469,8 +469,8 @@ class DeviceStepper:
             )
         if (physics.sheath is not None) != (self.targets is not None):
             raise ValueError("Dynamic physics must match the prepared sheath boundary setting")
-        if physics.runaways is not None:
-            physics.runaways.check_shape(len(self.x), self.n_tor)
+        if physics.has_projected_fields:
+            physics.check_projected_fields(len(self.x), self.n_tor)
         if physics.linear_run != self.linear_run or physics.fix_axis_nodes != bool(
             self.physics and self.physics.fix_axis_nodes
         ):

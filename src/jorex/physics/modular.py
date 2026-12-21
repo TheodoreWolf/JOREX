@@ -106,6 +106,14 @@ class ModularTransport:
             check_real(shape[-2], key)
             check_real(shape[-1], f"{key} width", positive=True)
 
+        if self.current_cutoff is not None:
+            if not isinstance(self.current_cutoff, tuple) or len(self.current_cutoff) != 3:
+                raise ValueError("Expected current_cutoff=(center, flux width, vertical width)")
+            center, width, height = self.current_cutoff
+            check_real(center, "keep_current_psin_cutoff")
+            check_real(width, "keep_current_psin_sig", positive=True)
+            check_real(height, "keep_current_z_sig", positive=True)
+
     def validate_heat_layout(self, flow, *, split):
         """Avoid accepting coefficients that the selected heat equations ignore."""
         if split:
@@ -119,14 +127,6 @@ class ModularTransport:
             or any(not is_jax_value(x) and x for x in (self.zk_i_perp_num, self.zk_e_perp_num))
         ):
             raise ValueError("Use zk_perp_num for single-temperature Model 600")
-
-        if self.current_cutoff is not None:
-            if not isinstance(self.current_cutoff, tuple) or len(self.current_cutoff) != 3:
-                raise ValueError("Expected current_cutoff=(center, flux width, vertical width)")
-            center, width, height = self.current_cutoff
-            check_real(center, "keep_current_psin_cutoff")
-            check_real(width, "keep_current_psin_sig", positive=True)
-            check_real(height, "keep_current_z_sig", positive=True)
 
     def current_mask(self, normalized, z, saddles):
         """JOREK current.f90 confines the maintained drive, including in private flux."""
@@ -177,7 +177,7 @@ class ModularPoint(NamedTuple):
     d_ohm_drho: jax.Array
     # Physical poloidal gradient of d²u/dphi². Absent in the old setup.
     grad_pp: tuple[jax.Array, jax.Array] | None
-    radiation: RadiationPoint | None
+    radiation: RadiationPoint | None = None
 
 
 def coulomb_log(density, temperature, central_density, *, separate):

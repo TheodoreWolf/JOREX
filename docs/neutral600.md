@@ -44,7 +44,9 @@ receives −S, cylindrical diffusion with `D_neutral_x`, `D_neutral_y` and
 kinetic energy into ion heat. The electron pressure equation accounts for
 ionization energy (`ksi_ion` times the reference number density), line
 radiation and continuum radiation with the recombination cascade energy
-removed. A fixed argon background can add cooling through `nimp_bg`.
+removed. With or without neutrals, `nimp_bg` goes through the same
+[background radiation](impurities.md) settings. For the fixed argon fit
+use `imp_type='Ar'` and `use_imp_adas=.false.`.
 
 The split ion pressure loses Ti ρ² Srec, with the recombination coefficient
 held fixed in the implicit Te column. The shared pressure receives both

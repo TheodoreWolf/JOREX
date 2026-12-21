@@ -1,4 +1,4 @@
-"""Diffusive hydrogenic neutrals for the modular full-MHD equations.
+"""Common fluid neutral settings and Model 750 hydrogenic rates.
 
 The fits and normalizations follow neutrals_modeling in JOREK Model 750.
 This closure evolves neutral particle density without a separate momentum

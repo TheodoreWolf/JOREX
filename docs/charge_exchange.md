@@ -2,9 +2,9 @@
 
 JOREK revision `638fdb26833e6369143ccdd49384cefa8d14027b` implements
 hydrogenic charge exchange in the kinetic neutral coupling scheme (NCS).
-JOREX can evaluate an individual event and its Model 600 feedback weights.
-The MHD stepper does not yet evolve kinetic particles or project their
-feedback. Neither modular fluid-neutral build has a charge-exchange term.
+JOREX evaluates individual events and their Model 600 feedback weights.
+The fluid solver can use projected momentum and energy fields. Particle
+evolution and projection of the event weights are still external. Neither modular fluid-neutral build has a charge-exchange term.
 
 ## What the fluid models solve
 
@@ -65,15 +65,27 @@ direct electron heating.
    94–104). Multiply each weight by the spatial basis, element size and
    Fourier basis, accumulate over particle substeps, and solve the feedback
    projection. JOREX still needs that projection and particle tracking.
-2. At a fluid quadrature point, form `ChargeExchangeFeedback` from the
-   projected momentum and energy. Add `v * radius * jac * aux.momentum`
-   to the parallel row and `v * radius * jac * aux.pressure(vpar, gamma)`
-   to the shared or ion pressure row in `_point_system` in
-   `src/jorex/models/model199.py`. These are the terms in the Model 600
-   matrix source at 1748, 1858–1860 and 2075–2077.
-3. Hold the projected fields fixed in the implicit matrix. The pressure
-   derivative is `−(gamma − 1) * aux.momentum` with respect to `vpar`.
-   The left-hand side has the opposite sign (3467, 4328).
+2. Supply the two projected fields as `ChargeExchangeFeedback` on
+   `ReducedMHD.charge_exchange`. Each array has the shape
+   `(nodes, harmonics, 4)` and dtype `float64`. The solver samples both on
+   each toroidal plane. This requires Model 600 without fluid neutrals.
+
+```python
+from dataclasses import replace
+from jorex import ChargeExchangeFeedback, advance
+
+feedback = ChargeExchangeFeedback(momentum, energy)
+physics = replace(config.physics, charge_exchange=feedback)
+updated, solve = advance(state, physics=physics)
+```
+
+Here `config` and `state` describe the plasma and the two arrays already
+contain normalized source coefficients on that mesh. The parallel row
+receives `v * R * jac * momentum`. The shared or ion pressure row receives
+`v * R * jac * (energy - (gamma - 1) * vpar * momentum)`. The implicit
+matrix varies `vpar` while keeping the projected sources fixed. See
+`models/model600/mod_elt_matrix_fft.f90` lines 1748, 1858–1860, 2075–2077,
+3467 and 4328. Supply updated feedback for each new set of particle data.
 
 ## Checks
 
@@ -84,8 +96,9 @@ listed above, compiled with gfortran and contraction disabled. The test
 supplies fixed draws and CCD, zeros the other reactions, and uses unit
 basis, geometry and implicit factors. It compares the signed velocity,
 probability, plasma transfers, projection weights, pressure and matrix
-entry. These are local checks. A coupled kinetic trajectory remains
-unverified.
+entry. Separate tests compare the pressure and momentum rows and implicit
+matrix against direct quadrature, and the host and device steps against
+a zero-feedback control. A coupled kinetic trajectory remains unverified.
 
 Run `python -m pytest tests/test_charge_exchange.py --jorek-src=/path/to/JOREK`
 to also check the upstream `particle_imp_xpoint_600` input. The fluid

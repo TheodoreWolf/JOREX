@@ -118,8 +118,9 @@ of overrides in `_CASES` in the test. Read `values[()].T` from each
 specified field indices under each `{base}_{name}` key.
 
 These comparisons cover fixed-boundary limiter plasmas. The flux profiles
-use the solver's local normalized flux. Private-region remapping, loss of
-the magnetic axis and the X-point-only `T_min` branch in Model 401 require
-diverted-equilibrium handling outside these checks. The ordinary full MHD
+use the [private-region mapping](transport-cutoffs.md) on diverted grids.
+Model 401 uses `T_min` for both numerical coefficients below the X-point
+temperature threshold and sets the implicit slope to zero. These branches
+have analytic checks. Loss of the magnetic axis remains unsupported. The ordinary full MHD
 viscosity limit tests use manufactured point states. Shock capturing and
 alternate viscous tensors are outside this implementation.

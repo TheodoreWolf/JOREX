@@ -119,7 +119,7 @@ def _reduced_batches(state, physics, dt_prev, batch_size):
             bootstrap_table,
             modes=state.modes,
             saddles=saddles,
-            vertex=v_idx if physics.runaways is not None else None,
+            vertex=v_idx if physics.has_projected_fields else None,
         )
         count = min(batch_size, ne - start)
         yield start, a[:count], b[:count]

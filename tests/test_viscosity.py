@@ -16,6 +16,7 @@ from jorex import (
     ParallelFlow,
     ReducedMHD,
     SolverSession,
+    TransportCutoffs,
     TwoTemperature,
     advance,
     load_namelist,
@@ -107,6 +108,21 @@ def test_modular_split_continuation_and_independent_limits():
     np.testing.assert_allclose(
         c.dvisco_dT, np.where((raw < m.t_min) | (raw > m.t_max_visco), 0, -1.5 * c.visco_T / t)
     )
+
+
+def test_401_xpoint_hyperdiffusion_uses_electron_floor():
+    p = ReducedMHD(
+        parallel=ParallelFlow(eta_num_t_dependent=True, visco_num_t_dependent=True),
+        two_temperature=TwoTemperature(),
+        cutoffs=TransportCutoffs(t_min=2.5e-7),
+        eta_num=0.25,
+        visco_num=2.0,
+    )
+    te = jnp.array([1e-7, 2.5e-7, 5e-7])
+    eta, slope, visco = hyper_coefficients(te, 0.5, p)
+    np.testing.assert_allclose(eta, [2.0, 2.0, 0.25])
+    np.testing.assert_allclose(visco, 8 * eta)
+    np.testing.assert_allclose(slope, [0.0, -6.0 / te[1], -0.75 / te[2]])
 
 
 def test_flux_profiles_take_precedence_and_remain_differentiable(tmp_path):

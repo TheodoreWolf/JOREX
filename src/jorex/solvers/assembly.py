@@ -78,8 +78,10 @@ def _layout(state, linear_run, fix_axis_nodes, driven_slots=(), *, open_targets=
         if linear_run:
             raise ValueError("Mach-one targets require an evolving axisymmetric background")
         targets = _target_plan(state, ids, slots)
-        # Magnetic fields and poloidal flow retain their wall constraints.
-        wall_values[targets.rows[targets.active], 4 * state.n_tor :] = 0.0
+        # Release plasma rows only. The diffusive neutral density keeps
+        # its fixed wall value until a recycling condition is supplied.
+        end = width - int(state.neutrals) * state.n_tor
+        wall_values[targets.rows[targets.active], 4 * state.n_tor : end] = 0.0
     if state.full_mhd:
         # A3 fixes all wall derivatives in addition to the field constraints.
         wall = np.unique(state.index[state.boundary != 0])
