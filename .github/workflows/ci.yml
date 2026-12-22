@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_gpu:
+        description: "Run self-hosted GPU validation (scripts/test_gpu.sh --public-steps 1)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-package:
+    name: Lint, format & wheel smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install lint and build tools
+        run: python -m pip install --upgrade pip build ruff
+
+      - name: Lint and format check
+        run: |
+          ruff check src tests tools
+          ruff format --check src tests tools
+
+      - name: Check GPU runner shell syntax
+        run: sh -n scripts/test_gpu.sh scripts/step_gpu.sh
+
+      - name: Build wheel and verify clean install
+        run: |
+          python -m build --wheel
+          python -m venv /tmp/jorex-wheel-smoke
+          /tmp/jorex-wheel-smoke/bin/python -m pip install --upgrade pip
+          /tmp/jorex-wheel-smoke/bin/python -m pip install dist/*.whl
+          /tmp/jorex-wheel-smoke/bin/python -m pip check
+          JAX_PLATFORMS=cpu /tmp/jorex-wheel-smoke/bin/python -c "import jorex; assert jorex.__all__; print(jorex.__file__)"
+
+  cpu-tests:
+    name: Fast CPU tests
+    runs-on: ubuntu-latest
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install JOREX with test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+
+      - name: Run fast CPU test gate
+        run: |
+          python -m pytest -q \
+            tests/test_namelist.py \
+            tests/test_restart.py \
+            tests/test_checkpoint.py \
+            tests/test_output.py \
+            tests/test_solver.py \
+            tests/test_variable_time.py \
+            tests/test_field_lines.py \
+            tests/test_trajectory.py
+
+  jax-gear-parity:
+    name: JAX Gear parity (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    env:
+      JAX_PLATFORMS: cpu
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: pinned-0.12.1
+            jax_spec: "jax==0.12.1"
+          - label: latest
+            jax_spec: "jax>=0.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install JOREX and target JAX
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]"
+          python -m pip install --upgrade "${{ matrix.jax_spec }}"
+          python -m pip check
+          python -c "import jax; print('JAX', jax.__version__, jax.devices())"
+
+      - name: Run Gear step-0 parity check
+        run: python -m pytest -q tests/test_autodiff.py::test_stepper_step0_gear_matches_advance
+
+  gpu-tests:
+    name: Self-hosted GPU validation
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu
+    runs-on: [self-hosted, linux, gpu]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run GPU test suite
+        run: bash scripts/test_gpu.sh --public-steps 1

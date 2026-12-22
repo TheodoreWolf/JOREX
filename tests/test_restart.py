@@ -102,6 +102,47 @@ def test_invalid_restart(restart_file, name, bad):
         load_restart(restart_file)
 
 
+@pytest.mark.parametrize(
+    ("group", "loader"),
+    [
+        ("kinetic_neutrals", "load_kinetic_checkpoint"),
+        ("runaways", "RunawayTracker.from_checkpoint"),
+    ],
+)
+def test_load_restart_guards_particle_checkpoints(restart_file, group, loader):
+    with h5py.File(restart_file, "r+") as f:
+        f.create_group(group)
+    with pytest.raises(ValueError, match=loader):
+        load_restart(restart_file)
+    state = load_restart(restart_file, allow_particles=True)
+    assert state.index_now == 48
+    with pytest.raises(TypeError, match="allow_particles"):
+        load_restart(restart_file, allow_particles=1)
+
+
+@pytest.mark.parametrize("flag", [np.array([b"T"], dtype="S1"), [b"T"], b"T", [b"t"], True])
+def test_load_restart_guards_freeboundary(restart_file, flag):
+    with h5py.File(restart_file, "r+") as f:
+        f["freeboundary"] = flag
+    with pytest.raises(ValueError, match="FreeBoundary.restart"):
+        load_restart(restart_file)
+    state = load_restart(restart_file, allow_freeboundary=True)
+    assert state.index_now == 48
+    with pytest.raises(TypeError, match="allow_freeboundary"):
+        load_restart(restart_file, allow_freeboundary=1)
+
+
+def test_load_restart_allows_fixed_boundary_and_guards_wall_curr(restart_file):
+    with h5py.File(restart_file, "r+") as f:
+        f["freeboundary"] = [b"F"]
+    assert load_restart(restart_file).index_now == 48
+    with h5py.File(restart_file, "r+") as f:
+        f["wall_curr"] = np.zeros(4)
+    with pytest.raises(ValueError, match="FreeBoundary.restart"):
+        load_restart(restart_file)
+    assert load_restart(restart_file, allow_freeboundary=True).index_now == 48
+
+
 def test_field_layout_roles_and_physics_matching():
     from jorex import (
         FieldLayout,

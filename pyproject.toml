@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Fixed-boundary tokamak equilibria and differentiable MHD timesteps for JOREK models 199, 303, 401, 600, 710 and 750"
 license = "LGPL-3.0-or-later AND Apache-2.0"
 license-files = ["COPYING", "COPYING.LESSER", "LICENSES/*"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = ["f90nml>=1.4", "jax>=0.12", "numpy>=2", "h5py>=3.11", "scipy>=1.13"]
 
 [project.optional-dependencies]

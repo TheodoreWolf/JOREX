@@ -155,6 +155,36 @@ def test_crossing_and_loss_deposit_only_live_substeps():
         tracker.track(state, replace(particles, x=particles.x + 10.0), tstep=1e-12 / T_NORM)
 
 
+def test_jit_element_crossing_relocation_callback():
+    from jorex.diagnostics.field_lines import _geometry, _locate
+    from jorex.physics.kinetic_runaways import _drift
+
+    # Host relocation inside jax.pure_callback requires a visible CPU backend
+    # even when the default backend is GPU (e.g. JAX_PLATFORMS=cuda,cpu).
+    assert jax.default_backend() in ("cpu", "gpu")
+    assert jax.devices("cpu")
+
+    state, physics = _rectangle()
+    geometry = _geometry(state)
+    start_rz = np.array([[9.99995, -0.00005]])
+    cell0, uv0 = _locate(geometry, start_rz)
+    target_xyz = jax.numpy.array([[10.00025, 0.0, 0.00025]])
+    pos, cell1, uv1 = jax.device_get(
+        jax.jit(_drift)(jax.device_put(geometry), target_xyz, cell0, uv0)
+    )
+    assert int(cell1[0]) >= 0 and int(cell1[0]) != int(cell0[0])
+    np.testing.assert_allclose(pos[0, :2], [10.00025, 0.00025], atol=1e-14)
+    assert np.all((0.0 <= uv1) & (uv1 <= 1.0))
+
+    # Exercise the same relocation path inside JIT-compiled _subcycle via track.
+    tracker = RunawayTracker(state, physics=physics, tstep_particles=1.0e-12)
+    particles = RunawayParticles([[9.99995, -0.00005, 0.0]], [[3.0e5, 0.0, 3.0e5]], [1.0e13])
+    end, moments, count = tracker.track(state, particles, tstep=4.0e-12 / T_NORM)
+    assert count == 4 and end.active[0]
+    assert end.x[0, 0] > 10.0 and end.x[0, 1] > 0.0
+    assert np.max(np.abs(moments)) > 0.0
+
+
 def test_inputs_and_particle_restart(tmp_path):
     from jorex.core.refinement import bezier_space
 
@@ -181,6 +211,8 @@ def test_inputs_and_particle_restart(tmp_path):
         f["groups/REs/q"][2] = 1
     with pytest.raises(ValueError, match="electron"):
         RunawayParticles.from_jorek(path)
+    with pytest.raises(ValueError, match="runaway checkpoint"):
+        RunawayTracker.from_checkpoint(INITIAL, physics=physics)
 
 
 def test_kinetic_main_three_steps_and_continuation(tmp_path):
@@ -211,6 +243,9 @@ def test_kinetic_main_three_steps_and_continuation(tmp_path):
                 # Restart after the first solve, retaining the initial smoother.
                 path = tmp_path / "combined.h5"
                 tracker.write_checkpoint(path, state, particles)
+                with pytest.raises(ValueError, match="RunawayTracker.from_checkpoint"):
+                    load_restart(path)
+                assert load_restart(path, allow_particles=True).index_now == state.index_now
                 restored, plasma, markers = RunawayTracker.from_checkpoint(path, physics=physics)
                 original = tracker.track(state, particles)
                 replay = restored.track(plasma, markers)

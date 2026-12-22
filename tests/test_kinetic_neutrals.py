@@ -10,6 +10,7 @@ from jorex import (
     Restart,
     TwoTemperature,
     load_namelist,
+    load_restart,
     polar_mesh,
     read_ccd,
     rectangular_mesh,
@@ -192,6 +193,9 @@ def test_crossing_wall_and_inactive_markers(tmp_path):
         )
     path = tmp_path / "loss.h5"
     write_kinetic_checkpoint(path, state, step.particles)
+    with pytest.raises(ValueError, match="load_kinetic_checkpoint"):
+        load_restart(path)
+    assert load_restart(path, allow_particles=True).index_now == state.index_now
     restored, markers = load_kinetic_checkpoint(path)
     assert markers.mass == p.mass
     np.testing.assert_array_equal(markers.active, step.particles.active)

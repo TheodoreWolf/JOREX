@@ -214,8 +214,10 @@ class RunawayTracker:
     @classmethod
     def from_checkpoint(cls, path, *, physics):
         """Return tracker, plasma and particles. Supply the same base fluid physics."""
-        state = load_restart(path)
+        state = load_restart(path, allow_particles=True)
         with h5py.File(path, "r") as file:
+            if "runaways" not in file:
+                raise ValueError("Expected a runaway checkpoint")
             group = file["runaways"]
             attrs = group.attrs
             particles = RunawayParticles(

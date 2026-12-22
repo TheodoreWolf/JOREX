@@ -178,8 +178,26 @@ def _read_refinement(file, nodes):
     return CubicRefinement(bool(axis), tuple(map(tuple, (triples - 1).tolist())))
 
 
+def _flag_enabled(file, name):
+    if name not in file or not isinstance(file[name], h5py.Dataset):
+        return False
+    for item in np.atleast_1d(np.asarray(file[name][()])).ravel():
+        if isinstance(item, (bool, np.bool_)) and bool(item):
+            return True
+        if isinstance(item, (bytes, np.bytes_)) and item.strip().upper() == b"T":
+            return True
+        if isinstance(item, str) and item.strip().upper() == "T":
+            return True
+    return False
+
+
 def load_restart(
-    path: str | Path, *, neutrals: bool | None = None, impurities: bool | None = None
+    path: str | Path,
+    *,
+    neutrals: bool | None = None,
+    impurities: bool | None = None,
+    allow_particles: bool = False,
+    allow_freeboundary: bool = False,
 ) -> Restart:
     """Read a cubic, axisymmetric-geometry restart on the host.
 
@@ -187,8 +205,33 @@ def load_restart(
     pass neutrals=True for a shared T and rhon. The default is Ti and Te.
     Pass impurities=True for any unmarked file containing rhoimp. For
     shared T with both extra fields, pass both switches explicitly.
+
+    Checkpoints with kinetic_neutrals or runaways groups require
+    load_kinetic_checkpoint, RunawayTracker.from_checkpoint, or
+    allow_particles=True. Free-boundary JOREK restarts require
+    FreeBoundary.restart or allow_freeboundary=True.
     """
+    if not isinstance(allow_particles, bool):
+        raise TypeError("allow_particles must be boolean")
+    if not isinstance(allow_freeboundary, bool):
+        raise TypeError("allow_freeboundary must be boolean")
     with h5py.File(path, "r") as file:
+        if not allow_particles:
+            if "kinetic_neutrals" in file:
+                raise ValueError(
+                    "Checkpoint contains kinetic neutral markers; use "
+                    "load_kinetic_checkpoint or pass allow_particles=True"
+                )
+            if "runaways" in file:
+                raise ValueError(
+                    "Checkpoint contains runaway markers; use "
+                    "RunawayTracker.from_checkpoint or pass allow_particles=True"
+                )
+        if not allow_freeboundary and (_flag_enabled(file, "freeboundary") or "wall_curr" in file):
+            raise ValueError(
+                "Restart uses free-boundary vacuum coupling; use FreeBoundary.restart "
+                "or pass allow_freeboundary=True"
+            )
 
         def metadata(name):
             return _read(file, name, integer=True)

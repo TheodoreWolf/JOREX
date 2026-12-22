@@ -242,7 +242,7 @@ class FreeBoundary:
         Use the returned drive for all subsequent steps. The same response,
         geometry and coil order must be supplied as in the original run.
         """
-        plasma = load_restart(path)
+        plasma = load_restart(path, allow_freeboundary=True)
         sr = self.response
         with h5py.File(path, "r") as file:
             for key in ("freeboundary", "resistive_wall"):

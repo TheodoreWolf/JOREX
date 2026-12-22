@@ -122,6 +122,9 @@ def test_restart_current_offset_and_history_checks(tmp_path):
     path = tmp_path / "resume.h5"
     with np.load(DATA / "reference.npz") as ref:
         shifted, state = _resume(path, drive, plasma, ref)
+        with pytest.raises(ValueError, match="FreeBoundary.restart"):
+            load_restart(path)
+        assert load_restart(path, allow_freeboundary=True).index_now == plasma.index_now
         assert state.restart_history
         for key in ("wall_curr", "dwall_curr", "old_dpsibnd_vec"):
             np.testing.assert_array_equal(getattr(state, key), ref["drive_" + key][1])

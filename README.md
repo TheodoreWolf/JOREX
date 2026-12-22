@@ -7,7 +7,7 @@ JOREX runs tokamak simulations in double precision on CPUs and GPUs. It ports th
 
 ## Quick start
 
-Run these commands from the repository root with Python 3.11 or newer. The first JAX compilation can take several minutes. The examples use the included inputs and write new files.
+Run these commands from the repository root with Python 3.12 or newer. The first JAX compilation can take several minutes. The examples use the included inputs and write new files.
 
 ```bash
 python -m pip install -e ".[test]"       # use ".[cuda13,test]" for CUDA 13

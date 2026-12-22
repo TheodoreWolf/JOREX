@@ -472,7 +472,7 @@ def write_kinetic_checkpoint(path, state, particles):
 
 def load_kinetic_checkpoint(path):
     """Return the plasma and neutral markers at a fluid step boundary."""
-    state = load_restart(path)
+    state = load_restart(path, allow_particles=True)
     with h5py.File(path, "r") as file:
         if (
             state.model != 600

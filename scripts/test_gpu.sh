@@ -2,7 +2,7 @@
 # Run from the repository root with a CUDA-enabled environment activated.
 # Pass pytest options after the script name. srun forwards the caller's PATH.
 set -euo pipefail
-export JAX_PLATFORMS=cuda
+export JAX_PLATFORMS=cuda,cpu
 export XLA_FLAGS="${XLA_FLAGS:---xla_gpu_autotune_level=0}"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 srun --partition="${JOREX_PARTITION:-gpu}" --nodes=1 --gpus=1 \
