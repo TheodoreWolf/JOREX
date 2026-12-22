@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -301,6 +302,90 @@ class StepRejected(RuntimeError):
     """All candidate lengths were rejected. No solution update was committed."""
 
 
+class StepperHistory(NamedTuple):
+    """Immutable pytree carry for chaining ``DeviceStepper`` calls.
+
+    Preserves the last accepted timestep length and Gear history flag, the
+    frozen full-MHD initial poloidal flux width, and the current simulation
+    time across successive calls to :meth:`DeviceStepper.step`,
+    :meth:`DeviceStepper.adaptive_step`, :meth:`DeviceStepper.rollout`, and
+    :meth:`DeviceStepper.rollout_until`.
+    """
+
+    previous_dt: float | jax.Array
+    has_previous: bool | jax.Array
+    initial_flux_width: float | jax.Array
+    time: float | jax.Array
+
+
+def _validate_positive_scalar(value, name: str) -> None:
+    if isinstance(value, jax.core.Tracer):
+        return
+    arr = np.asarray(value)
+    if arr.ndim != 0 or arr.dtype == np.bool_ or not np.isfinite(arr) or not (arr > 0):
+        raise ValueError(f"Expected a finite positive {name}")
+
+
+def _validate_dt(value, *, allow_vector: bool = False) -> None:
+    if isinstance(value, jax.core.Tracer):
+        return
+    arr = np.asarray(value)
+    if arr.dtype == np.bool_:
+        raise ValueError("Expected a finite positive timestep")
+    if not allow_vector and arr.ndim != 0:
+        raise ValueError("Expected a scalar timestep")
+    if arr.size == 0 or not np.all(np.isfinite(arr)) or not np.all(arr > 0):
+        raise ValueError("Expected a finite positive timestep")
+
+
+def _resolve_history(
+    stepper: "DeviceStepper",
+    *,
+    history: StepperHistory | None = None,
+    previous_dt: float | jax.Array | None = None,
+    initial_flux_width: float | jax.Array | None = None,
+    time: float | jax.Array | None = None,
+    restart_history: bool = False,
+) -> StepperHistory:
+    """Resolve Gear history, frozen flux width, and time for a stepper call."""
+    if not isinstance(restart_history, bool):
+        raise TypeError("restart_history must be a boolean")
+    if history is not None:
+        if not isinstance(history, StepperHistory):
+            raise TypeError("Expected a StepperHistory")
+        if restart_history:
+            raise ValueError("Pass either history or restart_history=True, not both")
+        if not isinstance(history.has_previous, jax.core.Tracer) and bool(history.has_previous):
+            _validate_positive_scalar(history.previous_dt, "previous_dt")
+        prev_dt = jnp.asarray(history.previous_dt, dtype=jnp.float64)
+        has_prev = jnp.asarray(history.has_previous, dtype=jnp.bool_)
+        width = jnp.asarray(history.initial_flux_width, dtype=jnp.float64)
+        cur_time = jnp.asarray(history.time, dtype=jnp.float64)
+    else:
+        has_prev = jnp.asarray(
+            stepper.initial_index > (1 if restart_history else 0), dtype=jnp.bool_
+        )
+        prev_val = stepper.default_prev_dt if restart_history else stepper.default_dt
+        prev_dt = jnp.asarray(prev_val, dtype=jnp.float64)
+        width = jnp.asarray(stepper.initial_flux_width, dtype=jnp.float64)
+        cur_time = jnp.asarray(getattr(stepper, "initial_time", 0.0), dtype=jnp.float64)
+    if previous_dt is not None:
+        _validate_positive_scalar(previous_dt, "previous_dt")
+        prev_dt = jnp.asarray(previous_dt, dtype=jnp.float64)
+        has_prev = jnp.bool_(True)
+    if initial_flux_width is not None:
+        width = jnp.asarray(initial_flux_width, dtype=jnp.float64)
+    if time is not None:
+        cur_time = jnp.asarray(time, dtype=jnp.float64)
+    return StepperHistory(prev_dt, has_prev, width, cur_time)
+
+
+def _gear_previous_dt(stepper, dt, previous_dt, has_previous, phys):
+    if not stepper._uses_gear(phys):
+        return None
+    return jnp.where(has_previous, previous_dt, dt)
+
+
 def _mesh_structure(state: Restart):
     """Keep the cheap radial ordering only when every element respects it."""
     edges = flux_search(state)
@@ -498,13 +583,18 @@ class DeviceStepper:
         values, deltas = jnp.asarray(values), jnp.asarray(deltas)
         dt = jnp.asarray(dt, dtype=jnp.float64)
         init_width = jnp.asarray(init_width, dtype=jnp.float64)
+        valid_dt = jnp.isfinite(dt) & (dt > 0.0)
+        safe_dt = jnp.where(valid_dt, dt, 1.0)
         if self.layout.full_mhd:
             has_zeta = _is_active(phys.zeta)
             gear = None
             if has_zeta and previous_dt is not None:
                 prev_dt = jnp.asarray(previous_dt, dtype=jnp.float64)
-                zeta_eff = phys.zeta * 2.0 * dt / (dt + prev_dt)
-                gear = GearStep(zeta_eff, prev_dt)
+                valid_prev = jnp.isfinite(prev_dt) & (prev_dt > 0.0)
+                valid_dt = valid_dt & valid_prev
+                safe_prev = jnp.where(valid_prev, prev_dt, safe_dt)
+                zeta_eff = phys.zeta * 2.0 * safe_dt / (safe_dt + safe_prev)
+                gear = GearStep(zeta_eff, safe_prev)
             blocks, rhs, _ve, _ho, _vf, _vg, init_out = _assemble_710_device(
                 values,
                 deltas,
@@ -517,7 +607,7 @@ class DeviceStepper:
                 self.grid,
                 self.y,
                 self.dy,
-                dt,
+                safe_dt,
                 gear,
                 self.block_sched,
                 self.row_sched,
@@ -531,9 +621,16 @@ class DeviceStepper:
                 n_period=self.n_period,
                 modes=self.modes,
             )
-            return blocks, jnp.where(_ve & _ho & _vf & _vg, rhs, jnp.nan), init_out
+            return blocks, jnp.where(_ve & _ho & _vf & _vg & valid_dt, rhs, jnp.nan), init_out
         if isinstance(phys, ReducedMHD):
-            prev_dt = dt if previous_dt is None else jnp.asarray(previous_dt, dtype=jnp.float64)
+            if previous_dt is None:
+                prev_dt = safe_dt
+            else:
+                prev_raw = jnp.asarray(previous_dt, dtype=jnp.float64)
+                valid_prev = jnp.isfinite(prev_raw) & (prev_raw > 0.0)
+                if _is_active(phys.zeta):
+                    valid_dt = valid_dt & valid_prev
+                prev_dt = jnp.where(valid_prev, prev_raw, safe_dt)
             blocks, rhs, _ve, _ho, _vf = _assemble_199_general_device(
                 values,
                 deltas,
@@ -541,7 +638,7 @@ class DeviceStepper:
                 self.vertex,
                 self.size,
                 self.boundary,
-                dt,
+                safe_dt,
                 prev_dt,
                 phys,
                 self.block_sched,
@@ -556,14 +653,14 @@ class DeviceStepper:
                 modes=self.modes,
                 batch_size=self.batch_size,
             )
-            return blocks, jnp.where(_ve & _ho & _vf, rhs, jnp.nan), init_width
+            return blocks, jnp.where(_ve & _ho & _vf & valid_dt, rhs, jnp.nan), init_width
         blocks, rhs, _ve, _ho, _vf = _assemble_199_device(
             values,
             self.x,
             self.vertex,
             self.size,
             self.boundary,
-            dt,
+            safe_dt,
             self.block_sched,
             self.row_sched,
             self.penalties,
@@ -571,7 +668,7 @@ class DeviceStepper:
             n_rows=self.n_rows,
             batch_size=self.batch_size,
         )
-        return blocks, jnp.where(_ve & _ho & _vf, rhs, jnp.nan), init_width
+        return blocks, jnp.where(_ve & _ho & _vf & valid_dt, rhs, jnp.nan), init_width
 
     def _apply_increment(self, values, deltas, increment):
         delta = self._unpack_increment(increment)
@@ -583,16 +680,22 @@ class DeviceStepper:
 
     def _step_with_width(self, values, deltas, dt, previous_dt, init_width, phys=None, time=None):
         phys = self._resolve_physics(phys)
+        dt_arr = jnp.asarray(dt, dtype=jnp.float64)
+        valid_dt = jnp.isfinite(dt_arr) & (dt_arr > 0.0)
+        if self._uses_gear(phys) and previous_dt is not None:
+            prev_arr = jnp.asarray(previous_dt, dtype=jnp.float64)
+            valid_dt = valid_dt & jnp.isfinite(prev_arr) & (prev_arr > 0.0)
         blocks, rhs, init_out = self._assemble_step(
-            values, deltas, dt, previous_dt, init_width, phys
+            values, deltas, dt_arr, previous_dt, init_width, phys
         )
         if self.boundary_load is not None:
             rhs = self.boundary_load.apply(
-                rhs, values, self.initial_time if time is None else time, dt
+                rhs, values, self.initial_time if time is None else time, dt_arr
             )
+            rhs = jnp.where(valid_dt, rhs, jnp.nan)
         if self.newton is not None:
             increment, _ = solve_newton_device(
-                self, values, deltas, dt, previous_dt, init_out, phys, blocks, rhs
+                self, values, deltas, dt_arr, previous_dt, init_out, phys, blocks, rhs
             )
         else:
             increment = solve_linear_device(
@@ -613,7 +716,11 @@ class DeviceStepper:
                 transpose_rtol=self.transpose_rtol,
             )
         next_values, delta = self._apply_increment(values, deltas, increment)
-        return next_values, delta, init_out
+        return (
+            jnp.where(valid_dt, next_values, jnp.nan),
+            jnp.where(valid_dt, delta, jnp.nan),
+            jnp.where(valid_dt, init_out, jnp.nan),
+        )
 
     def _empty_factors(self):
         dummy = jax.ShapeDtypeStruct(
@@ -636,6 +743,10 @@ class DeviceStepper:
     def _uses_gear(self, phys) -> bool:
         return phys is not None and _is_active(phys.zeta)
 
+    def initial_history(self, *, restart_history: bool = False) -> StepperHistory:
+        """Initial Gear, flux-width, and time carry matching the prepared restart."""
+        return _resolve_history(self, restart_history=restart_history)
+
     def step(
         self,
         values: jax.Array,
@@ -646,15 +757,47 @@ class DeviceStepper:
         time: float | jax.Array | None = None,
         initial_flux_width: float | jax.Array | None = None,
         physics: FullMHD | ReducedMHD | None = None,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Advance one implicit timestep. For successive driven steps pass
-        the current absolute time, which defaults to the restart time.
+        restart_history: bool = False,
+        history: StepperHistory | None = None,
+        return_history: bool = False,
+    ):
+        """Advance one implicit timestep.
+
+        When ``previous_dt`` and ``history`` are omitted, Gear history matches
+        :func:`jorex.stepping.timestep.advance`: nonzero restarts use
+        ``default_dt`` (or ``default_prev_dt`` when ``restart_history=True``
+        with ``initial_index > 1``), while step 0 uses ``dt``. Pass
+        ``return_history=True`` and feed the returned :class:`StepperHistory`
+        into subsequent calls to chain steps without losing Gear history, the
+        frozen full-MHD initial flux width, or simulation time.
         """
-        dt_val = self.default_dt if dt is None else dt
-        init_w = self.initial_flux_width if initial_flux_width is None else initial_flux_width
-        next_values, next_deltas, _ = self._step_with_width(
-            values, deltas, dt_val, previous_dt, init_w, physics, time
+        phys = self._resolve_physics(physics)
+        dt_raw = self.default_dt if dt is None else dt
+        _validate_dt(dt_raw, allow_vector=False)
+        dt_val = jnp.asarray(dt_raw, dtype=jnp.float64)
+        hist = _resolve_history(
+            self,
+            history=history,
+            previous_dt=previous_dt,
+            initial_flux_width=initial_flux_width,
+            time=time,
+            restart_history=restart_history,
         )
+        use_prev = _gear_previous_dt(self, dt_val, hist.previous_dt, hist.has_previous, phys)
+        next_values, next_deltas, init_out = self._step_with_width(
+            values, deltas, dt_val, use_prev, hist.initial_flux_width, phys, hist.time
+        )
+        if return_history:
+            valid_dt = jnp.isfinite(dt_val) & (dt_val > 0.0)
+            if use_prev is not None:
+                valid_dt = valid_dt & jnp.isfinite(use_prev) & (use_prev > 0.0)
+            next_history = StepperHistory(
+                previous_dt=jnp.where(valid_dt, dt_val, jnp.nan),
+                has_previous=hist.has_previous | valid_dt,
+                initial_flux_width=init_out,
+                time=jnp.where(valid_dt, hist.time + dt_val, jnp.nan),
+            )
+            return next_values, next_deltas, next_history
         return next_values, next_deltas
 
     def adaptive_step(
@@ -670,35 +813,54 @@ class DeviceStepper:
         time: float | jax.Array | None = None,
         initial_flux_width: float | jax.Array | None = None,
         physics: FullMHD | ReducedMHD | None = None,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        restart_history: bool = False,
+        history: StepperHistory | None = None,
+        return_history: bool = False,
+    ):
         """Advance by one step with differentiable dt backoff via ``whilei_loop``.
 
         Retries with ``dt * backoff**attempt`` up to ``max_retries`` times when
         GMRES fails to converge or (if ``require_positive=True``) density or
         temperature becomes non-positive at any Gauss-point plane sample. Only
-        the winning attempt enters the derivative graph.
+        the winning attempt enters the derivative graph. Every retry evaluates
+        Gear rescaling from the same accepted ``previous_dt`` (resolved from
+        ``history``, ``previous_dt``, or the prepared restart).
 
-        Returns ``(next_values, next_deltas, dt_used, attempts, converged)``.
+        Returns ``(next_values, next_deltas, dt_used, attempts, converged)``,
+        plus the updated :class:`StepperHistory` when ``return_history=True``.
         """
         control = AdaptiveTime(max_retries, backoff, require_positive=require_positive)
         phys = self._resolve_physics(physics)
-        length = jnp.asarray(self.default_dt if dt is None else dt, dtype=jnp.float64)
-        width = jnp.asarray(
-            self.initial_flux_width if initial_flux_width is None else initial_flux_width,
-            dtype=jnp.float64,
+        dt_raw = self.default_dt if dt is None else dt
+        _validate_dt(dt_raw, allow_vector=False)
+        length = jnp.asarray(dt_raw, dtype=jnp.float64)
+        hist = _resolve_history(
+            self,
+            history=history,
+            previous_dt=previous_dt,
+            initial_flux_width=initial_flux_width,
+            time=time,
+            restart_history=restart_history,
         )
-        previous = length if previous_dt is None else jnp.asarray(previous_dt, dtype=jnp.float64)
-        v, d, _, used, ok, attempts = self._retry(
+        v, d, w, used, ok, attempts = self._retry(
             values,
             deltas,
             length,
-            previous,
-            jnp.bool_(previous_dt is not None),
-            width,
+            hist.previous_dt,
+            hist.has_previous,
+            hist.initial_flux_width,
             phys,
             control,
-            self.initial_time if time is None else time,
+            hist.time,
         )
+        if return_history:
+            next_history = StepperHistory(
+                previous_dt=jnp.where(ok, used, hist.previous_dt),
+                has_previous=hist.has_previous | ok,
+                initial_flux_width=w,
+                time=jnp.where(ok, hist.time + used, hist.time),
+            )
+            return v, d, used, attempts, ok, next_history
         return v, d, used, attempts, ok
 
     def _retry(self, values, deltas, dt, previous, has_previous, width, phys, control, time):
@@ -710,7 +872,7 @@ class DeviceStepper:
 
         def trial(i, stats, vals, dlts, requested, prev, has_prev, init_width, parameters, start):
             length = requested * jnp.asarray(control.backoff, dtype=jnp.float64) ** i
-            use_prev = jnp.where(has_prev, prev, length) if self._uses_gear(parameters) else None
+            use_prev = _gear_previous_dt(self, length, prev, has_prev, parameters)
             v, d, w = self._step_with_width(
                 vals, dlts, length, use_prev, init_width, parameters, start
             )
@@ -759,17 +921,23 @@ class DeviceStepper:
         steps: int,
         dt: float | jax.Array | None = None,
         t0: float | jax.Array | None = None,
+        previous_dt: float | jax.Array | None = None,
+        initial_flux_width: float | jax.Array | None = None,
         restart_history: bool = False,
+        history: StepperHistory | None = None,
         checkpoint: bool = False,
         physics: FullMHD | ReducedMHD | None = None,
         iter_precon: int | None = None,
         return_stats: bool = False,
+        return_history: bool = False,
     ):
         """Advance a fixed number of timesteps via ``jax.lax.scan``.
 
         Pass a scalar dt or a vector of one length per step, e.g.
         ``dt=config.timesteps`` for a namelist. Set ``restart_history=True``
-        on a fresh JOREK restart to reconstruct the previous Gear step.
+        on a fresh JOREK restart to reconstruct the previous Gear step, or pass
+        a :class:`StepperHistory` (or explicit ``previous_dt``,
+        ``initial_flux_width``, and ``t0``) to chain rollouts on one stepper.
         Set ``iter_precon`` (here or in :func:`prepare_stepper`) to reuse radial
         preconditioner LU factors across steps using JOREK's two-step GMRES
         iteration rule while keeping reverse-mode AD exact.
@@ -782,45 +950,70 @@ class DeviceStepper:
             reuse_limit = None
         if reuse_limit is not None and reuse_limit < 0:
             raise ValueError("iter_precon must be nonnegative")
-        dt_val = jnp.asarray(self.default_dt if dt is None else dt, dtype=jnp.float64)
+        dt_raw = self.default_dt if dt is None else dt
+        dt_val = jnp.asarray(dt_raw, dtype=jnp.float64)
         if dt_val.ndim == 0:
             schedule = jnp.broadcast_to(dt_val, (steps,))
         elif dt_val.shape == (steps,):
             schedule = dt_val
         else:
             raise ValueError("dt must be scalar or contain one length per step")
+        _validate_dt(dt_raw, allow_vector=True)
+        hist = _resolve_history(
+            self,
+            history=history,
+            previous_dt=previous_dt,
+            initial_flux_width=initial_flux_width,
+            time=t0,
+            restart_history=restart_history,
+        )
         times = None
         if self.boundary_load is not None:
-            t = jnp.asarray(self.initial_time if t0 is None else t0, dtype=jnp.float64)
+            t = hist.time
             times = t + jnp.concatenate((jnp.zeros(1, dtype=t.dtype), jnp.cumsum(schedule[:-1])))
-        uses_gear = self._uses_gear(phys)
-        has_prev_init = jnp.bool_(self.initial_index > (1 if restart_history else 0))
-        previous = self.default_prev_dt if restart_history else self.default_dt
-        prev_dt_init = jnp.asarray(previous, dtype=jnp.float64)
-        init_w = jnp.asarray(self.initial_flux_width, dtype=jnp.float64)
 
         if reuse_limit is None and not return_stats:
 
             def body(carry, timing):
-                dt_val, time = timing
+                step_dt, time = timing
                 vals, dlts, prev_dt, has_prev, width = carry
-                use_prev = jnp.where(has_prev, prev_dt, dt_val) if uses_gear else None
+                use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, phys)
                 nxt_v, nxt_d, nxt_w = self._step_with_width(
-                    vals, dlts, dt_val, use_prev, width, phys, time
+                    vals, dlts, step_dt, use_prev, width, phys, time
                 )
-                return (nxt_v, nxt_d, dt_val, jnp.bool_(True), nxt_w), nxt_v
+                valid_step = jnp.isfinite(step_dt) & (step_dt > 0.0)
+                if use_prev is not None:
+                    valid_step = valid_step & jnp.isfinite(use_prev) & (use_prev > 0.0)
+                return (
+                    nxt_v,
+                    nxt_d,
+                    jnp.where(valid_step, step_dt, jnp.nan),
+                    has_prev | valid_step,
+                    nxt_w,
+                ), nxt_v
 
             step_fn = jax.checkpoint(body) if checkpoint else body
-            (final_v, final_d, _, _, _), history = jax.lax.scan(
-                step_fn, (values, deltas, prev_dt_init, has_prev_init, init_w), (schedule, times)
+            (final_v, final_d, final_prev, final_has_prev, final_w), traj = jax.lax.scan(
+                step_fn,
+                (values, deltas, hist.previous_dt, hist.has_previous, hist.initial_flux_width),
+                (schedule, times),
             )
-            return final_v, final_d, history
+            if return_history:
+                all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0))
+                final_history = StepperHistory(
+                    previous_dt=final_prev,
+                    has_previous=final_has_prev,
+                    initial_flux_width=final_w,
+                    time=jnp.where(all_valid, hist.time + jnp.sum(schedule), jnp.nan),
+                )
+                return final_v, final_d, traj, final_history
+            return final_v, final_d, traj
 
         init_factors = self._empty_factors()
         init_last = jnp.int32(0 if reuse_limit is None else reuse_limit)
 
         def body_reuse(carry, timing):
-            dt_val, time = timing
+            step_dt, time = timing
             (
                 vals,
                 dlts,
@@ -834,20 +1027,28 @@ class DeviceStepper:
                 steps_since,
                 last_dt,
             ) = carry
-            use_prev = jnp.where(has_prev, prev_dt, dt_val) if uses_gear else None
-            blocks, rhs, nxt_w = self._assemble_step(vals, dlts, dt_val, use_prev, width, phys)
+            use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, phys)
+            valid_step = jnp.isfinite(step_dt) & (step_dt > 0.0)
+            if use_prev is not None:
+                valid_step = valid_step & jnp.isfinite(use_prev) & (use_prev > 0.0)
+            blocks, rhs, nxt_w = self._assemble_step(vals, dlts, step_dt, use_prev, width, phys)
             if self.boundary_load is not None:
-                rhs = self.boundary_load.apply(rhs, vals, time, dt_val)
+                rhs = self.boundary_load.apply(rhs, vals, time, step_dt)
+                rhs = jnp.where(valid_step, rhs, jnp.nan)
             if reuse_limit is None:
                 can_reuse = jnp.bool_(False)
             else:
-                can_reuse = (dt_val == last_dt) & should_reuse_factors(
-                    has_factors,
-                    last_iters,
-                    prev_iters,
-                    reuse_limit,
-                    steps_since,
-                    self.max_steps_no_update,
+                can_reuse = (
+                    valid_step
+                    & (step_dt == last_dt)
+                    & should_reuse_factors(
+                        has_factors,
+                        last_iters,
+                        prev_iters,
+                        reuse_limit,
+                        steps_since,
+                        self.max_steps_no_update,
+                    )
                 )
             blocks_c = jax.lax.stop_gradient(blocks)
             # Skip the refresh unless some trajectory needs one. It then
@@ -871,7 +1072,7 @@ class DeviceStepper:
             )
             if self.newton is not None:
                 increment, outer = solve_newton_device(
-                    self, vals, dlts, dt_val, use_prev, nxt_w, phys, blocks, rhs, cur_factors
+                    self, vals, dlts, step_dt, use_prev, nxt_w, phys, blocks, rhs, cur_factors
                 )
                 iters, predictor_iters, status = outer[:3].astype(jnp.int32)
             else:
@@ -895,20 +1096,24 @@ class DeviceStepper:
                 )
                 predictor_iters = iters
                 outer = None
+            status = jnp.where(valid_step, status, jnp.where(status == 0, jnp.int32(1), status))
             nxt_v, nxt_d = self._apply_increment(vals, dlts, increment)
+            nxt_v = jnp.where(valid_step, nxt_v, jnp.nan)
+            nxt_d = jnp.where(valid_step, nxt_d, jnp.nan)
+            nxt_w = jnp.where(valid_step, nxt_w, jnp.nan)
             nxt_steps_since = jnp.where(can_reuse, steps_since + jnp.int32(1), jnp.int32(0))
             next_carry = (
                 nxt_v,
                 nxt_d,
-                dt_val,
-                jnp.bool_(True),
+                jnp.where(valid_step, step_dt, jnp.nan),
+                has_prev | valid_step,
                 nxt_w,
-                jnp.bool_(True),
+                valid_step,
                 cur_factors,
                 predictor_iters,
                 last_iters,
                 nxt_steps_since,
-                dt_val,
+                step_dt,
             )
             return next_carry, (nxt_v, iters, ~can_reuse, status, outer)
 
@@ -916,9 +1121,9 @@ class DeviceStepper:
         init_carry = (
             values,
             deltas,
-            prev_dt_init,
-            has_prev_init,
-            init_w,
+            hist.previous_dt,
+            hist.has_previous,
+            hist.initial_flux_width,
             jnp.bool_(False),
             init_factors,
             init_last,
@@ -926,22 +1131,33 @@ class DeviceStepper:
             jnp.int32(0),
             schedule[0],
         )
-        final_carry, (history, iters_hist, refreshed_hist, status_hist, outer_hist) = jax.lax.scan(
+        final_carry, (traj, iters_hist, refreshed_hist, status_hist, outer_hist) = jax.lax.scan(
             step_fn, init_carry, (schedule, times)
         )
-        final_v, final_d = final_carry[0], final_carry[1]
+        final_v, final_d, final_prev, final_has_prev, final_w = final_carry[:5]
+        all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0))
+        final_history = StepperHistory(
+            previous_dt=final_prev,
+            has_previous=final_has_prev,
+            initial_flux_width=final_w,
+            time=jnp.where(all_valid, hist.time + jnp.sum(schedule), jnp.nan),
+        )
+        result = (final_v, final_d, traj)
         if return_stats:
             stats = {
                 "iterations": iters_hist,
                 "refreshed": refreshed_hist,
                 "factorizations": jnp.sum(refreshed_hist.astype(jnp.int32)),
                 "status": status_hist,
+                "history": final_history,
             }
             if outer_hist is not None:
                 stats["newton_iterations"] = outer_hist[:, 3].astype(jnp.int32)
                 stats["newton_relative_residual"] = outer_hist[:, 4]
-            return final_v, final_d, history, stats
-        return final_v, final_d, history
+            result = (*result, stats)
+        if return_history:
+            result = (*result, final_history)
+        return result
 
     def rollout_until(
         self,
@@ -956,31 +1172,44 @@ class DeviceStepper:
         implementation: str = "while_loop",
         physics: FullMHD | ReducedMHD | None = None,
         adaptive: AdaptiveTime | None = None,
+        previous_dt: float | jax.Array | None = None,
+        initial_flux_width: float | jax.Array | None = None,
         restart_history: bool = False,
+        history: StepperHistory | None = None,
         return_stats: bool = False,
+        return_history: bool = False,
     ):
         """Advance to t_end or an earlier stopping condition with bounded AD.
 
-        The requested dt is an upper bound. With an AdaptiveTime policy each
-        accepted step can grow back toward that bound. A failed attempt never
-        advances time or Gear history. On exhausted retries the last accepted
-        state and time are returned. Set return_stats for the attempts, accepted
-        lengths and success flags. Only the first count entries in the state
-        history correspond to accepted steps.
+        ``t0`` defaults to ``history.time`` when ``history`` is given and
+        otherwise to ``self.initial_time``. The requested ``dt`` is an upper
+        bound. With an :class:`AdaptiveTime` policy each accepted step can grow
+        back toward that bound. A failed attempt never advances time or Gear
+        history. On exhausted retries the last accepted state and time are
+        returned. Set ``return_stats`` for the attempts, accepted lengths,
+        success flags, and final :class:`StepperHistory`. Set
+        ``return_history=True`` to also return the final :class:`StepperHistory`
+        for chaining. Only the first count entries in the state history
+        correspond to accepted steps.
         """
         if adaptive is not None and not isinstance(adaptive, AdaptiveTime):
             raise TypeError("Expected an AdaptiveTime policy")
         phys = self._resolve_physics(physics)
-        ceiling = jnp.asarray(self.default_dt if dt is None else dt, dtype=jnp.float64)
+        dt_raw = self.default_dt if dt is None else dt
+        ceiling = jnp.asarray(dt_raw, dtype=jnp.float64)
         if ceiling.ndim:
             raise ValueError("rollout_until requires a scalar dt")
-        if t0 is None:
-            t0 = self.initial_time if self.boundary_load is not None else 0.0
-        start = jnp.asarray(t0, dtype=jnp.float64)
+        _validate_dt(dt_raw, allow_vector=False)
+        hist = _resolve_history(
+            self,
+            history=history,
+            previous_dt=previous_dt,
+            initial_flux_width=initial_flux_width,
+            time=t0,
+            restart_history=restart_history,
+        )
+        start = hist.time
         end = jnp.asarray(t_end, dtype=jnp.float64)
-        has_prev_init = jnp.bool_(self.initial_index > (1 if restart_history else 0))
-        prev_dt = self.default_prev_dt if restart_history else self.default_dt
-        init_w = jnp.asarray(self.initial_flux_width, dtype=jnp.float64)
 
         def cond(carry):
             vals, dlts, t, _, _, _, _, success, _ = carry
@@ -991,19 +1220,27 @@ class DeviceStepper:
 
         def body(carry):
             vals, dlts, t, previous, has_prev, width, proposal, _, _ = carry
+            valid_proposal = jnp.isfinite(proposal) & (proposal > 0.0)
             remaining = end - t
-            is_last = remaining <= proposal * (1.0 + 1e-12)
+            is_last = valid_proposal & (remaining <= proposal * (1.0 + 1e-12))
             length = jnp.where(is_last, remaining, proposal)
             if adaptive is None:
-                use_prev = jnp.where(has_prev, previous, length) if self._uses_gear(phys) else None
+                use_prev = _gear_previous_dt(self, length, previous, has_prev, phys)
                 v, d, w = self._step_with_width(vals, dlts, length, use_prev, width, phys, t)
                 used, attempts = length, jnp.int32(1)
-                ok = jnp.all(jnp.isfinite(v)) & jnp.all(jnp.isfinite(d))
+                ok = (
+                    valid_proposal
+                    & jnp.isfinite(length)
+                    & (length > 0.0)
+                    & jnp.all(jnp.isfinite(v))
+                    & jnp.all(jnp.isfinite(d))
+                )
                 next_length = ceiling
             else:
                 v, d, w, used, ok, attempts = self._retry(
                     vals, dlts, length, previous, has_prev, width, phys, adaptive, t
                 )
+                ok = ok & valid_proposal
                 next_length = jnp.minimum(ceiling, adaptive.growth * used)
             ok = ok & (t + used > t)
             # A failed final proposal can back off to a non-final step.
@@ -1024,28 +1261,37 @@ class DeviceStepper:
             values,
             deltas,
             start,
-            jnp.float64(prev_dt),
-            has_prev_init,
-            init_w,
+            hist.previous_dt,
+            hist.has_previous,
+            hist.initial_flux_width,
             ceiling,
             jnp.bool_(True),
             jnp.int32(0),
         )
-        final, count, history = while_loop_bounded(
+        final, count, traj = while_loop_bounded(
             cond, body, initial, max_steps=max_steps, implementation=implementation
         )
-        v, d, t, _, _, _, _, success, _ = final
+        v, d, t, final_prev, final_has_prev, final_w, _, success, _ = final
         accepted = count - (~success).astype(count.dtype)
-        result = (v, d, t, accepted, history[0])
+        final_history = StepperHistory(
+            previous_dt=final_prev,
+            has_previous=final_has_prev,
+            initial_flux_width=final_w,
+            time=t,
+        )
+        result = (v, d, t, accepted, traj[0])
         if return_stats:
             stats = {
-                "attempts": history[8],
-                "accepted": history[7],
-                "tsteps": jnp.where(history[7], history[3], 0.0),
+                "attempts": traj[8],
+                "accepted": traj[7],
+                "tsteps": jnp.where(traj[7], traj[3], 0.0),
                 "converged": success,
                 "reached_end": t == end,
+                "history": final_history,
             }
-            return (*result, stats)
+            result = (*result, stats)
+        if return_history:
+            result = (*result, final_history)
         return result
 
 

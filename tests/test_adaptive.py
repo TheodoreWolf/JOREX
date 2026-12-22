@@ -26,10 +26,14 @@ class _RetryProblem:
     """A scalar solve which fails for dt > 1 and grows its acceptance region."""
 
     initial_index = 0
+    initial_time = 0.0
     boundary_load = None
     initial_flux_width = 0.0
     default_dt = 2.0
     default_prev_dt = 2.0
+    step = DeviceStepper.step
+    adaptive_step = DeviceStepper.adaptive_step
+    rollout = DeviceStepper.rollout
     rollout_until = DeviceStepper.rollout_until
     _retry = DeviceStepper._retry
 
@@ -192,3 +196,141 @@ def test_driven_retries_use_the_last_accepted_time():
     assert v == (t**2 - 14**2) / 2.0
     np.testing.assert_allclose(history[:3], [14.5, 26.03125, 38.125])
     np.testing.assert_array_equal(stats["attempts"][:3], [2, 2, 1])
+
+
+def test_rollout_until_defaults_t0_to_initial_time_and_chains_history():
+    class RestartedProblem(_RetryProblem):
+        initial_index = 5
+        initial_time = 10.0
+        default_dt = 3.0
+        default_prev_dt = 2.5
+
+        def _step_with_width(self, values, deltas, dt, previous, width, physics, time):
+            ok = (dt > 0) & jnp.isfinite(dt) & (dt <= 1.0)
+            return (
+                jnp.where(ok, values + dt, jnp.nan),
+                jnp.where(ok, previous, jnp.nan),
+                jnp.where(ok, jnp.where(width > 0, width, 4.5), jnp.nan),
+            )
+
+    stepper = RestartedProblem()
+    # Without boundary_load or explicit t0, rollout_until still starts at initial_time.
+    v1, d1, t1, n1, _, stats1 = jax.jit(
+        lambda: stepper.rollout_until(
+            jnp.float64(0.0),
+            jnp.float64(0.0),
+            t_end=11.0,
+            dt=2.0,
+            max_steps=4,
+            adaptive=AdaptiveTime(max_retries=2, require_positive=False),
+            return_stats=True,
+        )
+    )()
+    assert int(n1) == 1 and float(t1) == 11.0 and float(v1) == 1.0
+    # Trial 0 (dt=2) failed, trial 1 (dt=1) succeeded using saved default_dt=3.0.
+    assert float(d1) == 3.0
+    h1 = stats1["history"]
+    assert bool(h1.has_previous)
+    assert float(h1.previous_dt) == 1.0
+    assert float(h1.initial_flux_width) == 4.5
+    assert float(h1.time) == 11.0
+
+    # Chaining adaptive_step and rollout_until preserves previous_dt, width, and time.
+    v2, d2, used2, att2, ok2, h2 = jax.jit(
+        lambda v, d, h: stepper.adaptive_step(
+            v,
+            d,
+            2.0,
+            max_retries=2,
+            require_positive=False,
+            history=h,
+            return_history=True,
+        )
+    )(v1, d1, h1)
+    assert bool(ok2) and int(att2) == 2 and float(used2) == 1.0
+    assert float(v2) == 2.0 and float(d2) == 1.0
+    assert float(h2.previous_dt) == 1.0 and float(h2.time) == 12.0
+
+    v3, d3, t3, n3, _, h3 = jax.jit(
+        lambda v, d, h: stepper.rollout_until(
+            v,
+            d,
+            t_end=12.5,
+            dt=0.5,
+            max_steps=4,
+            history=h,
+            return_history=True,
+        )
+    )(v2, d2, h2)
+    assert int(n3) == 1 and float(t3) == 12.5 and float(v3) == 2.5 and float(d3) == 1.0
+    assert float(h3.previous_dt) == 0.5 and float(h3.time) == 12.5
+
+    # Failed adaptive_step keeps the previous StepperHistory intact.
+    vf, df, usedf, _, okf, hf = jax.jit(
+        lambda v, d, h: stepper.adaptive_step(
+            v,
+            d,
+            2.0,
+            max_retries=0,
+            require_positive=False,
+            history=h,
+            return_history=True,
+        )
+    )(v3, d3, h3)
+    assert not bool(okf) and float(usedf) == 0.0
+    assert float(vf) == float(v3) and float(df) == float(d3)
+    assert float(hf.previous_dt) == float(h3.previous_dt) and float(hf.time) == float(h3.time)
+
+
+def test_stepper_rejects_nonpositive_and_nonfinite_dt():
+    from jorex.models.model199 import ReducedMHD
+    from jorex.stepping.timestep import prepare_stepper
+
+    state = load_restart(DATA / "tear_begin.h5")
+    stepper = prepare_stepper(state, physics=ReducedMHD.tearing(theta=1.0, zeta=0.5), batch_size=32)
+    v0, d0 = jnp.asarray(state.values), jnp.asarray(state.deltas)
+
+    bad_values = (0.0, -125.0, float("nan"), float("inf"))
+    # Concrete invalid dt raises ValueError immediately across stepper entry points.
+    for bad_dt in bad_values:
+        with pytest.raises(ValueError, match="positive timestep"):
+            stepper.step(v0, d0, bad_dt)
+        with pytest.raises(ValueError, match="positive timestep"):
+            stepper.adaptive_step(v0, d0, bad_dt)
+        with pytest.raises(ValueError, match="positive timestep"):
+            stepper.rollout(v0, d0, steps=1, dt=bad_dt)
+        with pytest.raises(ValueError, match="positive timestep"):
+            stepper.rollout_until(v0, d0, t_end=state.t_now + 100.0, dt=bad_dt, max_steps=2)
+    with pytest.raises(ValueError, match="positive timestep"):
+        stepper.rollout(v0, d0, steps=2, dt=np.array([100.0, -5.0]))
+    with pytest.raises(ValueError, match="positive previous_dt"):
+        stepper.step(v0, d0, 100.0, previous_dt=-10.0)
+
+    # Compile each entry point once and verify traced invalid dt cannot silently succeed.
+    jit_step = jax.jit(stepper.step)
+    jit_rollout = jax.jit(lambda v, d, dt: stepper.rollout(v, d, steps=1, dt=dt, return_stats=True))
+    jit_adaptive = jax.jit(lambda v, d, dt: stepper.adaptive_step(v, d, dt, max_retries=1))
+    jit_until = jax.jit(
+        lambda v, d, dt: stepper.rollout_until(
+            v, d, t_end=state.t_now + 100.0, dt=dt, max_steps=2, return_stats=True
+        )
+    )
+
+    for bad_dt in bad_values:
+        dt_arg = jnp.float64(bad_dt)
+        sv, sd = jit_step(v0, d0, dt_arg)
+        assert bool(jnp.all(jnp.isnan(sv))) and bool(jnp.all(jnp.isnan(sd)))
+
+        rv, rd, _, stats = jit_rollout(v0, d0, dt_arg)
+        assert int(stats["status"][0]) != 0
+        assert bool(jnp.all(jnp.isnan(rv))) and bool(jnp.all(jnp.isnan(rd)))
+
+        av, ad, used, _, ok = jit_adaptive(v0, d0, dt_arg)
+        assert not bool(ok) and float(used) == 0.0
+        np.testing.assert_array_equal(np.asarray(av), state.values)
+        np.testing.assert_array_equal(np.asarray(ad), state.deltas)
+
+        uv, ud, ut, un, _, ustats = jit_until(v0, d0, dt_arg)
+        assert not bool(ustats["converged"]) and int(un) == 0 and float(ut) == state.t_now
+        np.testing.assert_array_equal(np.asarray(uv), state.values)
+        np.testing.assert_array_equal(np.asarray(ud), state.deltas)

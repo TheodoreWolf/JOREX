@@ -3,14 +3,17 @@
 from dataclasses import replace
 from pathlib import Path
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from jorex.core.restart import load_restart
 from jorex.io.checkpoint import compare_step
+from jorex.models.model199 import ReducedMHD
 from jorex.models.model710 import FullMHD, GearStep
 from jorex.solvers.linear import SolverSession
-from jorex.stepping.timestep import advance
+from jorex.stepping.timestep import advance, prepare_stepper
 
 DATA = Path(__file__).parent / "data"
 
@@ -73,3 +76,67 @@ def test_decimal_gear_restart_against_fortran():
         start, index_now=18, t_now=start.t_now + 0.01, values=start.values + delta, deltas=delta
     )
     print("ramp", compare_step(state, expected, atol=1e-15))
+
+    # DeviceStepper step/adaptive_step with restart_history=True match advance().
+    stepper = prepare_stepper(start, physics=params, batch_size=8)
+    v_step, d_step, h_step = jax.jit(
+        lambda v, d: stepper.step(v, d, restart_history=True, return_history=True)
+    )(jnp.asarray(start.values), jnp.asarray(start.deltas))
+    np.testing.assert_allclose(np.asarray(d_step), delta, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(v_step), expected.values, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(float(h_step.previous_dt), start.tstep, rtol=0, atol=0)
+    np.testing.assert_allclose(float(h_step.time), expected.t_now, rtol=0, atol=1e-15)
+
+
+def test_device_stepper_gear_defaults_and_chaining():
+    start = load_restart(DATA / "kink_begin.h5")
+    assert (start.index_now, start.tstep) == (21, 300.0)
+    params = FullMHD(theta=1.0, zeta=0.5)
+    stepper = prepare_stepper(start, physics=params, batch_size=8)
+    with np.load(DATA / "variable_steps.npz") as oracle:
+        gear22 = oracle["gear22"]
+        gear23 = oracle["gear23"]
+
+    v0, d0 = jnp.asarray(start.values), jnp.asarray(start.deltas)
+    # Omitting previous_dt on a nonzero restart uses default_dt == 300.0.
+    v1, d1, h1 = jax.jit(lambda v, d, dt: stepper.step(v, d, dt, return_history=True))(
+        v0, d0, 125.0
+    )
+    np.testing.assert_allclose(np.asarray(d1), gear22, rtol=0, atol=1e-10)
+    assert bool(h1.has_previous)
+    np.testing.assert_allclose(float(h1.previous_dt), 125.0, rtol=0, atol=0)
+    np.testing.assert_allclose(float(h1.time), start.t_now + 125.0, rtol=0, atol=1e-12)
+
+    # adaptive_step uses the same restart previous_dt=300.0 across trials.
+    av1, ad1, used, attempts, ok, ah1 = jax.jit(
+        lambda v, d, dt: stepper.adaptive_step(v, d, dt, max_retries=2, return_history=True)
+    )(v0, d0, 125.0)
+    assert bool(ok) and int(attempts) == 1 and float(used) == 125.0
+    np.testing.assert_allclose(np.asarray(ad1), gear22, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(np.asarray(av1), np.asarray(v1), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(float(ah1.previous_dt), 125.0, rtol=0, atol=0)
+
+    # Chaining step -> rollout via StepperHistory preserves previous_dt=125.0 for step 23.
+    v2, d2, _, h2 = jax.jit(
+        lambda v, d, h: stepper.rollout(v, d, steps=1, dt=250.0, history=h, return_history=True)
+    )(v1, d1, h1)
+    np.testing.assert_allclose(np.asarray(d2), gear23, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(np.asarray(v2), np.asarray(v1) + gear23, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(float(h2.previous_dt), 250.0, rtol=0, atol=0)
+    np.testing.assert_allclose(float(h2.time), start.t_now + 375.0, rtol=0, atol=1e-12)
+
+    # Explicit previous_dt on rollout also matches step 23.
+    _, d2_explicit, _ = jax.jit(
+        lambda v, d: stepper.rollout(v, d, steps=1, dt=250.0, previous_dt=125.0)
+    )(v1, d1)
+    np.testing.assert_allclose(np.asarray(d2_explicit), np.asarray(d2), rtol=0, atol=1e-14)
+
+    # Reduced MHD step() also defaults omitted previous_dt to default_dt on nonzero restarts.
+    red = load_restart(DATA / "tear_begin.h5")
+    assert red.index_now > 0
+    red_phys = ReducedMHD.tearing(theta=1.0, zeta=0.5)
+    red_ref, _ = advance(red, physics=red_phys, tstep=1500.0, batch_size=8, gmres_rtol=1e-11)
+    red_stepper = prepare_stepper(red, physics=red_phys, batch_size=8, gmres_rtol=1e-11)
+    rv, rd = jax.jit(red_stepper.step)(jnp.asarray(red.values), jnp.asarray(red.deltas), 1500.0)
+    np.testing.assert_allclose(np.asarray(rv), red_ref.values, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(rd), red_ref.deltas, rtol=1e-12, atol=1e-13)

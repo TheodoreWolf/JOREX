@@ -649,14 +649,80 @@ def test_stepper_step0_gear_matches_advance():
     values = jnp.asarray(state.values)
     deltas = jnp.asarray(state.deltas)
 
-    fv, fd, _ = jax.jit(lambda v, d: stepper.rollout(v, d, steps=2, dt=dt_new))(values, deltas)
+    # Pass physics as a dynamic JIT argument (matching advance()) for exact parity.
+    fv, fd, _ = jax.jit(lambda v, d, p: stepper.rollout(v, d, steps=2, dt=dt_new, physics=p))(
+        values, deltas, physics
+    )
     np.testing.assert_allclose(np.asarray(fv), ref2.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(fd), ref2.deltas, rtol=1e-12, atol=1e-12)
 
     fv3, fd3, ft3, n3, _ = jax.jit(
-        lambda v, d: stepper.rollout_until(v, d, t0=0.0, t_end=1250.0, dt=dt_new, max_steps=5)
-    )(values, deltas)
+        lambda v, d, p: stepper.rollout_until(
+            v, d, t0=0.0, t_end=1250.0, dt=dt_new, max_steps=5, physics=p
+        )
+    )(values, deltas, physics)
     assert int(n3) == 3
     np.testing.assert_allclose(float(ft3), 1250.0, rtol=0, atol=1e-14)
     np.testing.assert_allclose(np.asarray(fv3), ref3.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(np.asarray(fd3), ref3.deltas, rtol=1e-12, atol=1e-12)
+
+    # Static-closure check: capturing physics statically allows XLA constant folding
+    # of tiny transport coefficients (d_perp=1e-8), which can shift n=0 by ~1e-11
+    # after three steps while still matching within ~1e-9 relative.
+    fv3_static, fd3_static, ft3_static, n3_static, _ = jax.jit(
+        lambda v, d: stepper.rollout_until(v, d, t0=0.0, t_end=1250.0, dt=dt_new, max_steps=5)
+    )(values, deltas)
+    assert int(n3_static) == 3
+    np.testing.assert_allclose(float(ft3_static), 1250.0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(
+        np.asarray(fv3_static)[:, 0], ref3.values[:, 0], rtol=1e-9, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        np.asarray(fd3_static)[:, 0], ref3.deltas[:, 0], rtol=1e-9, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        np.asarray(fv3_static)[:, 1:], ref3.values[:, 1:], rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(fd3_static)[:, 1:], ref3.deltas[:, 1:], rtol=1e-12, atol=1e-12
+    )
+
+    # Stronger-seed Gear parity check so n>0 harmonics sit well above the rounding floor,
+    # and chained step() + rollout() + rollout_until() with StepperHistory matches advance().
+    seeded_vals = state.values.copy()
+    seeded_vals[:, 1:] *= 1e7
+    assert np.max(np.abs(seeded_vals[:, 1:])) > 1e-6
+    seeded = replace(state, values=seeded_vals)
+    sref1, _ = advance(seeded, physics=physics, tstep=dt_new, batch_size=8, gmres_rtol=1e-11)
+    sref2, _ = advance(sref1, physics=physics, tstep=dt_new, batch_size=8, gmres_rtol=1e-11)
+    sref3, _ = advance(sref2, physics=physics, tstep=250.0, batch_size=8, gmres_rtol=1e-11)
+    assert np.linalg.norm(sref3.deltas[:, 1:]) > 1e-7
+
+    s_values = jnp.asarray(seeded.values)
+    s_deltas = jnp.asarray(seeded.deltas)
+    sv1, sd1, h1 = jax.jit(
+        lambda v, d, p: stepper.step(v, d, dt_new, physics=p, return_history=True)
+    )(s_values, s_deltas, physics)
+    assert bool(h1.has_previous)
+    np.testing.assert_allclose(float(h1.previous_dt), dt_new, rtol=0, atol=0)
+    np.testing.assert_allclose(float(h1.initial_flux_width), sref1.initial_flux_width, rtol=1e-14)
+    np.testing.assert_allclose(float(h1.time), dt_new, rtol=0, atol=1e-14)
+
+    sv2, sd2, _, h2 = jax.jit(
+        lambda v, d, h, p: stepper.rollout(
+            v, d, steps=1, dt=dt_new, history=h, physics=p, return_history=True
+        )
+    )(sv1, sd1, h1, physics)
+    sv3, sd3, st3, sn3, _, h3 = jax.jit(
+        lambda v, d, h, p: stepper.rollout_until(
+            v, d, t_end=1250.0, dt=dt_new, max_steps=3, history=h, physics=p, return_history=True
+        )
+    )(sv2, sd2, h2, physics)
+    assert int(sn3) == 1
+    np.testing.assert_allclose(float(st3), 1250.0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(float(h3.previous_dt), 250.0, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(float(h3.initial_flux_width), sref3.initial_flux_width, rtol=1e-14)
+    np.testing.assert_allclose(np.asarray(sv3), sref3.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(sd3), sref3.deltas, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(sv3)[:, 1:], sref3.values[:, 1:], rtol=1e-11, atol=0)
+    np.testing.assert_allclose(np.asarray(sd3)[:, 1:], sref3.deltas[:, 1:], rtol=1e-11, atol=0)
