@@ -15,7 +15,7 @@ and node ordering. A matching node count alone cannot establish correspondence.
 ```python
 from jorex import EquilibriumProfiles, FluxProfile, ReducedMHD, polar_mesh, volume_integrals
 from jorex.io.starwall import read_starwall
-from jorex.setup.free_boundary import CurrentFeedback, initialize_free_boundary
+from jorex.stepping.free_boundary import CurrentFeedback, initialize_free_boundary
 from jorex.stepping.vacuum import FreeBoundary
 
 mesh = polar_mesh(9, 8, 10.0, 0.0, 1.0)

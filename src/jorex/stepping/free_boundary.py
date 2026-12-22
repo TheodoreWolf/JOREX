@@ -11,8 +11,7 @@ from ..core.mesh import CubicMesh, _count
 from ..io.starwall import StarwallResponse
 from ..models.model199 import ReducedMHD
 from ..physics.two_temperature import _MU_ZERO
-from ..stepping.vacuum import FreeBoundary, VacuumState, _interface
-from .initialization import (
+from ..setup.initialization import (
     Equilibrium,
     _check_iteration,
     _Elements,
@@ -21,6 +20,7 @@ from .initialization import (
     initial_state,
     solve_equilibrium,
 )
+from .vacuum import FreeBoundary, VacuumState, _interface
 
 
 @dataclass(frozen=True)

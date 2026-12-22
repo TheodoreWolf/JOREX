@@ -9,7 +9,7 @@ import numpy as np
 
 from ..core.elements import cubic_basis
 from ..core.layout import check_real
-from ..diagnostics.field_lines import _geometry, _locate
+from ..core.sampling import _geometry, _locate
 from .two_temperature import _AMU, _CHARGE, _ELECTRON_MASS, _MU_ZERO
 
 _C = 2.997924580105029e8  # models/constants.f90

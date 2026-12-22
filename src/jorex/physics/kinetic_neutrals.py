@@ -8,7 +8,6 @@ import math
 from dataclasses import InitVar, dataclass, replace
 from numbers import Integral
 
-import h5py
 import jax
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -17,8 +16,7 @@ from scipy.sparse.linalg import splu
 from ..core.elements import gauss4
 from ..core.layout import check_real
 from ..core.ordered_inputs import _basis, _quadrature
-from ..core.restart import load_restart
-from ..diagnostics.field_lines import (
+from ..core.sampling import (
     _angles,
     _cross,
     _geometry,
@@ -27,8 +25,6 @@ from ..diagnostics.field_lines import (
     _sample,
     _validate,
 )
-from ..io.checkpoint import write_checkpoint
-from ..stepping.timestep import advance
 from .charge_exchange import ChargeExchangeFeedback, kinetic_charge_exchange
 from .transport import corr_neg_temp
 from .two_temperature import _AMU, _CHARGE, _MU_ZERO
@@ -425,69 +421,3 @@ def evolve_neutrals(
     updated = replace(particles, position=x, velocity=v, active=active, rng_state=rng)
     feedback = _project(state, rhs, filter_hyper)
     return NeutralStep(updated, feedback, substeps, fluid_dt, exchanges, momentum, energy)
-
-
-def advance_kinetic_neutrals(
-    state,
-    particles,
-    *,
-    physics,
-    ccd,
-    particle_dt=None,
-    tstep=None,
-    uniforms=None,
-    filter_hyper=1e-10,
-    **solve_options,
-):
-    """Return (updated plasma, Solve, NeutralStep) without mutating the inputs."""
-    step = evolve_neutrals(
-        state,
-        particles,
-        physics=physics,
-        ccd=ccd,
-        particle_dt=particle_dt,
-        tstep=tstep,
-        uniforms=uniforms,
-        filter_hyper=filter_hyper,
-    )
-    coupled = replace(physics, charge_exchange=step.feedback)
-    updated, solve = advance(state, physics=coupled, tstep=tstep, **solve_options)
-    return updated, solve, step
-
-
-def write_kinetic_checkpoint(path, state, particles):
-    """Exclusively create a JOREX plasma checkpoint with synchronized markers."""
-    if state.model != 600 or state.neutrals or state.impurities:
-        raise ValueError(
-            "Kinetic checkpoints require Model 600 without fluid neutrals or impurities"
-        )
-    write_checkpoint(path, state)
-    with h5py.File(path, "r+") as file:
-        group = file.create_group("kinetic_neutrals")
-        group.attrs["mass"] = particles.mass
-        group.attrs["rng_state"] = np.uint64(particles.rng_state)
-        for name in ("position", "velocity", "weight", "active"):
-            group[name] = getattr(particles, name)
-
-
-def load_kinetic_checkpoint(path):
-    """Return the plasma and neutral markers at a fluid step boundary."""
-    state = load_restart(path, allow_particles=True)
-    with h5py.File(path, "r") as file:
-        if (
-            state.model != 600
-            or state.neutrals
-            or state.impurities
-            or "kinetic_neutrals" not in file
-        ):
-            raise ValueError("Expected a Model 600 kinetic checkpoint")
-        group = file["kinetic_neutrals"]
-        particles = NeutralParticles(
-            group["position"][:],
-            group["velocity"][:],
-            group["weight"][:],
-            mass=group.attrs["mass"],
-            active=group["active"][:],
-            rng_state=group.attrs["rng_state"],
-        )
-    return state, particles

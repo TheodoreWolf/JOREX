@@ -21,7 +21,7 @@ from jorex import (
 from jorex.io.cariddi import read_cariddi, wall_current_density, wall_dofs
 from jorex.io.checkpoint import write_checkpoint
 from jorex.io.starwall import read_starwall
-from jorex.setup.free_boundary import initialize_free_boundary
+from jorex.stepping.free_boundary import initialize_free_boundary
 from jorex.stepping.vacuum import FreeBoundary, _interface
 
 DATA = Path(__file__).parent / "data/cariddi_199"

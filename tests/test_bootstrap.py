@@ -320,3 +320,37 @@ def test_model750_single_temperature_bootstrap_matches_710(tmp_path):
     mod_drive = np.asarray(rhs_mod_on - rhs_mod_off).reshape(-1, 16, 8)[..., 0]
     assert np.linalg.norm(ref_drive) > 1.0e-10
     assert float(np.sum(mod_drive * ref_drive)) > 0.0
+
+
+def test_cli_bootstrap_model_support(capsys):
+    from jorex.cli import _build_parser, _resolve_run_options
+
+    parser = _build_parser()
+
+    def resolve(state, config, *extra):
+        parsed = parser.parse_args(["dummy.h5", *extra])
+        return _resolve_run_options(parser, parsed, state, config, config.physics, False)[0]
+
+    # Model 600 (single-T) and single-temperature Model 750 accept --bootstrap.
+    folder_303 = DATA / "bootstrap_303"
+    state_600 = replace(load_restart(folder_303 / "initial.h5"), model=600)
+    cfg_600 = load_namelist(folder_303 / "input", state_600)
+    phys_600 = resolve(state_600, cfg_600, "--bootstrap", "sauter")
+    assert phys_600.bootstrap is not None and not phys_600.bootstrap.jorek
+
+    folder_710 = DATA / "bootstrap_710"
+    state_750_single = replace(load_restart(folder_710 / "initial.h5"), model=750)
+    cfg_750_single = load_namelist(folder_710 / "input", state_750_single)
+    phys_750_single = resolve(state_750_single, cfg_750_single, "--bootstrap", "sauter")
+    assert phys_750_single.bootstrap is not None and not phys_750_single.bootstrap.jorek
+
+    # Split-temperature Model 750 is rejected with the updated message.
+    folder_750 = DATA / "exchange_750"
+    state_750_split = load_restart(folder_750 / "initial.h5")
+    cfg_750_split = load_namelist(folder_750 / "input", state_750_split)
+    with pytest.raises(SystemExit):
+        resolve(state_750_split, cfg_750_split, "--bootstrap", "sauter")
+    assert (
+        "--bootstrap requires a Model 303, 401, 600, 710 or single-temperature 750 namelist"
+        in capsys.readouterr().err
+    )

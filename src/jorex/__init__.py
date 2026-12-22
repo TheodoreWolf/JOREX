@@ -36,6 +36,7 @@ from .physics.cutoffs import HeatCutoffs, TransportCutoffs
 from .physics.impurities import BackgroundImpurity
 from .physics.impurity600 import Impurity600
 from .physics.impurity750 import Impurity750
+from .physics.kinetic_neutrals import NeutralParticles, NeutralStep, evolve_neutrals
 from .physics.kinetic_runaways import RunawayParticles
 from .physics.modular import FullTransport, ModularTransport
 from .physics.neutrals import FluidNeutrals, NeutralRates, neutral_rates
@@ -74,8 +75,19 @@ from .solvers.newton import NewtonOptions
 from .solvers.positivity import PositiveBounds, PositivityError, positive_bounds
 from .solvers.radial import ModeFamilies
 from .stepping.loops import while_loop_bounded, whilei_loop
+from .stepping.neutrals import (
+    advance_kinetic_neutrals,
+    load_kinetic_checkpoint,
+    write_kinetic_checkpoint,
+)
 from .stepping.runaways import RunawayStep, RunawayTracker
-from .stepping.stepper import AdaptiveTime, DeviceStepper, StepRejected, prepare_stepper
+from .stepping.stepper import (
+    AdaptiveTime,
+    DeviceStepper,
+    StepperHistory,
+    StepRejected,
+    prepare_stepper,
+)
 from .stepping.timestep import advance, advance_adaptive
 
 __all__ = [
@@ -113,7 +125,9 @@ __all__ = [
     "ModeFamilies",
     "ModularTransport",
     "Neoclassical",
+    "NeutralParticles",
     "NeutralRates",
+    "NeutralStep",
     "NewtonHistory",
     "NewtonOptions",
     "NumericalProfile",
@@ -132,12 +146,14 @@ __all__ = [
     "SolverSession",
     "SpeciesHeat",
     "StepRejected",
+    "StepperHistory",
     "TimeBlock",
     "TrajectoryComparison",
     "TransportCutoffs",
     "TwoTemperature",
     "advance",
     "advance_adaptive",
+    "advance_kinetic_neutrals",
     "bootstrap_surfaces",
     "boundary_nodes",
     "compare_physics",
@@ -145,6 +161,7 @@ __all__ = [
     "compare_trajectory",
     "diverted_equilibrium",
     "electron_ion_exchange",
+    "evolve_neutrals",
     "fixed_boundary_fluxes",
     "flux_aligned_mesh",
     "flux_surfaces",
@@ -152,6 +169,7 @@ __all__ = [
     "initial_state",
     "initialize_from_namelist",
     "kinetic_charge_exchange",
+    "load_kinetic_checkpoint",
     "load_namelist",
     "load_restart",
     "magnetic_comparison",
@@ -178,5 +196,6 @@ __all__ = [
     "whilei_loop",
     "write_checkpoint",
     "write_field_lines",
+    "write_kinetic_checkpoint",
     "write_vtk",
 ]

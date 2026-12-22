@@ -17,7 +17,7 @@ from jorex import (
     volume_integrals,
 )
 from jorex.io.starwall import read_starwall
-from jorex.setup.free_boundary import CurrentFeedback, initialize_free_boundary
+from jorex.stepping.free_boundary import CurrentFeedback, initialize_free_boundary
 from jorex.stepping.vacuum import FreeBoundary
 
 DATA = Path(__file__).parent / "data"

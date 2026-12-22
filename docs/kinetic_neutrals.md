@@ -1,6 +1,6 @@
 # Kinetic neutral transport in Model 600
 
-Use `jorex.physics.kinetic_neutrals` to advance one group of hydrogenic
+Use `jorex.stepping.neutrals` (or top-level `jorex`) to advance one group of hydrogenic
 neutrals and a Model 600 plasma with shared T or separate Ti and Te. This
 implements the charge-exchange part of JOREK's neutral coupling scheme
 (NCS). For the local collision law and the fluid residual see
@@ -14,8 +14,8 @@ The example positions must lie in the mesh. The constant rate below is
 a synthetic test value.
 
 ```python
-from jorex.physics.kinetic_neutrals import (
-    NeutralParticles,
+from jorex.physics.kinetic_neutrals import NeutralParticles
+from jorex.stepping.neutrals import (
     advance_kinetic_neutrals,
     load_kinetic_checkpoint,
     write_kinetic_checkpoint,

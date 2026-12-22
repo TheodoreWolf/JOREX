@@ -18,14 +18,13 @@ from jorex import (
 )
 from jorex.core.refinement import bezier_space
 from jorex.diagnostics.integrals import _samples
-from jorex.physics.kinetic_neutrals import (
-    NeutralParticles,
+from jorex.physics.kinetic_neutrals import NeutralParticles, evolve_neutrals
+from jorex.physics.two_temperature import _AMU, _CHARGE, _MU_ZERO
+from jorex.stepping.neutrals import (
     advance_kinetic_neutrals,
-    evolve_neutrals,
     load_kinetic_checkpoint,
     write_kinetic_checkpoint,
 )
-from jorex.physics.two_temperature import _AMU, _CHARGE, _MU_ZERO
 
 DATA = Path(__file__).parent / "data"
 

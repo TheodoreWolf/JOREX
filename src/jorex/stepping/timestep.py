@@ -36,6 +36,7 @@ from ..solvers.radial import ModeFamilies
 from .stepper import (
     AdaptiveTime,
     DeviceStepper,
+    StepperHistory,
     StepRejected,
     _jit_assemble_199,
     _jit_assemble_199_general,
@@ -535,6 +536,7 @@ __all__ = [
     "AdaptiveTime",
     "DeviceStepper",
     "StepRejected",
+    "StepperHistory",
     "advance",
     "advance_adaptive",
     "prepare_stepper",

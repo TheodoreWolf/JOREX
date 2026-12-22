@@ -512,8 +512,10 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
     if args.iter_precon is not None and args.iter_precon < 0:
         parser.error("--iter-precon must be nonnegative")
     if args.bootstrap is not None or args.bootstrap_radius is not None:
-        if config is None or state.model not in (303, 401, 600, 710):
-            parser.error("--bootstrap requires a Model 303, 401 or 710 namelist")
+        if config is None or state.layout_model not in (303, 401, 710):
+            parser.error(
+                "--bootstrap requires a Model 303, 401, 600, 710 or single-temperature 750 namelist"
+            )
         bootstrap = physics.bootstrap
         if args.bootstrap == "off":
             bootstrap = None
