@@ -506,6 +506,8 @@ def _bootstrap_delta(state, rz, normalized, flux_width, surfaces, physics):
 
 def _full_delta(data, psi_r, psi_z, axis, width, surfaces, profiles, options):
     """Model 710 uses the first-plane thermodynamic state and the n=0 flux."""
+    if profiles.electron_temperature is not None:
+        raise ValueError("Bootstrap is unsupported in two-temperature Model 750")
     q = data["q"][:, :, 0]
     normalized = data["psi_norm"]
     norm2 = jnp.maximum(psi_r**2 + psi_z**2, 1.0e-20)

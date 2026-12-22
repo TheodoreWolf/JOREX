@@ -12,13 +12,18 @@ from jorex import (
     Bootstrap,
     FullMHD,
     ReducedMHD,
+    TwoTemperature,
+    advance,
     bootstrap_surfaces,
     flux_surfaces,
     load_namelist,
     load_restart,
 )
-from jorex.core.flux import limiter_edges
-from jorex.physics.bootstrap import _bootstrap_surfaces, _sauter, _source
+from jorex.core.flux import _flux_locations, flux_search, limiter_edges
+from jorex.models.model199 import reduced_element_system
+from jorex.models.model710 import plane_integrals
+from jorex.models.reference.kink import kink_inputs
+from jorex.physics.bootstrap import _bootstrap_surfaces, _full_delta, _sauter, _source
 
 DATA = Path(__file__).parent / "data/trajectories"
 
@@ -130,3 +135,188 @@ def test_bootstrap_requires_a_profile_and_supported_physics():
         FullMHD(bootstrap=Bootstrap())
     with pytest.raises(ValueError, match="equilibrium"):
         ReducedMHD(bootstrap=Bootstrap())
+
+
+def test_bootstrap_rejects_two_temperature_model750(tmp_path):
+    cfg = load_namelist(DATA / "exchange_750/input", 750)
+    with pytest.raises(ValueError, match="two-temperature Model 750"):
+        FullMHD(
+            profile=cfg.physics.profile,
+            two_temperature=TwoTemperature(),
+            bootstrap=Bootstrap(),
+        )
+    with pytest.raises(ValueError, match="two-temperature Model 750"):
+        _full_delta({}, None, None, 0.0, 1.0, None, cfg.physics.profile, Bootstrap())
+    path = tmp_path / "input"
+    text = (DATA / "exchange_750/input").read_text().rstrip()[:-1]
+    path.write_text(text + "\n bootstrap=.true.\n/\n")
+    with pytest.raises(ValueError, match="Unsupported bootstrap in Model 750"):
+        load_namelist(path, 750)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "split"), [("bootstrap_303", False), ("bootstrap_401", True)]
+)
+def test_model600_bootstrap_matches_reduced_convention(tmp_path, case_name, split):
+    folder = DATA / case_name
+    base = load_restart(folder / "initial.h5")
+    ref_state = replace(
+        base, values=base.values[:, :1], deltas=base.deltas[:, :1], n_tor=1, n_plane=1, modes=(0,)
+    )
+    ref_cfg = load_namelist(folder / "input", ref_state)
+
+    mod_state = replace(ref_state, model=600)
+    mod_input = tmp_path / "input"
+    text = (folder / "input").read_text().rstrip()[:-1]
+    mod_input.write_text(text + "\n eta_coul_log_dep=.false., visco_old_setup=.true.\n/\n")
+    mod_cfg = load_namelist(mod_input, mod_state)
+    assert mod_cfg.physics.model == 600
+    assert (mod_cfg.physics.two_temperature is not None) == split
+    assert mod_cfg.physics.bootstrap == ref_cfg.physics.bootstrap
+
+    def response(state, cfg, physics):
+        dt = cfg.timesteps[0]
+        opts = {**cfg.solver_options, "physics": physics}
+        on, _ = advance(state, tstep=dt, batch_size=16, restart_history=True, **opts)
+        off, _ = advance(
+            state,
+            tstep=dt,
+            batch_size=16,
+            restart_history=True,
+            **{**opts, "physics": replace(physics, bootstrap=None)},
+        )
+        return np.asarray(on.values - off.values)
+
+    ref_resp = response(ref_state, ref_cfg, ref_cfg.physics)
+    mod_resp = response(mod_state, mod_cfg, mod_cfg.physics)
+    for field, floor in ((0, 1.0e-8), (2, 1.0e-6)):
+        expected = ref_resp[..., field]
+        actual = mod_resp[..., field]
+        assert np.linalg.norm(expected) > floor
+        rel = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
+        assert rel < (1.0e-11 if not split else 1.0e-5)
+
+    # Also verify default Coulomb-log Model 600 preserves the signed induction drive.
+    surf = bootstrap_surfaces(mod_state, f0=mod_cfg.physics.f0, options=mod_cfg.physics.bootstrap)
+    axis, _, _, bnd, *_ = _flux_locations(
+        mod_state.values[mod_state.vertex, 0, :, 0] * mod_state.size,
+        mod_state.x[mod_state.vertex] * mod_state.size[..., None],
+        flux_search(mod_state),
+    )
+    e = len(mod_state.vertex) // 2
+    v = mod_state.vertex[e]
+    args = (
+        mod_state.values[v],
+        mod_state.deltas[v],
+        mod_state.x[v],
+        mod_state.size[e],
+        axis,
+        bnd,
+        mod_cfg.timesteps[0],
+        mod_cfg.timesteps[0],
+    )
+    _, ref_rhs_on = reduced_element_system(
+        *args, ref_cfg.physics, bootstrap_table=surf, n_plane=1, modes=(0,)
+    )
+    _, ref_rhs_off = reduced_element_system(
+        *args, replace(ref_cfg.physics, bootstrap=None), n_plane=1, modes=(0,)
+    )
+    default_physics = replace(
+        mod_cfg.physics, modular=replace(mod_cfg.physics.modular, eta_coul_log_dep=True)
+    )
+    _, mod_rhs_on = reduced_element_system(
+        *args, default_physics, bootstrap_table=surf, n_plane=1, modes=(0,)
+    )
+    _, mod_rhs_off = reduced_element_system(
+        *args, replace(default_physics, bootstrap=None), n_plane=1, modes=(0,)
+    )
+    ref_drive = np.asarray(ref_rhs_on - ref_rhs_off)[..., 0]
+    mod_drive = np.asarray(mod_rhs_on - mod_rhs_off)[..., 0]
+    assert np.linalg.norm(ref_drive) > 1.0e-13
+    assert float(np.sum(mod_drive * ref_drive)) > 0.0
+
+
+def test_model750_single_temperature_bootstrap_matches_710(tmp_path):
+    folder = DATA / "bootstrap_710"
+    full_state = load_restart(folder / "initial.h5")
+    ref_cfg = load_namelist(folder / "input", full_state)
+
+    for table in ("rho.dat", "T.dat", "ffprime.dat"):
+        (tmp_path / table).symlink_to((folder / table).resolve())
+    mod_input = tmp_path / "input"
+    text = (folder / "input").read_text().rstrip()[:-1]
+    mod_input.write_text(text + "\n eta_coul_log_dep=.false.\n/\n")
+    mod_cfg = load_namelist(mod_input, replace(full_state, model=750))
+    assert mod_cfg.physics.model == 750
+    assert mod_cfg.physics.two_temperature is None
+    assert mod_cfg.physics.bootstrap == ref_cfg.physics.bootstrap
+
+    ref_state = replace(
+        full_state,
+        values=full_state.values[:, :1],
+        deltas=full_state.deltas[:, :1],
+        n_tor=1,
+        n_plane=1,
+        modes=(0,),
+    )
+    mod_state = replace(ref_state, model=750)
+
+    ref_data, _ = kink_inputs(
+        ref_state, profile=ref_cfg.physics.profile, bootstrap=ref_cfg.physics.bootstrap
+    )
+    ref_base, _ = kink_inputs(ref_state, profile=ref_cfg.physics.profile)
+    mod_data, _ = kink_inputs(
+        mod_state, profile=mod_cfg.physics.profile, bootstrap=mod_cfg.physics.bootstrap
+    )
+    mod_base, _ = kink_inputs(mod_state, profile=mod_cfg.physics.profile)
+    ref_src = np.asarray(ref_data["source"][..., 2] - ref_base["source"][..., 2])
+    mod_src = np.asarray(mod_data["source"][..., 2] - mod_base["source"][..., 2])
+    assert np.linalg.norm(ref_src) > 1.0e-5
+    np.testing.assert_allclose(mod_src, ref_src, rtol=1.0e-13, atol=1.0e-15)
+
+    def response(state, cfg, physics):
+        dt = cfg.timesteps[0]
+        opts = {**cfg.solver_options, "mode_families": None, "physics": physics}
+        on, _ = advance(state, tstep=dt, batch_size=16, restart_history=True, **opts)
+        off, _ = advance(
+            state,
+            tstep=dt,
+            batch_size=16,
+            restart_history=True,
+            **{**opts, "physics": replace(physics, bootstrap=None)},
+        )
+        return np.asarray(on.values - off.values)
+
+    ref_resp = response(ref_state, ref_cfg, ref_cfg.physics)
+    matched_750 = replace(mod_cfg.physics, jorek_linearization=True)
+    mod_resp = response(mod_state, mod_cfg, matched_750)
+    for field, floor, limit in ((0, 1.0e-7, 1.0e-5), (1, 1.0e-9, 1.0e-3), (2, 1.0e-9, 1.0e-3)):
+        expected = ref_resp[..., field]
+        actual = mod_resp[..., field]
+        assert np.linalg.norm(expected) > floor
+        assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < limit
+
+    # Also verify default Model 750 settings (jorek_linearization=False, Coulomb log on).
+    e = len(mod_state.vertex) // 2
+    elem_on = {k: jnp.asarray(v[e]) for k, v in mod_data.items() if k != "spectrum"}
+    elem_off = {k: jnp.asarray(v[e]) for k, v in mod_base.items() if k != "spectrum"}
+    default_750 = replace(
+        mod_cfg.physics, modular=replace(mod_cfg.physics.modular, eta_coul_log_dep=True)
+    )
+    rhs = jax.jit(lambda elem, dt, p: plane_integrals(elem, dt, p)[4], static_argnums=(2,))
+    rhs_ref_on = rhs(
+        {k: jnp.asarray(v[e]) for k, v in ref_data.items() if k != "spectrum"},
+        ref_cfg.timesteps[0],
+        ref_cfg.physics,
+    )
+    rhs_ref_off = rhs(
+        {k: jnp.asarray(v[e]) for k, v in ref_base.items() if k != "spectrum"},
+        ref_cfg.timesteps[0],
+        replace(ref_cfg.physics, bootstrap=None),
+    )
+    rhs_mod_on = rhs(elem_on, mod_cfg.timesteps[0], default_750)
+    rhs_mod_off = rhs(elem_off, mod_cfg.timesteps[0], replace(default_750, bootstrap=None))
+    ref_drive = np.asarray(rhs_ref_on - rhs_ref_off).reshape(-1, 16, 8)[..., 0]
+    mod_drive = np.asarray(rhs_mod_on - rhs_mod_off).reshape(-1, 16, 8)[..., 0]
+    assert np.linalg.norm(ref_drive) > 1.0e-10
+    assert float(np.sum(mod_drive * ref_drive)) > 0.0

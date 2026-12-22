@@ -211,3 +211,100 @@ def test_prescribed_toroidal_field_validation(tmp_path):
         load_namelist(path, 710, eqdsk=tmp_path / "g.dat")
     with pytest.raises(ValueError, match="either"):
         load_namelist(input_file(tmp_path, "Fprofile_file='f.dat', FFprime_file='f.dat'"), 710)
+
+
+@pytest.mark.parametrize("model", [600, 750])
+@pytest.mark.parametrize(
+    ("setting", "match"),
+    [
+        ("using_spi=.true.", "injection"),
+        ("using_spi=.true., n_spi=20", "injection"),
+        ("jet_mgi=.true.", "injection"),
+        ("asdex_mgi=.true.", "injection"),
+        ("ns_amplitude=1.d20", "ns_amplitude"),
+        ("ns_amplitude(2)=1.d20", "ns_amplitude"),
+        ("use_sc=.true.", "use_sc"),
+        ("use_vms=.true.", "use_vms"),
+        ("visco_par_par=1.d-5", "visco_par_par"),
+        ("implicit_heat_source=1.d0", "implicit_heat_source"),
+    ],
+)
+def test_modular_unsupported_options_rejected_without_impurities(tmp_path, model, setting, match):
+    with pytest.raises(ValueError, match=match):
+        load_namelist(input_file(tmp_path, setting), model)
+
+
+@pytest.mark.parametrize("model", [600, 750])
+def test_disabled_modular_options_and_inactive_n_spi_allowed(tmp_path, model):
+    cfg = load_namelist(
+        input_file(
+            tmp_path,
+            """
+            using_spi=.false., n_spi=1, jet_mgi=.false., asdex_mgi=.false.
+            use_sc=.false., use_vms=.false., ns_amplitude=0., ns_amplitude(2)=0.
+            visco_par_par=0., implicit_heat_source=0.
+            """,
+        ),
+        model,
+    )
+    for key in (
+        "using_spi",
+        "n_spi",
+        "jet_mgi",
+        "asdex_mgi",
+        "use_sc",
+        "use_vms",
+        "ns_amplitude",
+        "visco_par_par",
+        "implicit_heat_source",
+    ):
+        assert key not in cfg.ignored_keys
+    # JOREK presets n_spi(1)=1 with using_spi=.false.; non-SPI inputs may carry it.
+    assert "n_spi" not in load_namelist(input_file(tmp_path, "n_spi=1"), model).ignored_keys
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tgnum_psi",
+        "tgnum_u",
+        "tgnum_zj",
+        "tgnum_w",
+        "tgnum_rho",
+        "tgnum_T",
+        "tgnum_Ti",
+        "tgnum_Te",
+        "tgnum_vpar",
+        "tgnum_rhon",
+        "tgnum_nre",
+        "tgnum_AR",
+        "tgnum_AZ",
+        "tgnum_A3",
+        "tgnum_rhoimp",
+    ],
+)
+def test_model600_unsupported_scalar_tgnum_keys(tmp_path, key):
+    low = key.lower()
+    with pytest.raises(ValueError, match=low):
+        load_namelist(input_file(tmp_path, f"{key}=0.2d0"), 600)
+    cfg = load_namelist(input_file(tmp_path, f"{key}=0.d0"), 600)
+    assert low not in cfg.ignored_keys
+    assert cfg.physics.parallel.tgnum is None
+
+
+def test_model600_tgnum_rhoimp_and_array_conflict(tmp_path):
+    adas = tmp_path / "adas"
+    adas.mkdir()
+    for kind in ("scd", "acd", "plt", "prb"):
+        rows = ["1 2 3 1 1", "------", "12 15", "0 2 5", "----/ Z1= 1 /"] + ["-8 -8"] * 3
+        (adas / f"{kind}12_h.dat").write_text("\n".join(rows) + "\n")
+    base = "with_impurities=.true., imp_type='D', adas_dir='adas/', "
+    cfg = load_namelist(input_file(tmp_path, base + "tgnum_rhoimp=0.25"), 600)
+    assert cfg.physics.parallel.tgnum == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25)
+    assert "tgnum_rhoimp" not in cfg.ignored_keys
+    with pytest.raises(ValueError, match="Conflicting"):
+        load_namelist(input_file(tmp_path, base + "tgnum(8)=0.5, tgnum_rhoimp=0.25"), 600)
+    with pytest.raises(ValueError, match="Conflicting"):
+        load_namelist(input_file(tmp_path, base + "tgnum(2)=0.5, tgnum_rhoimp=0.25"), 600)
+    with pytest.raises(ValueError, match="tgnum_rhoimp"):
+        load_namelist(input_file(tmp_path, base + "tgnum_rhoimp=0.25"), 750)

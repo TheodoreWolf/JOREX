@@ -523,12 +523,6 @@ def _impurities600(nml, directory, tables, layout, gas, real):
     if layout.impurities:
         if not math.isclose(real("gamma", 5.0 / 3.0), 5.0 / 3.0, rel_tol=1.0e-12):
             raise ValueError("Model 600 with_impurities requires gamma=5/3")
-        if any(_logical(nml, key) for key in ("using_spi", "jet_mgi", "asdex_mgi")) or any(
-            _real(value, "ns_amplitude")
-            for value in _numbers(nml.pop("ns_amplitude", 0))
-            if value is not None
-        ):
-            raise ValueError("Impurity injection is unsupported. Use constant_imp_source")
         base, shape = _diffusivity(nml, tables, "d_perp_imp", layout)
         active = Impurity600(
             table=read_adas(directory / folder.strip(), symbols[0].strip(), ionization=True),
@@ -569,15 +563,8 @@ def _impurity750(nml, directory, tables, layout, gas):
     use_adas = _logical(nml, "use_imp_adas", True)
     if not use_adas and symbols != ["Ar"]:
         raise ValueError("Only one Ar species supports use_imp_adas=.false.")
-    for key in ("use_sc", "use_vms", "using_spi", "jet_mgi", "asdex_mgi"):
-        if _logical(nml, key):
-            raise ValueError(f"Unsupported Model 750 impurity option {key}")
     if any(_numbers(nml.pop("nimp_bg_profile_type", []))):
         raise ValueError("Model 750 uses uniform background species only")
-    if any(_numbers(nml.pop("n_spi", []))):
-        raise ValueError("Model 750 impurity injection by SPI is unsupported")
-    if any(_numbers(nml.pop("ns_amplitude", []))):
-        raise ValueError("Model 750 impurity injection by MGI is unsupported")
     # mod_impurity initializes all tables, even with zero background densities.
     data = [read_adas(path, symbol, ionization=i in (0, main)) for i, symbol in enumerate(symbols)]
     if use_adas:
@@ -722,8 +709,6 @@ def _physics(
                     raise ValueError(f"Unsupported Model 600 neutral option {key}")
             if real("delta_n_convection", 0.0):
                 raise ValueError("Diffusive Model 600 neutrals require delta_n_convection=0")
-            if real("tgnum_rhon", 0.0):
-                raise ValueError("Neutral tgnum_rhon stabilization is unsupported")
             if not math.isclose(real("gamma", 5.0 / 3.0), 5.0 / 3.0, rel_tol=1.0e-12):
                 raise ValueError("Model 600 neutrals require gamma=5/3")
     common = {
@@ -766,9 +751,13 @@ def _physics(
     if not layout.full_mhd:
         parallel = None
         if layout.has_parallel:
+            has_tgnum = "tgnum" in nml
             tg = _array(nml, "tgnum", (0.0,) * layout.n_fields)
-            if layout.impurities:
-                tg = (*tg[:-1], real("tgnum_rhoimp", tg[-1]))
+            if layout.impurities and "tgnum_rhoimp" in nml:
+                scalar = real("tgnum_rhoimp", 0.0)
+                if has_tgnum and any(tg):
+                    raise ValueError("Conflicting tgnum and tgnum_rhoimp settings")
+                tg = (*tg[:-1], scalar)
             parallel = ParallelFlow(
                 tgnum=tg if any(tg) else None,
                 visco_par=real("visco_par", 1.0e-5),
@@ -966,6 +955,22 @@ _MODEL600_SPECIES_KEYS = frozenset(
     }
 )
 _MODEL750_SPECIES_KEYS = frozenset({"zk_i_perp_num", "zk_e_perp_num"})
+_UNSUPPORTED_TGNUM_KEYS = (
+    "tgnum_psi",
+    "tgnum_u",
+    "tgnum_zj",
+    "tgnum_w",
+    "tgnum_rho",
+    "tgnum_t",
+    "tgnum_ti",
+    "tgnum_te",
+    "tgnum_vpar",
+    "tgnum_rhon",
+    "tgnum_nre",
+    "tgnum_ar",
+    "tgnum_az",
+    "tgnum_a3",
+)
 
 
 def _selected_particle_groups(nml):
@@ -1213,6 +1218,15 @@ def load_namelist(
             "The fluid namelist does not configure kinetic runaway particles (rep). "
             "For Model 600 use RunawayTracker or supply prescribed RunawayMoments"
         )
+    explicit_using_spi = "using_spi" in nml
+    for name in ("using_spi", "jet_mgi", "asdex_mgi"):
+        if _logical(nml, name):
+            raise ValueError(f"Unsupported impurity injection option {name}")
+    spi_counts = [_integer(v, "n_spi") for v in _numbers(nml.pop("n_spi", [])) if v is not None]
+    if any(spi_counts) and not explicit_using_spi and layout.model == 750 and layout.impurities:
+        raise ValueError("Model 750 impurity injection by SPI is unsupported")
+    if any(_real(v, "ns_amplitude") for v in _numbers(nml.pop("ns_amplitude", 0)) if v is not None):
+        raise ValueError("Unsupported nonzero impurity injection option ns_amplitude")
     for name in (
         "freeboundary",
         "freeboundary_equil",
@@ -1225,6 +1239,8 @@ def load_namelist(
         "init_particles_only",
         "treat_axis",
         "shock_capturing",
+        "use_sc",
+        "use_vms",
         *(("eta_num_t_dependent", "visco_num_t_dependent") if not layout.has_parallel else ()),
         *(("eta_num_psin_dependent",) if layout.model != 600 else ()),
     ):
@@ -1239,11 +1255,15 @@ def load_namelist(
         *(("zk_i_perp_num", "zk_e_perp_num") if not layout.modular else ()),
         *(("visco_heating", "visco_par_heating", "v_pinch_gauss") if layout.model != 600 else ()),
         *(("tgnum",) if layout.full_mhd or not layout.has_parallel else ()),
+        *_UNSUPPORTED_TGNUM_KEYS,
+        *(("tgnum_rhoimp",) if not (layout.model == 600 and layout.impurities) else ()),
+        "visco_par_par",
+        "implicit_heat_source",
         "v_pinch",
         *(("d_perp_num", "zk_perp_num") if layout.model == 199 else ()),
         *(("tauic",) if layout.model == 199 else ()),
     ):
-        if any(_real(v, name) for v in _numbers(nml.pop(name, 0))):
+        if any(_real(v, name) for v in _numbers(nml.pop(name, 0)) if v is not None):
             raise ValueError(f"Unsupported nonzero {name} in Model {layout.model}")
     blocks = _schedule(nml)
     families = _families(nml, n_tor)

@@ -251,6 +251,8 @@ class FullMHD:
                         raise TypeError("Expected bootstrap parameters")
                     if not isinstance(self.profile, EquilibriumProfiles):
                         raise ValueError("Bootstrap requires equilibrium profiles")
+                    if self.two_temperature is not None:
+                        raise ValueError("Bootstrap is unsupported in two-temperature Model 750")
                 continue
             if k == "neoclassical":
                 if x is not None and not isinstance(x, Neoclassical):
