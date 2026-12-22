@@ -18,7 +18,15 @@ from jorex import (
     write_field_lines,
     write_vtk,
 )
-from jorex.diagnostics.field_lines import _sample
+from jorex.core.mesh import rectangular_mesh
+from jorex.core.refinement import bezier_space
+from jorex.core.restart import Restart
+from jorex.diagnostics.field_lines import (
+    _cross_hanging,
+    _edge_adjacency,
+    _hanging_transitions,
+    _sample,
+)
 from jorex.io.vtk import _poloidal_grid
 
 DATA = Path(__file__).parent / "data/trajectories"
@@ -174,3 +182,131 @@ def test_slice_and_arguments(tmp_path):
         trace_field_lines(state, [10.0, 0.0])
     with pytest.raises(ValueError, match="direction"):
         trace_field_lines(state, [10.0, 0.0], f0=f0, direction=0)
+
+
+def _rect_state(psi_axis):
+    mesh = rectangular_mesh(3, 3, 1.0, 2.0, 0.0, 1.0)
+    tags = np.zeros((len(mesh.vertex), 4), dtype=np.int32)
+    tags[0] = [BoundaryRegion.LOWER_INNER_TARGET, 0, 0, BoundaryRegion.INNER_WALL]
+    tags[1] = [BoundaryRegion.LOWER_OUTER_TARGET, BoundaryRegion.OUTER_WALL, 0, 0]
+    tags[2] = [0, 0, BoundaryRegion.UPPER_INNER_TARGET, BoundaryRegion.INNER_WALL]
+    tags[3] = [0, BoundaryRegion.OUTER_WALL, BoundaryRegion.UPPER_OUTER_TARGET, 0]
+    mesh = replace(
+        mesh,
+        regions=np.full(len(mesh.vertex), CellRegion.CORE, dtype=np.int32),
+        boundary_regions=tags,
+    )
+    values = np.zeros((len(mesh.x), 1, 4, 6))
+    values[:, 0, :, 0] = mesh.x[:, :, psi_axis]
+    return Restart(
+        **vars(mesh),
+        values=values,
+        deltas=np.zeros_like(values),
+        index_now=0,
+        n_tor=1,
+        n_period=1,
+        n_plane=1,
+        t_now=0.0,
+        tstep=1.0,
+    )
+
+
+def test_trace_field_lines_across_hanging_nodes():
+    # Vertical psi = Z produces purely radial motion dR/dphi = R / F0.
+    coarse = _rect_state(1)
+    refined = bezier_space(coarse).refine([0]).prolong_restart(coarse)
+    assert refined.refinement is not None and len(refined.refinement.hanging) == 2
+
+    # Fine -> coarse across both right child half-edges and through the hanging midpoint.
+    f2c_seeds = [(1.4, 0.18), (1.4, 0.35), (1.4, 0.25)]
+    expected_f2c = trace_field_lines(coarse, f2c_seeds, f0=40.0, periods=1)
+    actual_f2c = trace_field_lines(refined, f2c_seeds, f0=40.0, periods=1)
+    assert not actual_f2c.hit_wall.any()
+    assert actual_f2c.end[0, 0] == pytest.approx(1.4 * np.exp(2 * np.pi / 40.0), rel=1.0e-9)
+    np.testing.assert_allclose(actual_f2c.end, expected_f2c.end, atol=1.0e-10)
+    np.testing.assert_allclose(actual_f2c.length, expected_f2c.length, atol=1.0e-10)
+
+    # Coarse -> fine across both child half-edges and through the hanging midpoint.
+    c2f_seeds = [(1.6, 0.18), (1.6, 0.35), (1.6, 0.25)]
+    expected_c2f = trace_field_lines(coarse, c2f_seeds, f0=40.0, periods=1, direction=-1)
+    actual_c2f = trace_field_lines(refined, c2f_seeds, f0=40.0, periods=1, direction=-1)
+    assert not actual_c2f.hit_wall.any()
+    np.testing.assert_allclose(actual_c2f.end, expected_c2f.end, atol=1.0e-10)
+    np.testing.assert_allclose(actual_c2f.length, expected_c2f.length, atol=1.0e-10)
+
+    # Horizontal interface (Z = 0.5): psi = R produces purely vertical motion dZ/dphi = -R / F0.
+    coarse_z = _rect_state(0)
+    refined_z = bezier_space(coarse_z).refine([0]).prolong_restart(coarse_z)
+    # Coarse -> fine (downward into Z < 0.5) and fine -> coarse (upward into Z > 0.5).
+    for seeds, direction in (([(1.15, 0.6), (1.38, 0.6)], 1), ([(1.15, 0.4), (1.38, 0.4)], -1)):
+        exp = trace_field_lines(coarse_z, seeds, f0=40.0, periods=1, direction=direction)
+        act = trace_field_lines(refined_z, seeds, f0=40.0, periods=1, direction=direction)
+        assert not act.hit_wall.any()
+        np.testing.assert_allclose(act.end, exp.end, atol=1.0e-10)
+
+    # True exterior walls still stop the line and report the boundary region.
+    wall = trace_field_lines(refined, [(1.9, 0.18)], f0=40.0, periods=2)
+    assert wall.hit_wall[0]
+    assert wall.hit_region[0] == BoundaryRegion.OUTER_WALL
+
+    # Multi-level refinement (two consecutive rounds) matches the unrefined trace.
+    two_level = bezier_space(refined).refine([1]).prolong_restart(refined)
+    act_two = trace_field_lines(two_level, [(1.2, 0.18), (1.6, 0.35)], f0=40.0, periods=1)
+    exp_two = trace_field_lines(coarse, [(1.2, 0.18), (1.6, 0.35)], f0=40.0, periods=1)
+    assert not act_two.hit_wall.any()
+    np.testing.assert_allclose(act_two.end, exp_two.end, atol=1.0e-10)
+
+
+def test_trace_field_lines_refined_polar_mesh():
+    state = load_restart(DATA / "axisymmetric_199/initial.h5")
+    config = load_namelist(DATA / "axisymmetric_199/input", state)
+    f0 = config.physics.f0
+    refined = bezier_space(state, polar_axis=True).refine([12, 13]).prolong_restart(state)
+    seeds = [(10.35, 0.1), (10.55, -0.2)]
+    expected = trace_field_lines(state, seeds, f0=f0, periods=3, samples_per_period=4)
+    actual = trace_field_lines(refined, seeds, f0=f0, periods=3, samples_per_period=4)
+    assert not actual.hit_wall.any()
+    np.testing.assert_allclose(actual.end, expected.end, atol=1.0e-9)
+    np.testing.assert_allclose(actual.poincare, expected.poincare, atol=1.0e-9)
+
+
+def test_hanging_transitions_nested_multilevel():
+    # Synthetic 4:1 interface: coarse element 0 side 3 (4 -> 1) meets three fine
+    # elements on side 1: (1 -> m2) on u in [0.75, 1.0], (m2 -> m1) on [0.5, 0.75],
+    # and (m1 -> 4) on [0.0, 0.5].
+    vertex = np.array(
+        [
+            [1, 2, 5, 4],  # coarse element 0, side 3 is 4 -> 1
+            [10, 1, 11, 12],  # fine element 1, side 1 is 1 -> 11 (m2)
+            [12, 11, 13, 14],  # fine element 2, side 1 is 11 -> 13 (m1)
+            [14, 13, 4, 15],  # fine element 3, side 1 is 13 -> 4
+        ],
+        dtype=np.int32,
+    )
+    _, unmatched = _edge_adjacency(vertex)
+    transitions = _hanging_transitions(unmatched, ((1, 4, 13), (1, 13, 11)))
+
+    # Coarse side 3 has u = 1 - t (so t = 0.1 -> u = 0.9, inside fine element 1).
+    el, side, uv = _cross_hanging((0.0, 0.1), 3, transitions[0, 3])
+    assert (el, side) == (1, 1)
+    np.testing.assert_allclose(uv, (1.0, 0.4))
+    # Round-trip back fine -> coarse returns exact original point (0.0, 0.1).
+    back_el, back_side, back_uv = _cross_hanging(uv, side, transitions[el, side])
+    assert (back_el, back_side) == (0, 3)
+    np.testing.assert_allclose(back_uv, (0.0, 0.1))
+
+    # Middle child [0.5, 0.75]: coarse t = 0.35 -> u = 0.65 -> fine element 2, t = 0.4.
+    el, side, uv = _cross_hanging((0.0, 0.35), 3, transitions[0, 3])
+    assert (el, side) == (2, 1)
+    np.testing.assert_allclose(uv, (1.0, 0.4))
+    back_el, back_side, back_uv = _cross_hanging(uv, side, transitions[el, side])
+    assert (back_el, back_side) == (0, 3)
+    np.testing.assert_allclose(back_uv, (0.0, 0.35))
+
+    # Upper child [0.0, 0.5]: coarse t = 0.8 -> u = 0.2 -> fine element 3, t = 0.6.
+    el, side, uv = _cross_hanging((0.0, 0.8), 3, transitions[0, 3])
+    assert (el, side) == (3, 1)
+    np.testing.assert_allclose(uv, (1.0, 0.6))
+    back_el, back_side, back_uv = _cross_hanging(uv, side, transitions[el, side])
+    assert (back_el, back_side) == (0, 3)
+    np.testing.assert_allclose(back_uv, (0.0, 0.8))

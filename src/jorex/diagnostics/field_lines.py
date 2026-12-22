@@ -209,8 +209,8 @@ class FieldLines:
         return np.stack([self.r[:, skip::skip], self.z[:, skip::skip]], axis=-1)
 
 
-def _neighbours(vertex):
-    """Pair directed edges, excluding the collapsed edges on a polar axis."""
+def _edge_adjacency(vertex):
+    """Pair directed edges, returning the adjacency table and unmatched edges."""
     adjacency = np.full((*vertex.shape, 2), -1, dtype=np.int32)
     edges = {}
     for element, row in enumerate(vertex):
@@ -226,14 +226,83 @@ def _neighbours(vertex):
                 adjacency[other, face] = element, side
             else:
                 edges[a, b] = element, side
-    return adjacency
+    return adjacency, edges
+
+
+def _neighbours(vertex):
+    """Pair directed edges, excluding the collapsed edges on a polar axis."""
+    return _edge_adjacency(vertex)[0]
+
+
+def _hanging_transitions(edges, hanging):
+    """Build coarse<->fine edge transitions from unmatched directed edges and hanging triples."""
+    split = {}
+    for a, b, m in hanging:
+        key = (a, b) if a < b else (b, a)
+        if key in split or a == b or m in (a, b):
+            raise ValueError("Invalid or duplicate hanging-node triple")
+        split[key] = m
+
+    def leaves(x, y, lo, hi, seen):
+        key = (x, y) if x < y else (y, x)
+        m = split.get(key)
+        if m is None:
+            if (x, y) not in edges:
+                raise ValueError("Missing fine neighbour edge at hanging-node interface")
+            other, face = edges[x, y]
+            return [(lo, hi, other, face)]
+        if key in seen:
+            raise ValueError("Cyclic hanging-node definition")
+        mid = 0.5 * (lo + hi)
+        seen = seen | {key}
+        # Directed segment x -> y runs from coarse parameter hi down to lo.
+        return leaves(m, y, lo, mid, seen) + leaves(x, m, mid, hi, seen)
+
+    transitions = {}
+    for (p, q), (element, side) in edges.items():
+        key = (p, q) if p < q else (q, p)
+        if key not in split:
+            continue
+        # Opposite directed segment q -> p partitions [0, 1] in coarse parameter u.
+        children = tuple(leaves(q, p, 0.0, 1.0, frozenset()))
+        transitions[element, side] = (True, children)
+        for lo, hi, other, face in children:
+            if (other, face) in transitions:
+                raise ValueError("Duplicate fine neighbour edge at hanging-node interface")
+            transitions[other, face] = (False, (lo, hi, element, side))
+    return transitions
+
+
+def _edge_param(uv, face):
+    """Parameter u in [0, 1] along directed edge `face` from corner `face` to `face+1`."""
+    s, t = uv
+    return float(np.clip((s, t, 1.0 - s, 1.0 - t)[face], 0.0, 1.0))
+
+
+def _place_on_edge(u, side):
+    """Convert parameter u in [0, 1] along directed edge `side` to local (s, t)."""
+    return ((u, 0.0), (1.0, u), (1.0 - u, 1.0), (0.0, 1.0 - u))[side]
 
 
 def _cross(uv, face, other):
     """Map a point on a directed edge into its oppositely oriented neighbour."""
-    s, t = uv
-    a = np.clip((s, t, 1.0 - s, 1.0 - t)[face], 0.0, 1.0)
-    return ((1.0 - a, 0.0), (1.0, 1.0 - a), (a, 1.0), (0.0, a))[other]
+    return _place_on_edge(1.0 - _edge_param(uv, face), other)
+
+
+def _cross_hanging(uv, face, transition):
+    """Map a point across a coarse<->fine hanging-node interface."""
+    coarse_to_fine, entries = transition
+    u = _edge_param(uv, face)
+    if coarse_to_fine:
+        for lo, hi, other, new_side in entries:
+            if u <= hi:
+                u_other = float(np.clip((hi - u) / (hi - lo), 0.0, 1.0))
+                return other, new_side, _place_on_edge(u_other, new_side)
+        _, _, other, new_side = entries[-1]
+        return other, new_side, _place_on_edge(0.0, new_side)
+    lo, hi, other, new_side = entries
+    u_other = float(np.clip(hi - (hi - lo) * u, 0.0, 1.0))
+    return other, new_side, _place_on_edge(u_other, new_side)
 
 
 def _edge(i):
@@ -361,7 +430,16 @@ def trace_field_lines(
     rz, angles = _points(points, phi)
     cells, uv = _locate(_geometry(state), rz)
     # The value DOF identifies tied vertices across patch seams.
-    adjacency = _neighbours(state.index[state.vertex, 0])
+    dof = state.index[:, 0]
+    adjacency, unmatched = _edge_adjacency(dof[state.vertex])
+    transitions = (
+        _hanging_transitions(
+            unmatched,
+            tuple((int(dof[a]), int(dof[b]), int(dof[m])) for a, b, m in state.refinement.hanging),
+        )
+        if state.refinement is not None and state.refinement.hanging
+        else {}
+    )
     patches = _line_patches(state)
     modes = np.asarray(state.mode_numbers[1:])
     offsets = np.linspace(0.0, period * periods, samples_per_period * periods + 1)
@@ -413,14 +491,19 @@ def trace_field_lines(
             side = next(j for j, t in enumerate(sol.t_events) if len(t))
             element_index, new_side = adjacency[element, side]
             if element_index < 0:
-                hit_wall[i] = True
-                if hit_region is not None:
-                    hit_region[i] = state.boundary_regions[element, side]
-                break
+                transition = transitions.get((element, side))
+                if transition is None:
+                    hit_wall[i] = True
+                    if hit_region is not None:
+                        hit_region[i] = state.boundary_regions[element, side]
+                    break
+                element_index, new_side, uv_next = _cross_hanging(y[:2], side, transition)
+            else:
+                uv_next = _cross(y[:2], side, new_side)
             repeated = repeated + 1 if abs(angle - previous) < 1.0e-13 else 0
             if repeated > 4:
                 raise ValueError(f"Field line {i} is tangent to a singular mesh edge")
-            y = (*_cross(y[:2], side, new_side), y[2])
+            y = (*uv_next, y[2])
             element = element_index
         end[i, :2] = _poly(patches[element], *y[:2])[0][:2]
         end[i, 2] = angle

@@ -146,3 +146,65 @@ def test_amplitude_growth_uses_physical_time():
     energies = 1.0e-12 * np.exp(2.0 * rates * time[:, None, None])
     np.testing.assert_allclose(_growth(time, energies), rates, atol=1.0e-15)
     assert np.isnan(_growth(time, np.zeros_like(energies))).all()
+
+
+def test_signed_velocity_and_flow_reversal_detected():
+    # Full MHD (Model 710): negating (uR, uZ, up) preserves quadratic kinetic energy.
+    _, _, expected_710, _ = case("linear_710")
+    ref_full = expected_710[-1]
+    rev_full = replace(ref_full, values=ref_full.values.copy())
+    rev_full.values[..., 3:6] *= -1
+    report_full = compare_trajectory([rev_full], [ref_full])
+    np.testing.assert_allclose(report_full.trial, report_full.reference, rtol=1.0e-12)
+    assert report_full.errors()["velocity"] == pytest.approx(2.0)
+    with pytest.raises(AssertionError, match="velocity"):
+        report_full.assert_matches(rtol=0.0)
+
+    # Zero full-MHD velocity matches identically (0.0), while spurious flow is inf.
+    zero_full = replace(ref_full, values=ref_full.values.copy())
+    zero_full.values[..., 3:6] = 0.0
+    assert compare_trajectory([zero_full], [zero_full]).errors()["velocity"] == 0.0
+    spurious_full = replace(zero_full, values=zero_full.values.copy())
+    spurious_full.values[0, 0, 0, 3] = 1.0e-6
+    assert np.isinf(compare_trajectory([spurious_full], [zero_full]).errors()["velocity"])
+    with pytest.raises(AssertionError, match="velocity"):
+        compare_trajectory([spurious_full], [zero_full]).assert_matches()
+
+    # Partial zero components (uR = uZ = 0, up != 0) remain well-defined under vector L2 norm.
+    tor_only = replace(ref_full, values=ref_full.values.copy())
+    tor_only.values[..., 3:5] = 0.0
+    tor_rev = replace(tor_only, values=tor_only.values.copy())
+    tor_rev.values[..., 5] *= -1
+    assert compare_trajectory([tor_rev], [tor_only]).errors()["velocity"] == pytest.approx(2.0)
+    tor_noise = replace(tor_only, values=tor_only.values.copy())
+    tor_noise.values[..., 3] = 1.0e-16
+    assert compare_trajectory([tor_noise], [tor_only]).errors()["velocity"] < 1.0e-6
+
+    # Reduced MHD (Model 199): flipping (u, w) and zeroing zj preserves energies and B.
+    _, _, expected_199, _ = case("tearing_199")
+    ref_red = expected_199[-1]
+    corrupted = replace(ref_red, values=ref_red.values.copy())
+    corrupted.values[..., 1] *= -1
+    corrupted.values[..., 2] = 0.0
+    corrupted.values[..., 3] *= -1
+    report_red = compare_trajectory([corrupted], [ref_red])
+    np.testing.assert_allclose(report_red.trial, report_red.reference, rtol=1.0e-12)
+    assert report_red.errors()["magnetic_field"] == 0.0
+    assert report_red.errors()["stream_function"] == pytest.approx(2.0)
+    assert report_red.errors()["current"] == pytest.approx(1.0)
+    assert report_red.errors()["vorticity"] == pytest.approx(2.0)
+    with pytest.raises(AssertionError, match="stream_function"):
+        report_red.assert_matches(rtol=0.0)
+
+    # Individual corruptions of u, zj, and w are each detected independently.
+    for col, key, expected_err in (
+        (1, "stream_function", 2.0),
+        (2, "current", 1.0),
+        (3, "vorticity", 2.0),
+    ):
+        trial = replace(ref_red, values=ref_red.values.copy())
+        trial.values[..., col] *= -1 if expected_err == 2.0 else 0.0
+        comp = compare_trajectory([trial], [ref_red])
+        assert comp.errors()[key] == pytest.approx(expected_err)
+        with pytest.raises(AssertionError, match=key):
+            comp.assert_matches()

@@ -18,7 +18,7 @@ def _relative(difference, scale):
 
 
 def _field_errors(actual, reference):
-    """Relative volume L² norms for density, temperature and any parallel flow, including all modes."""
+    """Relative volume L² norms for flow, auxiliary, thermodynamic and species fields."""
     h, hs, ht = _quadrature()[1][:3]
     v = reference.vertex
     size = reference.size.reshape(len(v), 16)
@@ -43,8 +43,20 @@ def _field_errors(actual, reference):
         columns = (*columns, layout.rhon)
     if layout.rhoimp is not None:
         columns = (*columns, layout.rhoimp)
-    fields = reference.values[..., columns]
-    return _relative(norm(actual.values[..., columns] - fields), norm(fields))
+    flow = (3, 4, 5) if layout.full_mhd else (1, 2, 3)
+    all_columns = (*columns, *flow)
+    ref_fields = reference.values[..., all_columns]
+    diff_norms = norm(actual.values[..., all_columns] - ref_fields)
+    ref_norms = norm(ref_fields)
+    n_scalar = len(columns)
+    scalar = _relative(diff_norms[:n_scalar], ref_norms[:n_scalar])
+    if layout.full_mhd:
+        velocity = float(
+            _relative(np.linalg.norm(diff_norms[n_scalar:]), np.linalg.norm(ref_norms[n_scalar:]))
+        )
+        return scalar, velocity, None, None, None
+    reduced = _relative(diff_norms[n_scalar:], ref_norms[n_scalar:])
+    return scalar, None, float(reduced[0]), float(reduced[1]), float(reduced[2])
 
 
 @dataclass(frozen=True)
@@ -62,6 +74,10 @@ class PhysicsSample:
     parallel_error: float | None = None
     neutral_error: float | None = None
     impurity_error: float | None = None
+    velocity_error: float | None = None
+    stream_function_error: float | None = None
+    current_error: float | None = None
+    vorticity_error: float | None = None
 
 
 def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> PhysicsSample:
@@ -89,7 +105,9 @@ def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> Ph
     magnetic = magnetic_comparison(common, reference)
     fits = tuple(magnetic.modes.values())
     layout = reference.layout
-    fields = _field_errors(actual, reference)
+    fields, velocity_error, stream_error, current_error, vorticity_error = _field_errors(
+        actual, reference
+    )
     n_thermal = len(layout.thermal_indices)
     extra = iter(fields[n_thermal:])
     parallel_error = float(next(extra)) if layout.vpar is not None else None
@@ -106,6 +124,10 @@ def compare_physics(actual: Restart, reference: Restart, *, mesh_atol=0.0) -> Ph
         parallel_error,
         neutral_error,
         float(next(extra)) if layout.rhoimp is not None else None,
+        velocity_error,
+        stream_error,
+        current_error,
+        vorticity_error,
     )
 
 
@@ -189,6 +211,16 @@ class TrajectoryComparison:
             errors["neutral_density"] = float(np.max([s.neutral_error for s in self.samples]))
         if self.samples[0].impurity_error is not None:
             errors["impurity_density"] = float(np.max([s.impurity_error for s in self.samples]))
+        if self.samples[0].velocity_error is not None:
+            errors["velocity"] = float(np.max([s.velocity_error for s in self.samples]))
+        if self.samples[0].stream_function_error is not None:
+            errors["stream_function"] = float(
+                np.max([s.stream_function_error for s in self.samples])
+            )
+        if self.samples[0].current_error is not None:
+            errors["current"] = float(np.max([s.current_error for s in self.samples]))
+        if self.samples[0].vorticity_error is not None:
+            errors["vorticity"] = float(np.max([s.vorticity_error for s in self.samples]))
         return errors
 
     def assert_matches(self, rtol=0.01):
