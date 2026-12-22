@@ -1,13 +1,119 @@
 """Fixed-boundary volume integrals and flux diagnostics for restart histories."""
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from ..core.elements import gauss4
 from ..core.flux import _flux_locations, flux_search
 from ..core.mesh import CellRegion
 from ..core.ordered_inputs import _plane_basis, _quadrature
-from ..physics.impurity750 import impurity_integrands
-from ..physics.two_temperature import _MU_ZERO
+from ..physics.impurity600 import impurity_integrands as impurity600_integrands
+from ..physics.impurity750 import impurity_integrands as impurity750_integrands
+from ..physics.neutral600 import deuterium_rates
+from ..physics.transport import corr_neg_temp, reduced_temperature
+from ..physics.two_temperature import _AMU, _CHARGE, _MU_ZERO
+
+
+@jax.jit
+def _neutral_integrands(values, physics, psi_n=None):
+    """Return W/m³ radiation, radiative cooling and ionization power for neutrals."""
+    layout = physics.layout
+    split = physics.two_temperature
+    norm = split if split is not None else physics.modular
+    n0 = norm.central_density * 1.0e20
+    mass = norm.central_mass
+    unit = _CHARGE * _MU_ZERO * n0
+    t_norm = jnp.sqrt(_MU_ZERO * mass * _AMU * n0)
+    gamma = physics.gamma if layout.full_mhd else 5.0 / 3.0
+    coef_prad_si = 1.0 / ((gamma - 1.0) * _MU_ZERO * t_norm)
+    ksi_ion_norm = n0 * physics.neutrals.ksi_ion
+
+    r0 = values[layout.rho]
+    rn0 = values[layout.rhon]
+    fraction = 1.0 if layout.two_temperature else 0.5
+    raw_t = values[layout.te]
+    te = fraction * raw_t
+    raw_ev = te / unit
+
+    if not layout.full_mhd:
+        flow = physics.parallel
+        r0_corr = corr_neg_temp(
+            r0,
+            t_1=flow.rho_1,
+            t_min_neg=flow.rho_min_neg,
+            corr_neg_temp_coef=flow.corr_neg_dens_coef,
+        )
+        rn0_corr = corr_neg_temp(
+            rn0,
+            t_1=flow.rho_1,
+            t_min_neg=flow.rho_min_neg,
+            corr_neg_temp_coef=(0.0, 1.0e-5),
+        )
+        rho_min, rn0_min = physics.modular.rho_min, physics.modular.rn0_min
+        corr_ev = fraction * reduced_temperature(raw_t, physics) / unit
+    else:
+        edge = getattr(getattr(physics.profile, "density", None), "edge", 1.0)
+        r0_corr = corr_neg_temp(r0, t_1=edge)
+        rn0_corr = corr_neg_temp(rn0, t_1=edge, corr_neg_temp_coef=(0.0, 1.0e-5))
+        rho_min, rn0_min = 1.0e-20, 1.0e-8
+        factor = 2.0 if layout.two_temperature else 1.0
+        corr_ev = corr_neg_temp(raw_t * factor, t_1=physics.profile.t1) / (2.0 * unit)
+
+    ion, rec, line, cont = deuterium_rates(te, norm.central_density, mass)
+    ion = jnp.where((r0 >= rho_min) & (rn0 >= rn0_min), ion, 0.0)
+    rec = jnp.where(r0 >= rho_min, rec, 0.0)
+    gamma_scale = (gamma - 1.0) / (2.0 / 3.0)
+    line_si = line * (gamma_scale * coef_prad_si)
+    cont_si = cont * (gamma_scale * coef_prad_si)
+    cont_corr_si = cont_si - rec * ksi_ion_norm * coef_prad_si
+
+    ne_si = r0_corr * n0
+    if (
+        not layout.full_mhd
+        and physics.modular.impurities
+        and physics.modular.impurities[0].table is not None
+    ):
+        m = physics.modular
+        enabled = (ne_si > m.ne_si_min) & (raw_ev > m.te_ev_min)
+        frad_bg = jnp.zeros_like(r0)
+        for item in m.impurities:
+            bg_density = item.density
+            if item.profile is not None:
+                if psi_n is None:
+                    raise ValueError(
+                        "Normalized flux is required for profiled background impurities"
+                    )
+                bg_density = bg_density * item.profile.sample(psi_n)
+            active = enabled & (bg_density > 0.0)
+            rate, _ = item.table.coefficient(
+                jnp.where(active, ne_si, 1.0e18),
+                jnp.where(active, jnp.maximum(corr_ev, 1.0e-30), 1.0),
+                tangent=False,
+            )
+            frad_bg += jnp.where(active, bg_density * rate, 0.0)
+        bg_power = ne_si * frad_bg
+    else:
+        if not layout.full_mhd and physics.modular.impurities:
+            nimp_bg = physics.modular.impurities[0].density
+        else:
+            nimp_bg = physics.neutrals.nimp_bg
+        active = (nimp_bg > 0.0) & (corr_ev > 0.0)
+        safe_ev = jnp.where(active, corr_ev, 20.0)
+        bg_power = jnp.where(
+            active,
+            ((2.0 / 3.0) / (gamma - 1.0))
+            * ne_si
+            * nimp_bg
+            * 2.4e-31
+            * jnp.exp(-((jnp.log(safe_ev / 20.0) / 0.8) ** 2)),
+            0.0,
+        )
+
+    rad = r0_corr * rn0_corr * line_si + r0_corr**2 * cont_si + bg_power
+    cool = r0_corr * rn0_corr * line_si + r0_corr**2 * cont_corr_si + bg_power
+    p_ion = ksi_ion_norm * r0_corr * rn0_corr * ion * coef_prad_si
+    return rad, cool, p_ion
 
 
 def _full_current(r, geometry, derivatives):
@@ -78,8 +184,9 @@ def volume_integrals(
     Particle counts are in particles, energies in joules and current in A.
     Wmag_tot uses the poloidal flux gradient. JOREK's reduced-flow integrals
     have no u or vpar in Model 710. Use harmonic_energies for its complete
-    vector magnetic and kinetic diagnostics. An evolving Model 750 impurity
-    needs its physics settings for charge-dependent pressures and radiation.
+    vector magnetic and kinetic diagnostics. Evolving Model 600 and 750
+    impurities require matching physics settings for charge-dependent pressures
+    and radiation; neutral-only runs also use physics when supplied.
     """
     # jorek2_main records the last equilibrium search and the updated
     # fields together. During an advance the flux surface is one step older.
@@ -98,12 +205,23 @@ def volume_integrals(
 
     layout = state.layout
     full = layout.full_mhd
-    active = layout.model == 750 and layout.impurities
-    if active:
+    active_imp = layout.impurities
+    active_neut = layout.neutrals and not layout.impurities and physics is not None
+    if active_imp:
         if physics is None or physics.layout != layout:
-            raise ValueError("Supply matching Model 750 physics for impurity integrals")
+            raise ValueError(f"Supply matching Model {layout.model} physics for impurity integrals")
+    elif physics is not None and physics.layout != layout:
+        raise ValueError(f"Supply matching Model {layout.model} physics for volume integrals")
+    if active_imp or active_neut:
         normalization = physics.two_temperature or physics.modular
-        central_density, gamma = normalization.central_density, physics.gamma
+        central_density = normalization.central_density
+        if full:
+            gamma = physics.gamma
+    need_psi_n = (
+        (active_imp or active_neut)
+        and not full
+        and any(item.profile is not None for item in physics.modular.impurities)
+    )
     for start, r, z, area, v, dr, dz, current in _samples(state):
         psi = v[0]
         rho = v[layout.rho]
@@ -120,18 +238,27 @@ def volume_integrals(
             inside &= ~np.repeat(private, 16)[:, None]
         dv = 2 * np.pi * r * area / state.n_plane
         dmag = dv * (dr[0] ** 2 + dz[0] ** 2) / (2 * _MU_ZERO * r**2)
-        if active:
-            ni, ne, power, energy = map(np.asarray, impurity_integrands(v, physics))
+        psi_n = (psi - axis) / (bnd - axis) if need_psi_n else None
+        if active_imp:
+            if full:
+                ni, ne, power, energy = map(np.asarray, impurity750_integrands(v, physics))
+            else:
+                ni, ne, power, energy = map(np.asarray, impurity600_integrands(v, physics, psi_n))
             dpart = dv * (rho - v[layout.rhoimp]) * central_density * 1.0e20
             di = dv * ni * ti / (_MU_ZERO * (gamma - 1))
             de = dv * ne * te / (_MU_ZERO * (gamma - 1))
+            add("xtime_rad_power", dv * power)
             if not layout.neutrals:
-                add("xtime_rad_power", dv * power)
                 add("xtime_E_ion", dv * energy)
         else:
             dpart = dv * rho * central_density * 1e20
             heat = dv * rho / (_MU_ZERO * (gamma - 1))
             di, de = heat * ti, heat * te
+            if active_neut:
+                rad, cool, p_ion = map(np.asarray, _neutral_integrands(v, physics, psi_n))
+                add("xtime_rad_power", dv * rad)
+                add("xtime_rad_cooling_power", dv * cool)
+                add("xtime_E_ion_power", dv * p_ion)
         # The full-MHD current and its inside/outside test use only the
         # constant harmonic. Split this plane-independent integral once.
         amp = -current * area / (_MU_ZERO * r * current.shape[1])
@@ -155,6 +282,10 @@ def volume_integrals(
             b2 = (f0**2 + dr[0] ** 2 + dz[0] ** 2) / r**2
             add("kin_par_tot_t", dv * rho * v[layout.vpar] ** 2 * b2 / (2 * _MU_ZERO))
     totals.update(psi_axis_t=axis, R_axis_t=ra, Z_axis_t=za, psi_bnd_t=bnd, R_bnd_t=rb, Z_bnd_t=zb)
+    if active_imp:
+        totals["xtime_rad_cooling_power"] = 0.0
+        if layout.neutrals:
+            totals["xtime_E_ion_power"] = 0.0
     totals.setdefault("kin_perp_tot_t", 0.0)
     totals.setdefault("kin_par_tot_t", 0.0)
     totals["thermal_tot_t"] = totals["thermal_i_tot_t"] + totals["thermal_e_tot_t"]

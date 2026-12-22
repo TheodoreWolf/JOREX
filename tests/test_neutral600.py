@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from jorex import (
+    BackgroundImpurity,
     FieldLayout,
     FluidNeutrals,
     JorekHistory,
@@ -20,6 +21,7 @@ from jorex import (
     load_namelist,
     load_restart,
     prepare_stepper,
+    volume_integrals,
     write_checkpoint,
 )
 from jorex.models.model199 import Profiles, _ParallelPoint, _point_system
@@ -172,7 +174,7 @@ def test_particle_momentum_and_pressure_balance(rn, synthetic_element):
     np.testing.assert_allclose(history - rhs, zero.at[0, 7].set(0.01))
 
 
-def test_signed_jorek_evolution_and_ionization_control(case):
+def test_signed_jorek_evolution_and_ionization_control(case, tmp_path):
     name, state, cfg = case
     solver = prepare_stepper(state, batch_size=4, **cfg.solver_options)
     p = cfg.physics
@@ -182,15 +184,47 @@ def test_signed_jorek_evolution_and_ionization_control(case):
         physics = replace(p, neutrals=replace(p.neutrals, ksi_ion=cost))
         return solver.step(v, d, physics=physics)
 
-    def evolve(cost):
+    def evolve(cost, history=None):
         v, d = state.values, state.deltas
+        cur = state
         out = []
-        for _ in cfg.timesteps:
+        for i, dt in enumerate(cfg.timesteps, 1):
             v, d = step(v, d, cost)
+            if history is not None:
+                cur = replace(
+                    cur,
+                    values=np.asarray(v),
+                    deltas=np.asarray(d),
+                    index_now=i,
+                    t_now=cur.t_now + dt,
+                    tstep=dt,
+                )
+                history.append(cur)
             out.append(np.asarray(v)[:, :, 0, 4:])
         return np.stack(out)
 
-    active = evolve(p.neutrals.ksi_ion)
+    history = JorekHistory(state, cfg)
+    active = evolve(p.neutrals.ksi_ion, history=history)
+    out_path = tmp_path / f"neutral_{name}.h5"
+    history.write(out_path)
+    expected_hist = (
+        {
+            "xtime_E_ion": [0.13964335, 0.27861736, 0.41692490],
+            "xtime_E_ion_power": [7180072.46520703, 7145656.67343009, 7111388.67507845],
+            "xtime_rad_cooling_power": [3773109.48457204, 3755485.68798089, 3737928.59581998],
+            "xtime_radiation": [0.07341291, 0.14648307, 0.21921176],
+        }
+        if name == "1t"
+        else {
+            "xtime_E_ion": [0.13964133, 0.27861132, 0.41691289],
+            "xtime_E_ion_power": [7179968.27721241, 7145450.25710623, 7111081.96244112],
+            "xtime_rad_cooling_power": [3773070.42153757, 3755408.34701025, 3737813.75078442],
+            "xtime_radiation": [0.07341215, 0.14648080, 0.21920726],
+        }
+    )
+    with h5py.File(out_path) as f:
+        for key, ref_arr in expected_hist.items():
+            np.testing.assert_allclose(f[key][:], ref_arr, rtol=1e-7, err_msg=key)
     control = evolve(0.0)
     change = active - state.values[:, :, 0, 4:]
     response = active[-1] - control[-1]
@@ -204,3 +238,65 @@ def test_signed_jorek_evolution_and_ionization_control(case):
             for k in range(expected.shape[-1]):
                 error = np.linalg.norm(actual[..., k] - expected[..., k])
                 assert error < 1.0e-5 * np.linalg.norm(expected[..., k])
+
+
+def test_neutral_diagnostics_and_history_preservation(case, tmp_path):
+    """Neutral radiation/ionization histories match JOREK and survive restart rewrites."""
+    name, state, cfg = case
+    p = cfg.physics
+    totals = volume_integrals(state, f0=p.f0, physics=p)
+    assert totals["xtime_rad_power"] > totals["xtime_rad_cooling_power"] > 0.0
+    assert totals["xtime_E_ion_power"] > 0.0
+
+    # Analytic background argon adds equally to radiation and cooling power.
+    argon = replace(p, modular=replace(p.modular, impurities=(BackgroundImpurity(1.0e17, None),)))
+    with_bg = volume_integrals(state, f0=p.f0, physics=argon)
+    diff_rad = with_bg["xtime_rad_power"] - totals["xtime_rad_power"]
+    diff_cool = with_bg["xtime_rad_cooling_power"] - totals["xtime_rad_cooling_power"]
+    assert diff_rad > 0.0
+    np.testing.assert_allclose(diff_rad, diff_cool, rtol=1e-13)
+    np.testing.assert_allclose(
+        with_bg["xtime_E_ion_power"], totals["xtime_E_ion_power"], rtol=1e-13
+    )
+
+    # Record step 1, rewrite bit-for-bit, then append step 2 without NaNs.
+    step1 = replace(state, index_now=1, t_now=0.1, tstep=0.1)
+    step2 = replace(state, index_now=2, t_now=0.2, tstep=0.1)
+    first_path = tmp_path / f"{name}_step1.h5"
+    rewritten_path = tmp_path / f"{name}_rewritten.h5"
+    second_path = tmp_path / f"{name}_step2.h5"
+
+    h1 = JorekHistory(state, cfg)
+    h1.append(step1)
+    h1.write(first_path)
+
+    # Pure rewrite must preserve all 4 neutral history datasets bit-for-bit.
+    JorekHistory(load_restart(first_path), cfg, source=first_path).write(rewritten_path)
+    channels = (
+        "xtime_radiation",
+        "xtime_rad_power",
+        "xtime_rad_cooling_power",
+        "xtime_E_ion",
+        "xtime_E_ion_power",
+    )
+    with h5py.File(first_path) as f1, h5py.File(rewritten_path) as f2:
+        for key in channels:
+            assert key in f2
+            assert np.isfinite(f2[key][:]).all(), key
+            np.testing.assert_array_equal(f2[key][:], f1[key][:])
+
+    # Resuming and appending accumulates cleanly from the restored cumulative totals.
+    h2 = JorekHistory(load_restart(rewritten_path), cfg, source=rewritten_path)
+    h2.append(step2)
+    h2.write(second_path)
+    with h5py.File(second_path) as f:
+        t_norm = float(f["t_norm"][0])
+        for key in channels:
+            assert f[key].shape == (2,), key
+            assert np.isfinite(f[key][:]).all(), key
+        np.testing.assert_allclose(
+            f["xtime_radiation"][:], np.cumsum(0.1 * t_norm * f["xtime_rad_power"][:]), rtol=1e-14
+        )
+        np.testing.assert_allclose(
+            f["xtime_E_ion"][:], np.cumsum(0.1 * t_norm * f["xtime_E_ion_power"][:]), rtol=1e-14
+        )

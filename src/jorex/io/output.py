@@ -197,7 +197,7 @@ def _parameters(state, physics, config):
         "r_geo": getattr(config, "r_geo", 10.0),
         "gamma": physics.gamma if full else 5.0 / 3.0,
     }
-    if state.model == 750 and state.impurities:
+    if state.impurities or state.neutrals:
         options["physics"] = physics
     return scalars, options
 
@@ -224,7 +224,7 @@ class JorekHistory:
         self._mesh = _topology(initial)
         self._state = initial
         self._history = {key: [] for key in [*_SCALARS, *_XPOINT, "energies"]}
-        if initial.model == 750 and initial.impurities:
+        if initial.neutrals or initial.impurities:
             # mod_import_restart reads these histories unconditionally.
             for key in (
                 "xtime_radiation",
@@ -328,8 +328,13 @@ class JorekHistory:
             row["xtime_radiation"] = (
                 previous + state.tstep * self._meta["t_norm"] * row["xtime_rad_power"]
             )
-            # The separate cooling channel accumulates neutral losses only.
-            row["xtime_rad_cooling_power"] = 0.0
+            row.setdefault("xtime_rad_cooling_power", 0.0)
+        if state.neutrals and "xtime_E_ion_power" in row:
+            history = self._history["xtime_E_ion"]
+            previous = history[-1] if history else 0.0
+            row["xtime_E_ion"] = (
+                previous + state.tstep * self._meta["t_norm"] * row["xtime_E_ion_power"]
+            )
         row.update(xtime=state.t_now, energies=harmonic_energies(state))
         row.update({key: np.zeros(2) for key in _XPOINT})
         for key, values in self._history.items():
@@ -344,7 +349,7 @@ class JorekHistory:
             return
         dt = h["xtime"][-1] - h["xtime"][-2]
         rates = _RATES
-        if "xtime_E_ion" in h and not self._state.neutrals:
+        if "xtime_E_ion" in h and self._state.impurities:
             rates = {**rates, "xtime_E_ion_power": "xtime_E_ion"}
         for name, field in rates.items():
             y = h[field]

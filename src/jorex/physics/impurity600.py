@@ -1,5 +1,6 @@
 """Model 600 coronal impurity, charge-dependent transport and energy transfer."""
 
+import warnings
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -37,6 +38,13 @@ class Impurity600:
             check_real(getattr(self, name), name, nonnegative=True)
         for name in ("constant_source", "density_threshold", "total_threshold"):
             check_real(getattr(self, name), name)
+        if self.table.species not in ("Ar", "Ne"):
+            warnings.warn(
+                f"Model 600 impurity species {self.table.species!r} has no explicit atomic mass "
+                "in JOREK; falling back to 2.0 u (D2 mass)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def diffusion(self, fields, flux, d, d_par, cutoffs):
         """Apply the main, impurity and total mass thresholds in JOREK order."""
@@ -261,3 +269,79 @@ def impurity_coefficients(fields, physics, d_perp, d_par):
         d_par,
     )
     return point, resistivity
+
+
+@jax.jit
+def impurity_integrands(values, physics, psi_n=None):
+    """Return thermal density factors, W/m³ radiated and J/m³ ionization for Model 600.
+
+    Matches diagnostics/mod_integrals3D.f90: uses exact central_mass / A without
+    the legacy evolution ratio, uncorrected Te_eV for background ADAS species,
+    and no 0.1 eV cutoff on the diagnostic charge moment.
+    """
+    flow, m, split = physics.parallel, physics.modular, physics.two_temperature
+    table = physics.impurity.table
+    norm = m if split is None else split
+    n0 = norm.central_density * 1.0e20
+    unit = _CHARGE * _MU_ZERO * n0
+    ratio = norm.central_mass / {"Ar": 40.0, "Ne": 20.0}.get(table.species, 2.0)
+
+    layout = physics.layout
+    rho = values[layout.rho]
+    ri = values[layout.rhoimp]
+    rho_corr = corr_neg_temp(
+        rho,
+        t_1=flow.rho_1,
+        t_min_neg=flow.rho_min_neg,
+        corr_neg_temp_coef=flow.corr_neg_dens_coef,
+    )
+    ri_corr = corr_neg_temp(
+        ri,
+        t_1=flow.rho_1,
+        t_min_neg=flow.rho_min_neg,
+        corr_neg_temp_coef=(0.0, 1.0e-5),
+    )
+
+    fraction = 1.0 if split is not None else 0.5
+    raw_t = values[layout.te]
+    raw_ev = fraction * raw_t / unit
+    corr_ev = fraction * reduced_temperature(raw_t, physics) / unit
+    z, _, _, _, _, cost, _ = table.charge_moments(corr_ev)
+
+    alpha_i = ratio - 1.0
+    alpha_e = ratio * z - 1.0
+    if split is not None:
+        ni = rho + alpha_i * ri
+        ne = rho + alpha_e * ri
+    else:
+        ni = ne = rho + 0.5 * (alpha_i + alpha_e) * ri
+
+    ne_si = jnp.maximum((rho_corr + alpha_e * ri_corr) * n0, 1.0e16)
+    enabled = (ne_si > m.ne_si_min) & (raw_ev > m.te_ev_min)
+    main_active = enabled & (ri > m.rn0_min)
+    main_rate, _ = table.coefficient(
+        ne_si, jnp.where(main_active, jnp.maximum(corr_ev, 1.0e-30), 1.0), tangent=False
+    )
+    power = jnp.where(main_active, main_rate * ratio * ri_corr * n0, 0.0)
+    raw_te = jnp.where(enabled, raw_ev, 1.0)
+    for item in m.impurities:
+        if item.table is not None:
+            bg_density = item.density
+            if item.profile is not None:
+                if psi_n is None:
+                    raise ValueError(
+                        "Normalized flux is required for profiled background impurities"
+                    )
+                bg_density = bg_density * item.profile.sample(psi_n)
+            bg_active = enabled & (bg_density > 0.0)
+            rate, _ = item.table.coefficient(
+                ne_si, jnp.where(bg_active, raw_te, 1.0), tangent=False
+            )
+            power += jnp.where(bg_active, bg_density * rate, 0.0)
+    power = jnp.where(enabled, ne_si * power, 0.0)
+
+    if table.ionization is not None:
+        energy = (ri * cost * ratio + (rho - ri) * 13.6) * _CHARGE * n0
+    else:
+        energy = jnp.zeros_like(rho)
+    return ni, ne, power, energy

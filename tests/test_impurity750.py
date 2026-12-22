@@ -161,6 +161,83 @@ def test_adas_background_and_diagnostic_cutoff(tables):
     np.testing.assert_allclose(power, [2.0e3, 2.002e6], rtol=1e-13)
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_cold_edge_background_uses_raw_te(tmp_path, separate):
+    """mod_integrals3D evaluates main impurity at Te_corr_eV and backgrounds at raw Te_eV."""
+    # Temperature-dependent plt so corrected Te and raw Te yield distinct rates.
+    for suffix in ("12_h", "96_ne"):
+        z = 1 if suffix == "12_h" else 10
+        for kind in ("scd", "acd", "plt", "prb"):
+            rows = [f"{z} 2 3 1 {z}", "------", "12 15", "0 2 5"]
+            for k in range(1, z + 1):
+                rows.append(f"----/ Z1= {k} /")
+                for t in (0, 2, 5):
+                    val = (-27.0 + 0.4 * t) if kind == "plt" else (-28.0 if kind == "prb" else -8.0)
+                    rows.append(f"{val} {val}")
+            (tmp_path / f"{kind}{suffix}.dat").write_text("\n".join(rows) + "\n")
+    path = tmp_path / "input"
+    u = _CHARGE * _MU_ZERO * 1.0e20
+    # Set T_1 (or Ti_1+Te_1) to 60 eV so raw Te = 10 eV > te_ev_min=5 eV sits inside continuation.
+    temp_keys = f"ti_1={30 * u}, te_1={30 * u}" if separate else f"t_1={60 * u}"
+    path.write_text(
+        f"&in1 with_impurities=.true., imp_type='Ne','H', n_adas=2, {temp_keys}, "
+        "central_mass=2., rho_1=1.d-4, te_ev_min=5., nimp_bg=0.,5.d17 /"
+    )
+    p = load_namelist(path, 750, two_temperature=separate).physics
+    raw_ev = 10.0
+    it = 8 if separate else 7
+    raw_t = (1.0 if separate else 2.0) * raw_ev * u
+    from jorex.physics.transport import corr_neg_temp
+
+    factor = 2.0 if separate else 1.0
+    corrected = float(corr_neg_temp(raw_t * factor, t_1=p.profile.t1) / factor)
+    corr_ev = corrected * factor / (2.0 * u)
+    assert corr_ev > raw_ev * 1.5
+
+    # Compare background-only point (ri=1e-8, on strict cutoff) and main+background point (ri=0.05).
+    ri = jnp.array([1.0e-8, 0.05])
+    v = jnp.zeros((p.n_fields, 2)).at[6].set(1.0).at[it].set(raw_t).at[-1].set(ri)
+    _, _, power, _ = impurity_integrands(v, p)
+
+    bg_table = p.impurity.backgrounds[0].table
+    main_table = p.impurity.table
+    charge = charge_state(v.at[it].set(corrected), p, diagnostic=True)
+    rho_corr = corr_neg_temp(jnp.array(1.0), t_1=p.profile.density.edge)
+    ri_corr = corr_neg_temp(ri, t_1=p.profile.density.edge, corr_neg_temp_coef=(0.0, 1e-5))
+    ne_si = (rho_corr + charge.alpha_e * ri_corr) * 1.0e20
+
+    bg_raw, _ = bg_table.coefficient(ne_si, raw_ev, tangent=False)
+    bg_corr, _ = bg_table.coefficient(ne_si, corr_ev, tangent=False)
+    assert not np.allclose(bg_raw, bg_corr, rtol=1e-2, atol=0.0)
+    np.testing.assert_allclose(power[0], ne_si[0] * 5.0e17 * bg_raw[0], rtol=1e-13)
+
+    # At point 1, main impurity uses corr_ev while background still uses raw_ev.
+    main_corr, _ = main_table.coefficient(ne_si[1], corr_ev, tangent=False)
+    expected1 = ne_si[1] * (main_corr * charge.ratio * ri_corr[1] * 1.0e20 + 5.0e17 * bg_raw[1])
+    np.testing.assert_allclose(power[1], expected1, rtol=1e-13)
+
+
+def test_mass_fallback_warning_model750(tmp_path):
+    for suffix, z in (("12_h", 1), ("96_ne", 10)):
+        for kind in ("scd", "acd", "plt", "prb"):
+            val = -27 if kind in ("plt", "prb") else -8
+            rows = [f"{z} 2 3 1 {z}", "------", "12 15", "0 2 5"]
+            for k in range(1, z + 1):
+                rows.append(f"----/ Z1= {k} /")
+                rows += [f"{val} {val}"] * 3
+            (tmp_path / f"{kind}{suffix}.dat").write_text("\n".join(rows))
+    deut = read_adas(tmp_path, "D")
+    ne = read_adas(tmp_path, "Ne")
+    with pytest.warns(RuntimeWarning, match="2.0 u"):
+        FullMHD(modular=FullTransport(), impurity=Impurity750(deut))
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        FullMHD(modular=FullTransport(), impurity=Impurity750(ne))
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
 def test_coulomb_log_uses_electron_density(tables):
     p = _case(tables, True)
     p = replace(p, modular=replace(p.modular, eta_coul_log_dep=True))

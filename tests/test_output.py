@@ -189,3 +189,54 @@ def test_jorek_cli(tmp_path, monkeypatch):
     with h5py.File(path) as f:
         assert f["RCS_version"][0] == b"JOREX"
         assert "neighbours" in f and "energies" not in f
+
+
+@pytest.mark.parametrize("folder", ["neutral_750", "neutral_single_750"])
+def test_model750_neutral_restart_history_preservation(tmp_path, folder):
+    """Model 750 neutral-only restarts preserve and accumulate all 4 history datasets."""
+    source = TRAJ / folder / "initial.h5"
+    initial = load_restart(source, neutrals=True)
+    config = load_namelist(source.parent / "input", initial)
+    from jorex import volume_integrals
+
+    base = volume_integrals(initial, f0=config.physics.profile.f0, physics=config.physics)
+    width = base["psi_bnd_t"] - base["psi_axis_t"]
+    step1 = replace(initial, index_now=1, t_now=0.08, tstep=0.08, initial_flux_width=width)
+    step2 = replace(initial, index_now=2, t_now=0.16, tstep=0.08, initial_flux_width=width)
+
+    p1 = tmp_path / f"{folder}_1.h5"
+    pr = tmp_path / f"{folder}_rewritten.h5"
+    p2 = tmp_path / f"{folder}_2.h5"
+
+    h1 = JorekHistory(initial, config, source=source)
+    h1.append(step1)
+    h1.write(p1)
+
+    JorekHistory(load_restart(p1), config, source=p1).write(pr)
+    channels = (
+        "xtime_radiation",
+        "xtime_rad_power",
+        "xtime_rad_cooling_power",
+        "xtime_E_ion",
+        "xtime_E_ion_power",
+    )
+    with h5py.File(p1) as orig, h5py.File(pr) as rewritten:
+        for key in channels:
+            assert key in rewritten
+            assert np.isfinite(rewritten[key][:]).all(), key
+            np.testing.assert_array_equal(rewritten[key][:], orig[key][:])
+
+    h2 = JorekHistory(load_restart(pr), config, source=pr)
+    h2.append(step2)
+    h2.write(p2)
+    with h5py.File(p2) as f:
+        t_norm = float(f["t_norm"][0])
+        for key in channels:
+            assert f[key].shape == (2,), key
+            assert np.isfinite(f[key][:]).all(), key
+        np.testing.assert_allclose(
+            f["xtime_radiation"][:], np.cumsum(0.08 * t_norm * f["xtime_rad_power"][:]), rtol=1e-14
+        )
+        np.testing.assert_allclose(
+            f["xtime_E_ion"][:], np.cumsum(0.08 * t_norm * f["xtime_E_ion_power"][:]), rtol=1e-14
+        )

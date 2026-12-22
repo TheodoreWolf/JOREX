@@ -11,11 +11,13 @@ import numpy as np
 import pytest
 
 from jorex import (
+    BackgroundImpurity,
     ChargeExchangeFeedback,
     FieldLayout,
     Impurity600,
     JorekHistory,
     ModularTransport,
+    NumericalProfile,
     ParallelFlow,
     ReducedMHD,
     compare_physics,
@@ -24,9 +26,10 @@ from jorex import (
     load_restart,
     prepare_stepper,
     read_adas,
+    volume_integrals,
     write_checkpoint,
 )
-from jorex.physics.impurity600 import impurity_coefficients, mass_factors
+from jorex.physics.impurity600 import impurity_coefficients, impurity_integrands, mass_factors
 from jorex.physics.two_temperature import _CHARGE, _MU_ZERO
 
 DATA = Path(__file__).parent / "data/impurity600"
@@ -261,9 +264,63 @@ def test_neon_trajectories_and_signed_controls(n, tmp_path):
     for file in files:
         (tables / file).symlink_to((Path(folder) / file).resolve())
     state, cfg = _case(tmp_path, n)
-    evolve = _trajectory(state, cfg)
+    solver = prepare_stepper(state, batch_size=4, **cfg.solver_options)
+    step = jax.jit(solver.step)
+
+    def evolve(physics, history=None):
+        v, d = state.values, state.deltas
+        cur = state
+        out = []
+        for i, dt in enumerate(cfg.timesteps, 1):
+            v, d = step(v, d, physics=physics)
+            if history is not None:
+                cur = replace(
+                    cur,
+                    values=np.asarray(v),
+                    deltas=np.asarray(d),
+                    index_now=i,
+                    t_now=cur.t_now + dt,
+                    tstep=dt,
+                )
+                history.append(cur)
+            out.append(np.asarray(v)[:, :, 0, 4:])
+        return np.stack(out)
+
     p = cfg.physics
-    active = evolve(p)
+    history = JorekHistory(state, cfg)
+    active = evolve(p, history=history)
+    out_path = tmp_path / f"neon{n}_history.h5"
+    history.write(out_path)
+    # Archived JOREK mod_integrals3D.f90 values for neon1 (1T) and neon2 (2T) steps 1-3.
+    expected_diag = (
+        {
+            "density_tot_t": [4.80643592851885e21, 4.80643594959921e21, 4.80643598217434e21],
+            "thermal_tot_t": [41882.8060728527, 41882.244229783, 41881.6788231768],
+            "thermal_i_tot_t": [20941.4030364264, 20941.1221148915, 20940.8394115884],
+            "thermal_e_tot_t": [20941.4030364264, 20941.1221148915, 20940.8394115884],
+            "E_tot_t": [104728.166369038, 104727.603857362, 104727.037793223],
+            "beta_p_t": [0.4044276864857, 0.404422262390177, 0.404416804792699],
+            "xtime_rad_power": [9300923.15858547, 9372964.09955674, 9444438.68039026],
+            "xtime_radiation": [0.602970743021051, 1.21061183746472, 1.82288656669684],
+            "xtime_E_ion": [0.0, 0.0, 0.0],
+        }
+        if n == 1
+        else {
+            "density_tot_t": [4.806435928527e21, 4.80643594963162e21, 4.80643598224683e21],
+            "thermal_tot_t": [47384.4902231374, 47383.9293646019, 47383.3649068808],
+            "thermal_i_tot_t": [26340.9276374895, 26338.8486949466, 26336.7709560275],
+            "thermal_e_tot_t": [21043.562585648, 21045.0806696553, 21046.5939508534],
+            "E_tot_t": [111602.182761525, 111601.621228979, 111601.056107274],
+            "beta_p_t": [0.444219695676796, 0.444214439074827, 0.444209149761054],
+            "xtime_rad_power": [9309944.50891908, 9382871.66428241, 9455245.39895247],
+            "xtime_radiation": [0.603555589301465, 1.21183898253229, 1.82481430191121],
+            "xtime_E_ion": [0.0, 0.0, 0.0],
+        }
+    )
+    with h5py.File(out_path) as f:
+        for key, ref_arr in expected_diag.items():
+            np.testing.assert_allclose(f[key][:], ref_arr, rtol=1e-9, atol=1e-12, err_msg=key)
+        np.testing.assert_array_equal(f["xtime_rad_cooling_power"][:], 0.0)
     te = state.layout.te - 4
     with np.load(DATA / f"{n}t.npz") as ref:
         delta = active - state.values[:, :, 0, 4:]
@@ -341,3 +398,151 @@ def test_combined_neutral_impurity_trajectory(tmp_path):
         _check_fields(delta, ref["delta"])
         _check_fields(delta[:, :, 1:], ref["delta"][:, :, 1:])
     assert delta[-1, 0, 0, -2] < -5e-4 and delta[-1, 0, 0, -1] > 6e-4
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_model600_impurity_integrands_and_volume_integrals(tmp_path, n):
+    _polynomial_tables(tmp_path / "adas")
+    state, cfg = _case(tmp_path, n)
+    table_ne = read_adas(tmp_path / "adas", "Ne", ionization=True)
+    table_d = read_adas(tmp_path / "adas", "D")
+    profile = NumericalProfile((0.0, 0.5, 1.0), (1.0, 0.5, 0.0))
+    bg = BackgroundImpurity(2.0e16, table_d, profile)
+    p = replace(
+        cfg.physics,
+        t_1=1.0e-3,
+        modular=replace(cfg.physics.modular, impurities=(bg,), te_ev_min=1.0, rn0_min=1.0e-8),
+        impurity=replace(cfg.physics.impurity, table=table_ne),
+    )
+    norm = p.two_temperature if n == 2 else p.modular
+    n0 = norm.central_density * 1.0e20
+    unit = _CHARGE * _MU_ZERO * n0
+    ratio = norm.central_mass / 20.0  # Exact mod_integrals3D ratio without legacy factor.
+    assert not np.isclose(ratio, mass_factors("Ne", norm.central_mass)[1])
+
+    # Choose raw Te above te_ev_min but below t_1 so continuation lifts corr_ev > raw_ev.
+    raw_ev = 10.0
+    raw_t = (1.0 if n == 2 else 2.0) * raw_ev * unit
+    assert (2.0 if n == 2 else 1.0) * raw_t < p.t_1
+    rho = jnp.array([1.0, 1.0])
+    ri = jnp.array([1.0e-8, 0.05])  # First point sits on the strict rn0_min cutoff.
+    v = jnp.zeros((p.n_fields, 2)).at[p.layout.rho].set(rho).at[p.layout.te].set(raw_t)
+    if n == 2:
+        v = v.at[p.layout.ti].set(1.5 * raw_t)
+    v = v.at[p.layout.rhoimp].set(ri)
+    psi_n = jnp.array([0.0, 0.5])
+
+    ni, ne, power, energy = impurity_integrands(v, p, psi_n)
+    from jorex.physics.transport import corr_neg_temp, reduced_temperature
+
+    corr_ev = float((1.0 if n == 2 else 0.5) * reduced_temperature(raw_t, p) / unit)
+    assert corr_ev > raw_ev * 1.05
+    z, _, _, _, _, cost, _ = table_ne.charge_moments(corr_ev)
+    expected_ni = rho + (ratio - 1.0) * ri
+    expected_ne = rho + (ratio * z - 1.0) * ri
+    if n == 2:
+        np.testing.assert_allclose(ni, expected_ni, rtol=1e-13)
+        np.testing.assert_allclose(ne, expected_ne, rtol=1e-13)
+    else:
+        np.testing.assert_allclose(ni, 0.5 * (expected_ni + expected_ne), rtol=1e-13)
+        np.testing.assert_array_equal(ni, ne)
+
+    rho_corr = corr_neg_temp(
+        rho,
+        t_1=p.parallel.rho_1,
+        t_min_neg=p.parallel.rho_min_neg,
+        corr_neg_temp_coef=p.parallel.corr_neg_dens_coef,
+    )
+    ri_corr = corr_neg_temp(
+        ri,
+        t_1=p.parallel.rho_1,
+        t_min_neg=p.parallel.rho_min_neg,
+        corr_neg_temp_coef=(0.0, 1.0e-5),
+    )
+    ne_si = jnp.maximum((rho_corr + (ratio * z - 1.0) * ri_corr) * n0, 1.0e16)
+    main_rate, _ = table_ne.coefficient(ne_si, corr_ev, tangent=False)
+    bg_rate_raw, _ = table_d.coefficient(ne_si, raw_ev, tangent=False)
+    bg_rate_corr, _ = table_d.coefficient(ne_si, corr_ev, tangent=False)
+    assert not np.allclose(bg_rate_raw, bg_rate_corr, rtol=1e-2, atol=0.0)
+    expected_power = ne_si * (
+        jnp.where(ri > 1.0e-8, main_rate * ratio * ri_corr * n0, 0.0)
+        + jnp.array([1.0, 0.5]) * 2.0e16 * bg_rate_raw
+    )
+    np.testing.assert_allclose(power, expected_power, rtol=1e-13)
+    expected_energy = (ri * cost * ratio + (rho - ri) * 13.6) * _CHARGE * n0
+    np.testing.assert_allclose(energy, expected_energy, rtol=1e-13)
+
+    # Volume integrals require matching physics and subtract rhoimp from main-ion density.
+    with pytest.raises(ValueError, match="Model 600 physics"):
+        volume_integrals(state, f0=p.f0)
+    totals = volume_integrals(state, f0=p.f0, physics=p)
+    assert totals["xtime_rad_power"] > 0.0
+    assert totals["xtime_rad_cooling_power"] == 0.0
+    assert totals["xtime_E_ion"] > 0.0
+    # Removing rhoimp increases main-ion inventory and leaves kinetic energy tied to total rho.
+    zero_imp = state.values.copy()
+    zero_imp[..., -1] = 0.0
+    clean = volume_integrals(replace(state, values=zero_imp), f0=p.f0, physics=p)
+    assert totals["density_tot_t"] < clean["density_tot_t"]
+    np.testing.assert_allclose(totals["kin_perp_tot_t"], clean["kin_perp_tot_t"], rtol=1e-14)
+    np.testing.assert_allclose(totals["kin_par_tot_t"], clean["kin_par_tot_t"], rtol=1e-14)
+
+
+def test_mass_fallback_warning_model600(tmp_path):
+    _polynomial_tables(tmp_path / "adas")
+    ne = read_adas(tmp_path / "adas", "Ne")
+    deut = read_adas(tmp_path / "adas", "D")
+    with pytest.warns(RuntimeWarning, match="2.0 u"):
+        ReducedMHD(parallel=ParallelFlow(), modular=ModularTransport(), impurity=Impurity600(deut))
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ReducedMHD(parallel=ParallelFlow(), modular=ModularTransport(), impurity=Impurity600(ne))
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+@pytest.mark.parametrize("n,combined", [(1, False), (2, False), (2, True)])
+def test_model600_impurity_history_preservation(tmp_path, n, combined):
+    """Model 600 impurity and combined neutral+impurity histories survive rewrite and append."""
+    _polynomial_tables(tmp_path / "adas")
+    state, cfg = _case(tmp_path, n, combined=combined)
+    step1 = replace(state, index_now=1, t_now=0.2, tstep=0.2)
+    step2 = replace(state, index_now=2, t_now=0.4, tstep=0.2)
+    p1 = tmp_path / "step1.h5"
+    pr = tmp_path / "rewritten.h5"
+    p2 = tmp_path / "step2.h5"
+
+    h1 = JorekHistory(state, cfg)
+    h1.append(step1)
+    h1.write(p1)
+
+    JorekHistory(load_restart(p1), cfg, source=p1).write(pr)
+    with h5py.File(p1) as orig, h5py.File(pr) as rewritten:
+        for key in (
+            "xtime_radiation",
+            "xtime_rad_power",
+            "xtime_rad_cooling_power",
+            "xtime_E_ion",
+            "xtime_E_ion_power",
+        ):
+            assert key in rewritten
+            np.testing.assert_array_equal(rewritten[key][:], orig[key][:])
+
+    h2 = JorekHistory(load_restart(pr), cfg, source=pr)
+    h2.append(step2)
+    h2.write(p2)
+    with h5py.File(p2) as f:
+        t_norm = float(f["t_norm"][0])
+        for key in ("xtime_radiation", "xtime_rad_power", "xtime_rad_cooling_power", "xtime_E_ion"):
+            assert np.isfinite(f[key][:]).all(), key
+        np.testing.assert_allclose(
+            f["xtime_radiation"][:], np.cumsum(0.2 * t_norm * f["xtime_rad_power"][:]), rtol=1e-14
+        )
+        np.testing.assert_array_equal(f["xtime_rad_cooling_power"][:], 0.0)
+        if combined:
+            assert np.isfinite(f["xtime_E_ion_power"][:]).all()
+            np.testing.assert_array_equal(f["xtime_E_ion"][:], 0.0)
+            np.testing.assert_array_equal(f["xtime_E_ion_power"][:], 0.0)
+        else:
+            assert np.isfinite(f["xtime_E_ion_power"][0])

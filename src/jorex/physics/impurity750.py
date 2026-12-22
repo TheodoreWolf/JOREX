@@ -1,5 +1,6 @@
 """Evolving impurity mass density and local coronal equilibrium in Model 750."""
 
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple
@@ -93,6 +94,13 @@ class Impurity750:
                 raise ValueError("Model 750 uses uniform background species only")
             if item.table is None and (len(self.backgrounds) != 1 or self.table.species != "Ar"):
                 raise ValueError("The analytic argon term requires one Ar table")
+        if self.table.species not in ("Ar", "Ne"):
+            warnings.warn(
+                f"Model 750 impurity species {self.table.species!r} has no explicit atomic mass "
+                "in JOREK; falling back to 2.0 u (D2 mass)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
 
 class ChargeState(NamedTuple):
@@ -267,10 +275,11 @@ def impurity_integrands(values, physics):
     enabled = (density > cfg.ne_si_min) & (raw > cfg.te_ev_min)
     rate, _ = cfg.table.coefficient(density, te, tangent=False)
     power = jnp.where(ri > 1.0e-8, rate * charge.ratio * impurity * n0, 0.0)
+    raw_te = jnp.where(enabled, raw, 1.0)
     for item in cfg.backgrounds:
         if item.table is not None:
-            rate, _ = item.table.coefficient(density, te, tangent=False)
-            power += item.density * rate
+            rate, _ = item.table.coefficient(density, raw_te, tangent=False)
+            power += jnp.where(item.density > 0.0, item.density * rate, 0.0)
     power = jnp.where(enabled, density * power, 0.0)
     energy = (ri * charge.energy + (rho - ri) * charge.hydrogen) / _MU_ZERO
     return ni, ne, power, energy
