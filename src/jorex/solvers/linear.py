@@ -59,9 +59,12 @@ class NewtonHistory:
 class Solve:
     """Step increment and total Krylov iterations.
 
-    For Newton, the two Krylov residuals refer to the last correction. The
-    outer convergence test is in ``newton.relative_residuals``. An optional
-    ``linear_residual`` always evaluates the original linearized equations.
+    ``residual`` is the Krylov stopping estimate (or direct residual), while
+    ``verified_residual`` is the recomputed true preconditioned residual
+    evaluated once at convergence. For Newton, the Krylov residuals refer to
+    the last correction; the outer convergence test is in
+    ``newton.relative_residuals``. An optional ``linear_residual`` always
+    evaluates the original linearized equations.
     """
 
     increment: np.ndarray
@@ -71,6 +74,7 @@ class Solve:
     refinement: Refinement | None = None
     linear_residual: LinearResidual | None = None
     newton: NewtonHistory | None = None
+    verified_residual: float | None = None
 
 
 def _finite(x):
@@ -123,7 +127,18 @@ def _matvec(operator, vector):
     return jnp.sum(terms[gather], axis=1).ravel()
 
 
-def _krylov_mv(matvec, factors, rhs, *, restart, max_iter, rtol, atol, krylov="gmres"):
+def _krylov_mv(
+    matvec,
+    factors,
+    rhs,
+    *,
+    restart,
+    max_iter,
+    rtol,
+    atol,
+    krylov="gmres",
+    return_verified=False,
+):
     """Use the same left scaling and initial guess across Krylov methods."""
     validate_krylov(krylov, factors.groups)
     if factors.groups.direct:
@@ -135,6 +150,8 @@ def _krylov_mv(matvec, factors, rhs, *, restart, max_iter, rtol, atol, krylov="g
         finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
         converged = error <= jnp.maximum(atol, rtol * initial)
         status = jnp.where(finite, jnp.where(converged, 0, 5), 4).astype(jnp.int32)
+        if return_verified:
+            return x, jnp.int32(0), initial, error, status, error
         return x, jnp.int32(0), initial, error, status
     b = apply(factors, rhs)
 
@@ -142,7 +159,9 @@ def _krylov_mv(matvec, factors, rhs, *, restart, max_iter, rtol, atol, krylov="g
         return apply(factors, matvec(x))
 
     if krylov == "bicgstab":
-        return bicgstab(operator, b, max_iter=max_iter, rtol=rtol, atol=atol)
+        return bicgstab(
+            operator, b, max_iter=max_iter, rtol=rtol, atol=atol, return_verified=return_verified
+        )
     return gmres(
         operator,
         b,
@@ -151,10 +170,22 @@ def _krylov_mv(matvec, factors, rhs, *, restart, max_iter, rtol, atol, krylov="g
         rtol=rtol,
         atol=atol,
         flexible=krylov == "fgmres",
+        return_verified=return_verified,
     )
 
 
-def _krylov_device(operator, factors, rhs, *, restart, max_iter, rtol, atol, krylov="gmres"):
+def _krylov_device(
+    operator,
+    factors,
+    rhs,
+    *,
+    restart,
+    max_iter,
+    rtol,
+    atol,
+    krylov="gmres",
+    return_verified=False,
+):
     return _krylov_mv(
         lambda v: _matvec(operator, v),
         factors,
@@ -164,6 +195,7 @@ def _krylov_device(operator, factors, rhs, *, restart, max_iter, rtol, atol, kry
         rtol=rtol,
         atol=atol,
         krylov=krylov,
+        return_verified=return_verified,
     )
 
 
@@ -428,7 +460,7 @@ def _solve_device(
     krylov="gmres",
 ):
     """Single pure-JAX solve entry point combining Krylov iteration and optional refinement."""
-    x, iters, initial, error, status = _krylov_device(
+    x, iters, initial, error, status, verified = _krylov_device(
         operator,
         factors,
         rhs,
@@ -437,9 +469,10 @@ def _solve_device(
         rtol=rtol,
         atol=atol,
         krylov=krylov,
+        return_verified=True,
     )
     if not refinement_steps:
-        return x, iters, initial, error, status, None
+        return x, iters, initial, error, status, verified, None
 
     def correct(b):
         return _krylov_device(
@@ -472,7 +505,7 @@ def _solve_device(
         )
 
     ref_out = jax.lax.cond(status == 0, run_refine, skip_refine, None)
-    return ref_out[0], iters, initial, error, status, ref_out[1:]
+    return ref_out[0], iters, initial, error, status, verified, ref_out[1:]
 
 
 _jit_solve_device = partial(
@@ -867,7 +900,7 @@ def _solve(
 ):
     corr_restart = correction_restart or restart
     corr_max_iter = correction_max_iter or max_iter
-    x, iterations, initial, error, status, ref_out = jax.device_get(
+    x, iterations, initial, error, status, verified, ref_out = jax.device_get(
         _jit_solve_device(
             operator,
             factors,
@@ -903,4 +936,11 @@ def _solve(
             float(after),
         )
     increment = np.asarray(x)
-    return Solve(increment, iters_int, float(initial), float(error), refinement=refinement)
+    return Solve(
+        increment,
+        iters_int,
+        float(initial),
+        float(error),
+        refinement=refinement,
+        verified_residual=float(verified),
+    )

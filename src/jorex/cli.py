@@ -2,7 +2,9 @@
 
 import argparse
 import math
+import os
 import tomllib
+import uuid
 from dataclasses import replace
 from itertools import count
 from pathlib import Path
@@ -205,6 +207,11 @@ def _build_parser():
         "--save-steps", type=Path, help="New directory for checkpoints numbered by timestep"
     )
     parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="New HDF5 path atomically overwritten after each accepted step",
+    )
+    parser.add_argument(
         "--reference", type=Path, nargs="+", help="One Fortran checkpoint per step, in order"
     )
     parser.add_argument(
@@ -362,6 +369,7 @@ def _load_initial_state(parser, args):
         or args.reference
         or args.steps
         or args.save_steps
+        or args.checkpoint
     ):
         parser.error(
             "--equilibrium-only requires a fresh run and --output or --vtk without a trajectory"
@@ -452,8 +460,8 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
         not args.reference or not np.isfinite(args.b1_rtol) or args.b1_rtol < 0
     ):
         parser.error("--b1-rtol needs --reference and a finite, nonnegative tolerance")
-    if args.output_format == "jorek" and not (args.output or args.save_steps):
-        parser.error("--output-format jorek requires --output or --save-steps")
+    if args.output_format == "jorek" and not (args.output or args.save_steps or args.checkpoint):
+        parser.error("--output-format jorek requires --output, --save-steps or --checkpoint")
     if args.vtk:
         if args.vtk.exists() or (args.output and args.output.resolve() == args.vtk.resolve()):
             parser.error("Expected a new, distinct --vtk path")
@@ -470,6 +478,18 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
         parser.error("VTK sampling options require --vtk")
     if args.output and args.output.exists():
         parser.error(f"Output exists: {args.output}")
+    if args.checkpoint:
+        if args.checkpoint.exists() or args.checkpoint.is_symlink():
+            parser.error(f"Checkpoint exists: {args.checkpoint}")
+        if not args.checkpoint.parent.is_dir():
+            parser.error(f"Checkpoint parent directory does not exist: {args.checkpoint.parent}")
+        checkpoint_path = args.checkpoint.resolve()
+        if args.output and checkpoint_path == args.output.resolve():
+            parser.error("Expected distinct --checkpoint and --output paths")
+        if args.vtk and checkpoint_path == args.vtk.resolve():
+            parser.error("Expected distinct --checkpoint and --vtk paths")
+        if args.save_steps and checkpoint_path == args.save_steps.resolve():
+            parser.error("Expected distinct --checkpoint and --save-steps paths")
     try:
         families = config.mode_families if config else None
         if args.dissection_leaf_size is not None:
@@ -565,6 +585,15 @@ def _run_trajectory(
         else:
             history.write(path)
 
+    def save_atomic(path, current):
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            save(tmp, current)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
     def save_final(current):
         if args.output:
             save(args.output, current)
@@ -634,7 +663,16 @@ def _run_trajectory(
             state, info, attempts = advance_adaptive(state, control=control, **options)
             proposal = math.inf if state.tstep == ceiling else state.tstep * control.growth
         relative = info.residual / info.initial_residual if info.initial_residual else 0.0
-        details = f" dt={state.tstep:.12g} attempts={attempts}" if control else ""
+        details = ""
+        if info.verified_residual is not None:
+            verified_relative = (
+                info.verified_residual / info.initial_residual
+                if info.initial_residual
+                else info.verified_residual
+            )
+            details += f" verified_relative_preconditioned_residual={verified_relative:.9e}"
+        if control:
+            details += f" dt={state.tstep:.12g} attempts={attempts}"
         if outer := info.newton:
             details += (
                 f" newton_iterations={len(outer.damping)}"
@@ -655,6 +693,8 @@ def _run_trajectory(
         )
         if history is not None:
             history.append(state)
+        if args.checkpoint:
+            save_atomic(args.checkpoint, state)
         if args.save_steps:
             save(args.save_steps / f"{state.index_now}.h5", state)
         if args.reference:

@@ -5,6 +5,11 @@ import jax.numpy as jnp
 import jax.scipy.linalg as la
 
 KRYLOV_METHODS = ("gmres", "fgmres", "bicgstab")
+# Accept benign Givens/recurrence drift up to this factor over the stopping
+# threshold (capped below the initial residual when rtol is large, e.g. Newton),
+# or within preconditioner-amplified FP64 roundoff of ||b|| + ||T x||.
+_RESIDUAL_SLACK = 1.0e2
+_ROUNDOFF_FLOOR = 1.0e-9
 
 
 @jax.custom_batching.custom_vmap
@@ -44,11 +49,33 @@ def validate_krylov(method, mode_families=None):
         raise ValueError("A coupled direct solve cannot use a Krylov method override")
 
 
-def _finish(x, iters, initial, error, status, max_iter):
+def _finish(x, iters, initial, error, status, max_iter, operator, b, threshold, *, exact):
     # Preserve JOREK's strict iteration limit even on the last update.
     status = jnp.where((status == 0) & (iters >= max_iter), jnp.int32(3), status)
     status = jnp.where((status == 0) & (~jnp.all(jnp.isfinite(x))), jnp.int32(4), status)
-    return x, iters, initial, error, status
+    need_verify = (status == 0) & (~exact)
+
+    def verify():
+        ax = operator(x)
+        true_res = jnp.linalg.norm(b - ax)
+        b_norm = jnp.linalg.norm(b)
+        ax_norm = jnp.linalg.norm(ax)
+        slack_limit = jnp.minimum(
+            _RESIDUAL_SLACK * threshold, jnp.maximum(threshold, 0.99 * initial)
+        )
+        verify_limit = jnp.maximum(slack_limit, _ROUNDOFF_FLOOR * (b_norm + ax_norm))
+        st = jnp.where(
+            ~jnp.isfinite(true_res),
+            jnp.int32(1),
+            jnp.where(true_res > verify_limit, jnp.int32(2), jnp.int32(0)),
+        )
+        return true_res, st
+
+    def skip():
+        return error, status
+
+    verified, status = _if_needed(need_verify, verify, skip)
+    return x, iters, initial, error, status, verified
 
 
 def _flexible_direction(operator, q, image):
@@ -128,7 +155,7 @@ def _cycle(operator, r, rho, threshold, limit, *, m, flexible):
     return y @ (z if flexible else basis[:-1]), used, jnp.abs(g[used])
 
 
-def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False):
+def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False, return_verified=False):
     """Solve T x = b from x0 = b by restarted GMRES or flexible GMRES."""
     m = min(restart, max_iter)
     x0 = b
@@ -141,11 +168,11 @@ def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False):
     init_done = (~init_finite) | (rho0 < threshold)
 
     def cond(carry):
-        _x, _r, _rho, iters, _error, _status, done = carry
+        _x, _r, _rho, iters, _error, _status, done, _exact = carry
         return (~done) & (iters < max_iter)
 
     def body(carry):
-        x, r, rho, iters, _error, _status, _done = carry
+        x, r, rho, iters, _error, _status, _done, _exact = carry
         limit = jnp.minimum(m, max_iter - iters)
         dx, used, estimate = _cycle(operator, r, rho, threshold, limit, m=m, flexible=flexible)
         x_new = x + dx
@@ -160,24 +187,31 @@ def gmres(operator, b, *, restart, max_iter, rtol, atol, flexible=False):
             res_finite = jnp.isfinite(rho_next)
             st = jnp.where(res_finite, jnp.int32(0), jnp.int32(1))
             dn = (~res_finite) | (rho_next < threshold)
-            return r_next, rho_next, rho_next, st, dn
+            return r_next, rho_next, rho_next, st, dn, jnp.bool_(True)
 
         def finish_cycle():
             st = jnp.where(bad_cycle, jnp.int32(2), jnp.int32(0))
-            return r, rho, estimate, st, jnp.bool_(True)
+            return r, rho, estimate, st, jnp.bool_(True), jnp.bool_(False)
 
-        r_out, rho_out, error_out, status_out, done_out = _if_needed(
+        r_out, rho_out, error_out, status_out, done_out, exact_out = _if_needed(
             need_residual, next_residual, finish_cycle
         )
-        return x_new, r_out, rho_out, iters_new, error_out, status_out, done_out
+        return x_new, r_out, rho_out, iters_new, error_out, status_out, done_out, exact_out
 
-    x, _r, _rho, iters, error, status, _done = jax.lax.while_loop(
-        cond, body, (x0, r0, rho0, jnp.int32(0), rho0, init_status, init_done)
+    x, _r, _rho, iters, error, status, _done, exact = jax.lax.while_loop(
+        cond,
+        body,
+        (x0, r0, rho0, jnp.int32(0), rho0, init_status, init_done, jnp.bool_(True)),
     )
-    return _finish(x, iters, initial, error, status, max_iter)
+    x, iters, initial, error, status, verified = _finish(
+        x, iters, initial, error, status, max_iter, operator, b, threshold, exact=exact
+    )
+    if return_verified:
+        return x, iters, initial, error, status, verified
+    return x, iters, initial, error, status
 
 
-def bicgstab(operator, b, *, max_iter, rtol, atol):
+def bicgstab(operator, b, *, max_iter, rtol, atol, return_verified=False):
     """Solve T x = b from x0 = b with a fixed number of work vectors.
 
     Scale the correction equation by the residual at the initial guess.
@@ -188,7 +222,8 @@ def bicgstab(operator, b, *, max_iter, rtol, atol):
     initial = jnp.linalg.norm(residual)
     scale = jnp.where(initial > 0, initial, 1.0)
     shadow = residual / scale
-    threshold = jnp.maximum(atol, rtol * initial) / scale
+    abs_threshold = jnp.maximum(atol, rtol * initial)
+    threshold = abs_threshold / scale
     zero = jnp.zeros_like(b)
     status = jnp.where(jnp.isfinite(initial), jnp.int32(0), jnp.int32(1))
 
@@ -228,4 +263,18 @@ def bicgstab(operator, b, *, max_iter, rtol, atol):
     one = jnp.float64(1.0)
     start = (jnp.int32(0), zero, shadow, zero, zero, one, one, one, initial / scale, status)
     iters, dx, _, _, _, _, _, _, error, status = jax.lax.while_loop(active, step, start)
-    return _finish(b + scale * dx, iters, initial, scale * error, status, max_iter)
+    x, iters, initial, error, status, verified = _finish(
+        b + scale * dx,
+        iters,
+        initial,
+        scale * error,
+        status,
+        max_iter,
+        operator,
+        b,
+        abs_threshold,
+        exact=iters == 0,
+    )
+    if return_verified:
+        return x, iters, initial, error, status, verified
+    return x, iters, initial, error, status

@@ -62,3 +62,27 @@ def test_vmapped_gmres_handles_different_restart_counts():
     assert iters[2] > 1
     residual = jnp.linalg.norm(b - matrices * x, axis=1)
     np.testing.assert_array_less(residual, jnp.maximum(1e-14, 1e-10 * initial))
+
+
+def test_vmapped_gmres_verifies_true_residual_and_rejects_singular_member():
+    b = jnp.array([1.0, 1.0])
+
+    def solve(diagonal):
+        return gmres(
+            lambda x: diagonal * x,
+            b,
+            restart=4,
+            max_iter=20,
+            rtol=1e-8,
+            atol=1e-36,
+            return_verified=True,
+        )
+
+    diags = jnp.array([[1.0, 1.0], [2.0, 3.0], [2.0, 0.0]])
+    x, iters, _, _, status, verified = jax.jit(jax.vmap(solve))(diags)
+    np.testing.assert_array_equal(status, [0, 0, 2])
+    assert iters[0] == 0 and iters[1] > 0
+    np.testing.assert_allclose(x[:2], [[1.0, 1.0], [0.5, 1.0 / 3.0]], atol=1e-12)
+    assert float(verified[0]) == 0.0
+    assert float(verified[1]) < 1e-12
+    assert float(verified[2]) >= 1.0
