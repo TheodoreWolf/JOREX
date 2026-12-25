@@ -208,6 +208,8 @@ The maximum magnetic field error for that CPU replay was 1.37e-6 and the kinetic
 
 Use `krylov=` with `advance` or `prepare_stepper`. All three methods solve the left-preconditioned system. `gmres` uses a restarted orthogonal basis. `fgmres` stores each search direction and uses an additional residual-minimizing correction that changes with the direction. `bicgstab` uses a fixed number of vectors. With both alternatives the maximum magnetic field errors against JOREK GMRES on the H200 were below 3.8e-8 for `tear_long`, 1.33e-6 for `kink_long`, 6.8e-7 for `wave_303` and 5.7e-8 for `exchange_401`. The iteration counts and convergence tests can differ.
 
+As in JOREK, the iteration stops on an estimate of the preconditioned residual. Its roundoff can exceed the tolerance on fine meshes, so JOREX then checks the original equations with each row divided by its largest entry. It accepts a relative residual below `max(rtol, 1e-8)`, or a recomputed preconditioned residual that confirms the estimate. Otherwise it solves again for the remaining residual, at most twice. The CLI prints `verified_relative_residual`, and `automatic_corrections` if there were any. These iterations are not part of `iterations`.
+
 ## Sparse LU
 
 The default uses radial or reordered block bands. `--dissection-leaf-size 40` selects nested dissection. The Python equivalent is `mode_families=ModeFamilies.default(state.n_tor).with_dissection(40)`. The target counts block rows. Recursive graph separators can leave larger indivisible fronts. Symbolic planning uses the host graph. The numerical factorization and triangular solves use JAX, with independent fronts grouped by size. Pivoting is local, so check the residual for an ill-conditioned case.

@@ -62,7 +62,7 @@ python tools/benchmark_rollout.py tests/data/trajectories/exchange_750 \
 
 `--scales` sets the initial non-axisymmetric perturbation for each trajectory. `--batch-size` sets the number of elements assembled together within one simulation. Start with two trajectories and check available memory before increasing the ensemble size. Each member needs its own matrix and preconditioner.
 
-On GPUs the Krylov preconditioner for natural radial rings caches the inverse of each equilibrated diagonal block. The solve still applies residual correction in the original equations. For sensitive cases, pass `mode_families=ModeFamilies.default(state.n_tor, cache_inverse=False)` to `prepare_stepper` to use pivoted LU applications. Coupled direct solves always use LU.
+On GPUs the Krylov preconditioner for natural radial rings caches the inverse of each equilibrated diagonal block. Every solve is then checked in the original equations. If it misses the tolerance, up to two further passes correct it with the same factors, and the step fails if that is not enough. `correction_iterations` in the solve result and rollout statistics counts this extra work. If it is often nonzero, pass `mode_families=ModeFamilies.default(state.n_tor, cache_inverse=False)` to `prepare_stepper` to use the more accurate pivoted LU. Coupled direct solves always use LU.
 
 ## Trace magnetic lines and export to ParaView
 

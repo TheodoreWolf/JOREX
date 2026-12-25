@@ -41,11 +41,12 @@ def _fake_step(state, *, scale=1.0e-4):
         initial_residual=1.0,
         residual=1.0e-9,
         verified_residual=2.5e-9,
+        correction_iterations=(4, 2),
     )
     return updated, info
 
 
-def test_cli_reports_verified_preconditioned_residual(tmp_path, monkeypatch, capsys):
+def test_cli_reports_verified_residual(tmp_path, monkeypatch, capsys):
     ckpt = tmp_path / "rolling.h5"
     out = tmp_path / "final.h5"
     monkeypatch.setattr(
@@ -70,9 +71,11 @@ def test_cli_reports_verified_preconditioned_residual(tmp_path, monkeypatch, cap
     )
     cli.main()
     stdout = capsys.readouterr().out
-    assert "relative_preconditioned_residual=" in stdout
-    assert "verified_relative_preconditioned_residual=" in stdout
-    assert "assembled_relative_residual=" in stdout
+    fields = dict(item.split("=") for item in stdout.split() if "=" in item)
+    assert float(fields["relative_preconditioned_residual"]) < 1.0e-8
+    assert float(fields["verified_relative_residual"]) < 1.0e-8
+    assert float(fields["assembled_relative_residual"]) < 1.0e-8
+    assert "automatic_corrections" not in fields
     expected = load_restart(DATA / "kink_linear1.h5")
     compare_step(load_restart(ckpt), expected, atol=1.0e-15)
     compare_step(load_restart(out), load_restart(ckpt), atol=0)
@@ -151,7 +154,9 @@ def test_cli_checkpoint_written_before_reference_assertion(tmp_path, monkeypatch
     compare_step(load_restart(ckpt), step1, atol=0)
 
 
-def test_cli_checkpoint_atomic_replace_leaves_previous_intact_on_write_error(tmp_path, monkeypatch):
+def test_cli_checkpoint_atomic_replace_leaves_previous_intact_on_write_error(
+    tmp_path, monkeypatch, capsys
+):
     initial = load_restart(DATA / "kink_linear0.h5")
     step1, info1 = _fake_step(initial, scale=1.0e-4)
     step2, info2 = _fake_step(step1, scale=2.0e-4)
@@ -185,6 +190,9 @@ def test_cli_checkpoint_atomic_replace_leaves_previous_intact_on_write_error(tmp
     )
     with pytest.raises(OSError, match="disk full"):
         cli.main()
+    stdout = capsys.readouterr().out
+    assert "verified_relative_residual=2.500000000e-09" in stdout
+    assert "automatic_corrections=2 automatic_correction_iterations=6" in stdout
     assert ckpt.exists()
     compare_step(load_restart(ckpt), step1, atol=0)
     assert list(tmp_path.glob("*.tmp")) == []

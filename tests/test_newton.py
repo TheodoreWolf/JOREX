@@ -79,7 +79,13 @@ def test_backtracking_and_zero_rhs():
         return s, bsr_matrix(np.diag(1 + 3 * p.theta * x**2), blocksize=(8, 8)), 10 - x**3
 
     def solve(m, b, *args):
-        return Solve(np.asarray(b) / m.diagonal(), 1, float(np.linalg.norm(b)), 0.0)
+        return Solve(
+            np.asarray(b) / m.diagonal(),
+            1,
+            float(np.linalg.norm(b)),
+            0.0,
+            correction_iterations=(2,),
+        )
 
     def run(options, rhs):
         return solve_newton(state, phys, matrix, rhs, options, assemble, solve, False)
@@ -87,6 +93,7 @@ def test_backtracking_and_zero_rhs():
     result = run(NewtonOptions(rtol=1.0e-11), np.full(8, 10.0))
     assert result.newton.damping[0] == 0.25
     assert np.all(np.diff(result.newton.relative_residuals) < 0)
+    assert result.correction_iterations == (2,) * result.iterations
     np.testing.assert_allclose(result.increment, 2.0, rtol=1.0e-11)
     with pytest.raises(LinearSolveError, match="line search"):
         run(NewtonOptions(max_backtracks=1), np.full(8, 10.0))
@@ -136,7 +143,7 @@ def test_device_root_derivative_and_rejection(krylov):
     (value, stats), grad = jax.jit(jax.value_and_grad(run, has_aux=True))(10.0)
     np.testing.assert_allclose(value, 2.0, rtol=1.0e-11)
     np.testing.assert_allclose(grad, 1 / 13, rtol=1.0e-10)
-    assert stats[2] == 0 and stats[3] > 1 and stats[4] <= 1.0e-11
+    assert stats[2] == 0 and stats[3] > 1 and stats[4] <= 1.0e-11 and stats[5] == 0
     vals = jax.jit(jax.vmap(lambda b: jax.jvp(lambda x: run(x)[0], (b,), (1.0,))))(
         jnp.array([0.0, 10.0])
     )
@@ -196,6 +203,7 @@ def test_force_balance_on_gear_trajectory():
     assert np.all(np.asarray(stats["newton_iterations"]) == 2)
     assert np.max(stats["newton_relative_residual"]) <= options["newton"].rtol
     assert stats["factorizations"] == 1
+    np.testing.assert_array_equal(stats["correction_iterations"], 0)
 
     session = SolverSession(cfg.iter_precon, cfg.max_steps_no_update)
     with np.load(DATA / "newton_199/reference.npz") as ref:

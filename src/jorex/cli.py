@@ -667,12 +667,12 @@ def _run_trajectory(
         relative = info.residual / info.initial_residual if info.initial_residual else 0.0
         details = ""
         if info.verified_residual is not None:
-            verified_relative = (
-                info.verified_residual / info.initial_residual
-                if info.initial_residual
-                else info.verified_residual
+            details += f" verified_relative_residual={info.verified_residual:.9e}"
+        if passes := info.correction_iterations:
+            details += (
+                f" automatic_corrections={len(passes)}"
+                f" automatic_correction_iterations={sum(passes)}"
             )
-            details += f" verified_relative_preconditioned_residual={verified_relative:.9e}"
         if control:
             details += f" dt={state.tstep:.12g} attempts={attempts}"
         if outer := info.newton:

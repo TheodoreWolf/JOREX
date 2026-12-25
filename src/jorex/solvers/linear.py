@@ -3,12 +3,13 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .krylov import bicgstab, gmres, validate_krylov
+from .krylov import _if_needed, bicgstab, gmres, validate_krylov
 from .radial import (
     ModeFamilies,
     _build_families,
@@ -19,6 +20,11 @@ from .radial import (
     partition,
 )
 from .refinement import Refinement, compensated_residual, refine_device
+
+# Verification of a converged solve, see _krylov_mv.
+_EQUATION_RTOL = 1.0e-8  # Do not ask more of the original equations than this.
+_SLACK = 1.0e2  # Allowance for one harmonic, and for drift of the Krylov estimate.
+_CORRECTION_PASSES = 2
 
 
 @dataclass(frozen=True)
@@ -57,14 +63,18 @@ class NewtonHistory:
 
 @dataclass(frozen=True)
 class Solve:
-    """Step increment and total Krylov iterations.
+    """Step increment and Krylov statistics.
 
     ``residual`` is the Krylov stopping estimate (or direct residual), while
-    ``verified_residual`` is the recomputed true preconditioned residual
-    evaluated once at convergence. For Newton, the Krylov residuals refer to
-    the last correction; the outer convergence test is in
-    ``newton.relative_residuals``. An optional ``linear_residual`` always
-    evaluates the original linearized equations.
+    ``verified_residual`` is ||rhs - A x|| / ||rhs|| recomputed from the
+    original equations, each divided by its largest matrix entry, before any
+    optional ``refinement``. If the first solution missed the tolerance there,
+    ``correction_iterations`` lists the Krylov iterations of each automatic
+    correction pass. They are not part of ``iterations``, which JOREK's factor
+    reuse rule compares between steps. For Newton both counts cover all the
+    corrections and the Krylov residuals refer to the last one. The outer
+    convergence test is in ``newton.relative_residuals``. An optional
+    ``linear_residual`` always evaluates the original linearized equations.
     """
 
     increment: np.ndarray
@@ -75,6 +85,7 @@ class Solve:
     linear_residual: LinearResidual | None = None
     newton: NewtonHistory | None = None
     verified_residual: float | None = None
+    correction_iterations: tuple[int, ...] = ()
 
 
 def _finite(x):
@@ -127,94 +138,161 @@ def _matvec(operator, vector):
     return jnp.sum(terms[gather], axis=1).ravel()
 
 
-def _krylov_mv(
-    matvec,
-    factors,
-    rhs,
-    *,
-    restart,
-    max_iter,
-    rtol,
-    atol,
-    krylov="gmres",
-    return_verified=False,
-):
-    """Use the same left scaling and initial guess across Krylov methods."""
+def _row_sizes(operator, x, *, transpose=False):
+    """Largest entry of each row of A (or A^T), and its sum of absolute terms |A| |x|."""
+    data, cols, gather = operator
+    n = len(gather)
+    index = jnp.arange(n, dtype=jnp.int32)[:, None]
+    rows = jnp.zeros(len(cols) + 1, jnp.int32).at[gather].set(index)[:-1]
+    source, target, axis = (rows, cols, 1) if transpose else (cols, rows, 2)
+    weights = jnp.expand_dims(x.reshape(n, -1)[source], 3 - axis)
+    # Reusing |A| for both would store a second copy of the matrix. Neither
+    # needs the fixed order of _matvec, whose padding is large near the axis.
+    peaks = jnp.max(jnp.abs(data), axis=axis)
+    terms = jnp.sum(jnp.abs(data * weights), axis=axis)
+    zero = jnp.zeros((n, data.shape[2]), data.dtype)
+    return zero.at[target].max(peaks).ravel(), zero.at[target].add(terms).ravel()
+
+
+class _KrylovResult(NamedTuple):
+    x: jax.Array
+    iterations: jax.Array  # of the first pass, as JOREK counts them
+    initial: jax.Array
+    residual: jax.Array  # stopping estimate of the first pass
+    status: jax.Array
+    verified: jax.Array  # relative residual of the original equations
+    corrections: jax.Array  # iterations of each correction pass, or -1
+
+
+def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, krylov="gmres"):
+    """Solve A x = rhs with left preconditioning, then verify the original equations.
+
+    The iteration stops on an estimate of ||M^-1 (rhs - A x)|| relative to its
+    initial value. Roundoff in M^-1 exceeds that tolerance on fine meshes, where
+    it can hide an inaccurate solution or spoil the recomputed norm of a good
+    one. So compare rhs - A x with rhs after dividing each row by its largest
+    entry, over all equations and for every toroidal harmonic, since a strong
+    mean hides errors in a weak mode. A solution that misses the tolerance is
+    corrected from its own residual with the same factors, at most
+    _CORRECTION_PASSES times. ``sizes(x)`` returns the largest entry and the
+    sum of absolute terms in each row.
+    """
     validate_krylov(krylov, factors.groups)
+    n_tor = factors.groups.n_tor
+    limit = jnp.maximum(rtol, _EQUATION_RTOL)
+    unused = jnp.full(_CORRECTION_PASSES, -1, jnp.int32)
+
+    def inspect(x):
+        residual = rhs - matvec(x)
+        peaks, terms = sizes(x)
+        peaks = jnp.where(peaks > 0, peaks, 1.0)
+        # Terms that cancel leave roundoff of this size in the residual itself.
+        noise = jnp.finfo(rhs.dtype).eps * terms
+        parts, loads, noise = (
+            jnp.linalg.norm((v / peaks).reshape(-1, n_tor), axis=0) for v in (residual, rhs, noise)
+        )
+        total = jnp.linalg.norm(loads)
+        total = jnp.where(total > 0, total, 1.0)
+        balanced = jnp.all(parts <= _SLACK * limit * loads + noise)
+        return residual, jnp.linalg.norm(parts) / total, jnp.linalg.norm(noise) / total, balanced
+
     if factors.groups.direct:
         # The coupled matrix has already been factored. apply includes a
         # residual correction in the original equations.
         x = apply(factors, rhs)
-        initial = jnp.linalg.norm(rhs)
-        error = jnp.linalg.norm(rhs - matvec(x))
+        residual, verified, _, _ = inspect(x)
+        initial, error = jnp.linalg.norm(rhs), jnp.linalg.norm(residual)
         finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
         converged = error <= jnp.maximum(atol, rtol * initial)
         status = jnp.where(finite, jnp.where(converged, 0, 5), 4).astype(jnp.int32)
-        if return_verified:
-            return x, jnp.int32(0), initial, error, status, error
-        return x, jnp.int32(0), initial, error, status
-    b = apply(factors, rhs)
+        return _KrylovResult(x, jnp.int32(0), initial, error, status, verified, unused)
 
     def operator(x):
         return apply(factors, matvec(x))
 
-    if krylov == "bicgstab":
-        return bicgstab(
-            operator, b, max_iter=max_iter, rtol=rtol, atol=atol, return_verified=return_verified
+    def iterate(b):
+        """Use the same left scaling and initial guess across Krylov methods."""
+        if krylov == "bicgstab":
+            return bicgstab(operator, b, max_iter=max_iter, rtol=rtol, atol=atol)
+        return gmres(
+            operator,
+            b,
+            restart=restart,
+            max_iter=max_iter,
+            rtol=rtol,
+            atol=atol,
+            flexible=krylov == "fgmres",
         )
-    return gmres(
-        operator,
-        b,
-        restart=restart,
-        max_iter=max_iter,
-        rtol=rtol,
-        atol=atol,
-        flexible=krylov == "fgmres",
-        return_verified=return_verified,
-    )
+
+    def attempt(state):
+        n, _, load, shift, best = state
+        first = n == 0
+        b = apply(factors, load)
+        change, iters, initial, error, status = iterate(b)
+        x = best.x + jnp.ldexp(change, shift)
+        # A breakdown can still leave a usable solution. An iteration limit cannot.
+        usable = jnp.all(jnp.isfinite(x)) & (~first | (status == 0) | (status == 2))
+        residual, relative, noise, balanced = _if_needed(
+            usable,
+            lambda: inspect(x),
+            lambda: (load, jnp.float64(jnp.inf), jnp.float64(jnp.inf), jnp.bool_(False)),
+        )
+        holds = relative + noise <= limit
+
+        def confirm():
+            # Large terms can also cancel in the rows of a well converged or
+            # deliberately inexact solve. Accept it if its estimate was right.
+            drift = jnp.minimum(_SLACK * rtol, 0.99) * jnp.minimum(initial, jnp.linalg.norm(b))
+            return jnp.linalg.norm(apply(factors, residual)) <= jnp.maximum(atol, drift)
+
+        confirmed = _if_needed(
+            first & usable & ~(holds & balanced) & (noise <= _SLACK * limit),
+            confirm,
+            lambda: jnp.bool_(False),
+        )
+        better = first | (relative < best.verified)
+        start = _KrylovResult(
+            x, iters, initial, error, jnp.where(usable, jnp.int32(2), status), relative, unused
+        )
+        best = jax.tree.map(lambda new, old: jnp.where(first, new, old), start, best)
+        best = best._replace(
+            x=jnp.where(better, x, best.x),
+            verified=jnp.where(better, relative, best.verified),
+            status=jnp.where(better & (holds | confirmed), jnp.int32(0), best.status),
+            corrections=jnp.where(first, unused, best.corrections.at[n - 1].set(iters)),
+        )
+        again = usable & better & ~(holds & balanced) & ~confirmed & jnp.isfinite(relative)
+        again &= n < _CORRECTION_PASSES
+        # Keep tiny corrections clear of the absolute tolerance. A finished
+        # member of a batch gets a zero load, so it adds no iterations.
+        _, shift = jnp.frexp(jnp.max(jnp.abs(residual)))
+        return n + 1, again, jnp.where(again, jnp.ldexp(residual, -shift), 0.0), shift, best
+
+    zero = jnp.zeros((), rhs.dtype)
+    none = jnp.int32(0)
+    best = _KrylovResult(jnp.zeros_like(rhs), none, zero, zero, none, zero, unused)
+    return jax.lax.while_loop(
+        lambda state: state[1], attempt, (none, jnp.bool_(True), rhs, none, best)
+    )[-1]
 
 
-def _krylov_device(
-    operator,
-    factors,
-    rhs,
-    *,
-    restart,
-    max_iter,
-    rtol,
-    atol,
-    krylov="gmres",
-    return_verified=False,
-):
+def _correction_count(result):
+    return jnp.sum(jnp.maximum(result.corrections, 0), dtype=jnp.int32)
+
+
+def _krylov_device(operator, factors, rhs, **options):
     return _krylov_mv(
-        lambda v: _matvec(operator, v),
-        factors,
-        rhs,
-        restart=restart,
-        max_iter=max_iter,
-        rtol=rtol,
-        atol=atol,
-        krylov=krylov,
-        return_verified=return_verified,
+        lambda v: _matvec(operator, v), factors, rhs, lambda x: _row_sizes(operator, x), **options
     )
 
 
-def _scaled_krylov(mv, factors, b, *, restart, max_iter, rtol, atol, krylov="gmres"):
+def _scaled_krylov(mv, factors, b, sizes, **options):
     """Solve mv(x) = b with peak rescaling, zero fast-path, and NaN on non-convergence."""
     peak = jnp.max(jnp.abs(b))
     is_zero = peak == 0.0
     safe_peak = jnp.where((peak > 0.0) & jnp.isfinite(peak), peak, 1.0)
-    y, _iters, _init, _err, status = _krylov_mv(
-        mv,
-        factors,
-        b / safe_peak,
-        restart=restart,
-        max_iter=max_iter,
-        rtol=rtol,
-        atol=atol,
-        krylov=krylov,
-    )
-    y_scaled = jnp.where(status == 0, y * safe_peak, jnp.nan)
+    result = _krylov_mv(mv, factors, b / safe_peak, sizes, **options)
+    y_scaled = jnp.where(result.status == 0, result.x * safe_peak, jnp.nan)
     return jnp.where(is_zero, jnp.zeros_like(b), y_scaled)
 
 
@@ -230,7 +308,7 @@ def should_reuse_factors(
 
 
 def _transpose_krylov_solve(
-    data_const,
+    operator,
     slots,
     vm,
     b,
@@ -240,15 +318,11 @@ def _transpose_krylov_solve(
     ring_blocks,
     block_width,
     mode_families,
-    restart,
-    max_iter,
-    rtol,
-    atol,
-    krylov,
+    **options,
 ):
     """Solve the adjoint system A^T lam = b with the transposed mode-family preconditioner."""
     factors_t = _build_transpose_families(
-        data_const,
+        operator[0],
         slots,
         rings=rings,
         pad=pad,
@@ -257,14 +331,7 @@ def _transpose_krylov_solve(
         mode_families=mode_families,
     )
     return _scaled_krylov(
-        vm,
-        factors_t,
-        b,
-        restart=restart,
-        max_iter=max_iter,
-        rtol=rtol,
-        atol=atol,
-        krylov=krylov,
+        vm, factors_t, b, lambda y: _row_sizes(operator, y, transpose=True), **options
     )
 
 
@@ -294,10 +361,12 @@ def solve_linear_device(
     NaN entries if it does not converge before max_iter or encounters a
     breakdown/non-finite residual). Reverse-mode AD solves A^T lam = ct with the
     transposed radial block-tridiagonal preconditioner, avoiding backprop
-    through Krylov iteration or preconditioner factorizations.
+    through Krylov iteration or preconditioner factorizations. Both check the
+    original equations and correct a solution that misses the tolerance there.
     """
     operator = (data, cols, gather)
     data_const = jax.lax.stop_gradient(data)
+    constant = (data_const, cols, gather)
     fac_const = None if factors is None else jax.lax.stop_gradient(factors)
     validate_krylov(krylov, mode_families)
     t_rtol = rtol if transpose_rtol is None else transpose_rtol
@@ -319,15 +388,23 @@ def solve_linear_device(
                 mode_families=mode_families,
             )
         )
-        x, _iters, _init, _err, status = _krylov_mv(
-            mv, fac, b, restart=restart, max_iter=max_iter, rtol=rtol, atol=atol, krylov=krylov
+        result = _krylov_mv(
+            mv,
+            fac,
+            b,
+            lambda x: _row_sizes(constant, x),
+            restart=restart,
+            max_iter=max_iter,
+            rtol=rtol,
+            atol=atol,
+            krylov=krylov,
         )
-        return jnp.where(status == 0, x, jnp.nan)
+        return jnp.where(result.status == 0, result.x, jnp.nan)
 
     def transpose_solve(vm, b):
         # Scale cotangents so tiny/huge loss gradients stay in FP64's well-scaled range.
         return _transpose_krylov_solve(
-            data_const,
+            constant,
             slots,
             vm,
             b,
@@ -367,11 +444,15 @@ def solve_linear_device_with_info(
     factors=None,
     mode_families=None,
     krylov="gmres",
+    return_corrections=False,
 ):
     """Solve A x = rhs returning ``(x, iters, status)`` with implicit JVP/VJP/vmap.
 
     Reuses ``factors`` when supplied (detached via ``stop_gradient``). Sets ``x``
-    to NaN if ``status != 0`` so non-convergence never silently propagates.
+    to NaN if ``status != 0`` so non-convergence never silently propagates. Set
+    ``return_corrections=True`` to append the Krylov iterations spent on
+    correcting a solution that missed the tolerance in the original equations.
+    ``iters`` excludes them.
     """
     validate_krylov(krylov, mode_families)
     t_rtol = rtol if transpose_rtol is None else transpose_rtol
@@ -390,13 +471,14 @@ def solve_linear_device_with_info(
         )
     )
     operator = (data, cols, gather)
+    constant = (data_const, cols, gather)
 
     def residual(x):
         return _matvec(operator, x) - rhs
 
     def solve_root(_f, _zero):
-        x, iters, _init, _err, status = _krylov_mv(
-            lambda v: _matvec((data_const, cols, gather), v),
+        result = _krylov_device(
+            constant,
             fac,
             jax.lax.stop_gradient(rhs),
             restart=restart,
@@ -405,7 +487,8 @@ def solve_linear_device_with_info(
             atol=atol,
             krylov=krylov,
         )
-        return jnp.where(status == 0, x, jnp.nan), (iters, status)
+        info = (result.iterations, result.status, _correction_count(result))
+        return jnp.where(result.status == 0, result.x, jnp.nan), info
 
     def tangent_solve(matvec, b):
         return jax.lax.custom_linear_solve(
@@ -415,6 +498,7 @@ def solve_linear_device_with_info(
                 mv,
                 fac,
                 y,
+                lambda x: _row_sizes(constant, x),
                 restart=restart,
                 max_iter=max_iter,
                 rtol=rtol,
@@ -422,7 +506,7 @@ def solve_linear_device_with_info(
                 krylov=krylov,
             ),
             transpose_solve=lambda vm, y: _transpose_krylov_solve(
-                data_const,
+                constant,
                 slots,
                 vm,
                 y,
@@ -439,10 +523,10 @@ def solve_linear_device_with_info(
             ),
         )
 
-    x_safe, (iters, status) = jax.lax.custom_root(
+    x_safe, info = jax.lax.custom_root(
         residual, jnp.zeros_like(rhs), solve_root, tangent_solve, has_aux=True
     )
-    return x_safe, iters, status
+    return (x_safe, *(info if return_corrections else info[:2]))
 
 
 def _solve_device(
@@ -460,7 +544,7 @@ def _solve_device(
     krylov="gmres",
 ):
     """Single pure-JAX solve entry point combining Krylov iteration and optional refinement."""
-    x, iters, initial, error, status, verified = _krylov_device(
+    result = _krylov_device(
         operator,
         factors,
         rhs,
@@ -469,10 +553,10 @@ def _solve_device(
         rtol=rtol,
         atol=atol,
         krylov=krylov,
-        return_verified=True,
     )
     if not refinement_steps:
-        return x, iters, initial, error, status, verified, None
+        return result, None
+    x = result.x
 
     def correct(b):
         return _krylov_device(
@@ -484,7 +568,7 @@ def _solve_device(
             rtol=rtol,
             atol=atol,
             krylov=krylov,
-        )
+        )[:5]
 
     def run_refine(_):
         return refine_device(operator, rhs, x, correct, steps=refinement_steps)
@@ -504,8 +588,8 @@ def _solve_device(
             zero_i,
         )
 
-    ref_out = jax.lax.cond(status == 0, run_refine, skip_refine, None)
-    return ref_out[0], iters, initial, error, status, verified, ref_out[1:]
+    ref_out = jax.lax.cond(result.status == 0, run_refine, skip_refine, None)
+    return result._replace(x=ref_out[0]), ref_out[1:]
 
 
 _jit_solve_device = partial(
@@ -900,7 +984,7 @@ def _solve(
 ):
     corr_restart = correction_restart or restart
     corr_max_iter = correction_max_iter or max_iter
-    x, iterations, initial, error, status, verified, ref_out = jax.device_get(
+    result, ref_out = jax.device_get(
         _jit_solve_device(
             operator,
             factors,
@@ -915,10 +999,17 @@ def _solve(
             krylov=krylov,
         )
     )
-    status_int = int(status)
-    iters_int = int(iterations)
+    status_int = int(result.status)
+    iters_int = int(result.iterations)
+    corrections = tuple(int(n) for n in result.corrections if n >= 0)
     if status_int:
-        raise LinearSolveError(_status_message(status_int, iters_int, max_iter, krylov))
+        message = _status_message(status_int, iters_int, max_iter, krylov)
+        if status_int == 2 and np.isfinite(result.verified):
+            message += (
+                f". The original equations hold only to {float(result.verified):.2g}"
+                f" after {len(corrections)} correction pass{'es' * (len(corrections) != 1)}"
+            )
+        raise LinearSolveError(message)
     refinement = None
     if ref_out is not None:
         ref_iters, ref_count, unchanged, before, after, fail_step, fail_code, fail_iter = ref_out
@@ -935,12 +1026,12 @@ def _solve(
             float(before),
             float(after),
         )
-    increment = np.asarray(x)
     return Solve(
-        increment,
+        np.asarray(result.x),
         iters_int,
-        float(initial),
-        float(error),
+        float(result.initial),
+        float(result.residual),
         refinement=refinement,
-        verified_residual=float(verified),
+        verified_residual=float(result.verified),
+        correction_iterations=corrections,
     )

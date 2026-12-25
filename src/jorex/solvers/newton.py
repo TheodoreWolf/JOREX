@@ -13,9 +13,11 @@ from .linear import (
     LinearSolveError,
     NewtonHistory,
     Solve,
-    _krylov_mv,
+    _correction_count,
+    _krylov_device,
     _matvec,
     _operator,
+    _row_sizes,
     _scaled_krylov,
 )
 from .positivity import PositivityError, positive_bounds
@@ -117,6 +119,7 @@ def solve_newton(
 
     history = [1.0]
     counts = []
+    fixes = []
     damping = []
     residual = rhs
     for iteration in range(options.max_iterations):
@@ -124,6 +127,7 @@ def solve_newton(
         eta = max(np.finfo(float).eps, options.gamma * ratio**options.alpha)
         correction = linear_solve(matrix, residual, eta, iteration)
         counts.append(correction.iterations)
+        fixes.extend(correction.correction_iterations)
         if iteration == 0:
             predictor_initial = correction.initial_residual
         for backtrack in range(options.max_backtracks + 1):
@@ -167,6 +171,7 @@ def solve_newton(
                 newton=NewtonHistory(
                     tuple(counts), tuple(history), tuple(damping), predictor_initial
                 ),
+                correction_iterations=tuple(fixes),
             )
         if linear:
             # mod_newton_solver.f90 updates the state of the matrix assembly
@@ -251,19 +256,18 @@ def solve_newton_device(
         target = options.rtol * norm0
 
         def active(carry):
-            i, _, _, _, norm, _, _, _, status = carry
+            i, _, _, _, norm, _, _, _, _, status = carry
             return (i < options.max_iterations) & (norm > target) & (status == 0)
 
         def correct(carry):
-            i, increment, tangent, load, norm, eta, total, first, _ = carry
+            i, increment, tangent, load, norm, eta, total, first, fixes, _ = carry
 
             def build():
                 return _build_families(tangent, stepper.slots, mode_families=groups, **sizes)
 
             fac = build() if factors is None else jax.lax.cond(i == 0, lambda: factors, build)
-            change, iters, _, _, status = _krylov_mv(
-                lambda x: _matvec(operator(tangent), x), fac, load, rtol=eta, **krylov
-            )
+            result = _krylov_device(operator(tangent), fac, load, rtol=eta, **krylov)
+            change, iters, status = result.x, result.iterations, result.status
 
             def search(trial):
                 backtracks = trial[0]
@@ -305,19 +309,20 @@ def solve_newton_device(
                 next_eta,
                 total + iters,
                 jnp.where(i == 0, iters, first),
+                fixes + _correction_count(result),
                 status,
             )
 
         empty = jnp.int32(0)
-        start = (empty, zero, blocks, rhs, norm0, jnp.float64(options.gamma), empty, empty, empty)
-        count, value, _, _, norm, _, iters, first, status = jax.lax.while_loop(
+        start = (empty, zero, blocks, rhs, norm0, jnp.float64(options.gamma)) + (empty,) * 4
+        count, value, _, _, norm, _, iters, first, fixes, status = jax.lax.while_loop(
             active, correct, start
         )
         ok = jnp.isfinite(norm) & (norm <= target)
         status = jnp.where((status == 0) & ~ok, jnp.int32(7), status)
         relative = norm / jnp.where(norm0 == 0, 1.0, norm0)
         # custom_root gives auxiliary outputs a zero tangent.
-        stats = jnp.stack((iters, first, status, count, relative)).astype(rhs.dtype)
+        stats = jnp.stack((iters, first, status, count, relative, fixes)).astype(rhs.dtype)
         return jnp.where(status == 0, value, jnp.nan), stats
 
     def tangent_solve(matvec, load):
@@ -333,7 +338,15 @@ def solve_newton_device(
             rtol = stepper.gmres_rtol
             if transpose and stepper.transpose_rtol is not None:
                 rtol = stepper.transpose_rtol
-            return _scaled_krylov(mv, fac, b, rtol=rtol, **krylov)
+            # The Jacobian is only a product here. Scale its rows by the predictor's.
+            return _scaled_krylov(
+                mv,
+                fac,
+                b,
+                lambda x: _row_sizes(operator(data), x, transpose=transpose),
+                rtol=rtol,
+                **krylov,
+            )
 
         return jax.lax.custom_linear_solve(
             matvec,

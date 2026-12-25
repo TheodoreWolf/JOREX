@@ -86,6 +86,7 @@ def test_gear_device_schedule_with_reuse():
     _, _, history, stats = jax.jit(run)(state.values, state.deltas, jnp.array(config.timesteps))
     np.testing.assert_array_equal(stats["refreshed"], [True, False, True, False])
     np.testing.assert_array_equal(stats["status"], 0)
+    np.testing.assert_array_equal(stats["correction_iterations"], 0)
     result = [replace(s, values=np.asarray(x)) for s, x in zip(expected, history, strict=True)]
     compare_trajectory(result, expected).assert_matches(rtol=1.0e-3)
     with pytest.raises(ValueError, match="one length"):

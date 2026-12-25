@@ -940,7 +940,9 @@ class DeviceStepper:
         ``initial_flux_width``, and ``t0``) to chain rollouts on one stepper.
         Set ``iter_precon`` (here or in :func:`prepare_stepper`) to reuse radial
         preconditioner LU factors across steps using JOREK's two-step GMRES
-        iteration rule while keeping reverse-mode AD exact.
+        iteration rule while keeping reverse-mode AD exact. With
+        ``return_stats=True``, a nonzero ``correction_iterations`` counts extra
+        work on steps whose first solution missed the original equations.
         """
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
             raise ValueError("steps must be a positive integer")
@@ -1075,8 +1077,9 @@ class DeviceStepper:
                     self, vals, dlts, step_dt, use_prev, nxt_w, phys, blocks, rhs, cur_factors
                 )
                 iters, predictor_iters, status = outer[:3].astype(jnp.int32)
+                corrections = outer[5].astype(jnp.int32)
             else:
-                increment, iters, status = solve_linear_device_with_info(
+                increment, iters, status, corrections = solve_linear_device_with_info(
                     blocks,
                     self.cols,
                     self.gather,
@@ -1093,6 +1096,7 @@ class DeviceStepper:
                     krylov=self.krylov,
                     transpose_rtol=self.transpose_rtol,
                     factors=cur_factors,
+                    return_corrections=True,
                 )
                 predictor_iters = iters
                 outer = None
@@ -1115,7 +1119,7 @@ class DeviceStepper:
                 nxt_steps_since,
                 step_dt,
             )
-            return next_carry, (nxt_v, iters, ~can_reuse, status, outer)
+            return next_carry, (nxt_v, iters, corrections, ~can_reuse, status, outer)
 
         step_fn = jax.checkpoint(body_reuse) if checkpoint else body_reuse
         init_carry = (
@@ -1131,9 +1135,8 @@ class DeviceStepper:
             jnp.int32(0),
             schedule[0],
         )
-        final_carry, (traj, iters_hist, refreshed_hist, status_hist, outer_hist) = jax.lax.scan(
-            step_fn, init_carry, (schedule, times)
-        )
+        final_carry, outputs = jax.lax.scan(step_fn, init_carry, (schedule, times))
+        traj, iters_hist, corrections_hist, refreshed_hist, status_hist, outer_hist = outputs
         final_v, final_d, final_prev, final_has_prev, final_w = final_carry[:5]
         all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0))
         final_history = StepperHistory(
@@ -1146,6 +1149,7 @@ class DeviceStepper:
         if return_stats:
             stats = {
                 "iterations": iters_hist,
+                "correction_iterations": corrections_hist,
                 "refreshed": refreshed_hist,
                 "factorizations": jnp.sum(refreshed_hist.astype(jnp.int32)),
                 "status": status_hist,

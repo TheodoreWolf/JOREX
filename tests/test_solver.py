@@ -8,10 +8,12 @@ import pytest
 from scipy.sparse import bsr_matrix
 
 from jorex.solvers.linear import (
+    LinearSolveError,
     Solve,
     SolverSession,
     _matvec,
     _operator,
+    _row_sizes,
     measure_linear_residual,
     solve,
 )
@@ -35,6 +37,10 @@ def test_bands_and_product(system):
     dense = matrix.toarray()
     op = _operator(matrix)
     np.testing.assert_allclose(_matvec(op, b), dense @ b, atol=1e-13, rtol=1e-13)
+    for a, transpose in ((dense, False), (dense.T, True)):
+        largest, terms = _row_sizes(op, b, transpose=transpose)
+        np.testing.assert_array_equal(largest, abs(a).max(axis=1))
+        np.testing.assert_allclose(terms, abs(a) @ abs(b), rtol=1e-13)
     factors = build_preconditioner(matrix, 2, op[0])
     projected = dense.copy()
     harmonic = np.arange(90) % 3 == 0
@@ -523,130 +529,154 @@ def test_device_bsr_verified_finite_flag(system, monkeypatch):
     assert calls == [b.shape]
 
 
-@pytest.mark.parametrize("method", ["gmres", "fgmres", "bicgstab"])
-def test_krylov_rejects_singular_and_near_singular_false_convergence(method):
+def _equation_error(matrix, b, x):
+    """Relative residual with each equation divided by its largest matrix entry."""
+    dense = matrix.toarray().astype(np.longdouble)
+    largest = abs(dense).max(axis=1)
+    return float(np.linalg.norm((b - dense @ x) / largest) / np.linalg.norm(b / largest))
+
+
+def _weakly_coupled(kappa, coupling, seed):
+    """Three blocks. Each mode family has singular values from 1 to 1 / kappa."""
+    rng = np.random.default_rng(seed)
+    mean = np.arange(18) % 3 == 0
+    blocks = np.where(mean[:, None] == mean, 0.0, coupling * rng.normal(size=(3, 18, 18)))
+    for block in blocks:
+        for family in (mean, ~mean):
+            n = np.count_nonzero(family)
+            u, v = (np.linalg.qr(rng.normal(size=(n, n)))[0] for _ in range(2))
+            block[np.ix_(family, family)] = u * np.geomspace(1, 1 / kappa, n) @ v.T
+    x = rng.normal(size=54)
+    matrix = bsr_matrix((blocks, np.arange(3), np.arange(4)), blocksize=(18, 18))
+    return matrix, matrix @ x, x
+
+
+@pytest.mark.parametrize("cache_inverse", [False, True])
+def test_original_equations_decide_ill_conditioned_solves(cache_inverse):
+    from jorex.solvers.radial import ModeFamilies
+
+    families = ModeFamilies.default(3, cache_inverse=cache_inverse)
+    session = SolverSession(iter_precon=0)  # Factor every matrix.
+
+    def run(kappa, coupling, seed):
+        matrix, b, _ = _weakly_coupled(kappa, coupling, seed)
+        result = session.solve(matrix, b, 1, mode_families=families)
+        error = _equation_error(matrix, b, result.increment)
+        assert error < 1e-8
+        np.testing.assert_allclose(result.verified_residual, error, rtol=1e-3, atol=1e-14)
+        return result
+
+    # Large meshes behave like this. The preconditioned residual cannot be
+    # recomputed to the tolerance, although the first solution is accurate.
+    for kappa in (1e9, 1e10, 1e12):
+        for seed in range(3):
+            assert run(kappa, 1e-12, seed).correction_iterations == ()
+    # Explicit inverses lose more digits, which correction passes recover.
+    for seed in range(3):
+        corrections = run(1e14, 1e-12, seed).correction_iterations
+        assert not cache_inverse or 1 <= len(corrections) <= 2
+    # GMRES finds no solution here, although the preconditioned residual looks
+    # converged in some cases once its roundoff is allowed for.
+    for seed in range(8):
+        with pytest.raises(LinearSolveError, match="breakdown|did not converge"):
+            run(1e13, 1e-6, seed)
+
+
+def test_ill_conditioned_implicit_derivatives():
     import jax.numpy as jnp
 
-    from jorex.solvers.krylov import bicgstab, gmres
+    from jorex.solvers.linear import solve_linear_device_with_info
+    from jorex.solvers.radial import ModeFamilies, partition
 
-    def run(op, b, *, rtol=1.0e-8):
-        if method == "bicgstab":
-            return bicgstab(op, b, max_iter=20, rtol=rtol, atol=1.0e-36, return_verified=True)
-        return gmres(
-            op,
-            b,
-            restart=6,
-            max_iter=20,
-            rtol=rtol,
-            atol=1.0e-36,
-            flexible=method == "fgmres",
-            return_verified=True,
-        )
+    matrix, b, x = _weakly_coupled(1e10, 1e-12, 0)
+    families = ModeFamilies.default(3, cache_inverse=True)
+    data, cols, gather = _operator(matrix)
+    rings, pad, slots = partition(matrix, 1, mode_families=families)
 
-    # Inconsistent singular diagonal system: GMRES/FGMRES estimate drops to ~1e-31
-    # while true residual stays >= 1.0.
-    b_diag = jnp.array([1.0, 1.0])
-    _, _, _, _, st_diag, ver_diag = run(lambda v: jnp.array([2.0, 0.0]) * v, b_diag)
-    assert int(st_diag) == 2
-    assert float(ver_diag) >= 1.0
+    @jax.jit
+    def run(rhs, tangent, cotangent):
+        def solution(y):
+            return solve_linear_device_with_info(
+                data,
+                cols,
+                gather,
+                y,
+                slots,
+                rings=rings,
+                pad=pad,
+                ring_blocks=1,
+                block_width=18,
+                mode_families=families,
+            )[0]
 
-    # Consistent singular system still converges cleanly.
-    b_cons = jnp.array([2.0, 0.0])
-    x_cons, _, _, _, st_cons, ver_cons = run(lambda v: jnp.array([2.0, 0.0]) * v, b_cons)
-    assert int(st_cons) == 0
-    assert float(ver_cons) < 1.0e-14
-    np.testing.assert_allclose(x_cons, [1.0, 0.0], atol=1.0e-14)
+        value, pullback = jax.vjp(solution, rhs)
+        return value, jax.jvp(solution, (rhs,), (tangent,))[1], pullback(cotangent)[0]
 
-    # Cross-harmonic singular (c=1) and near-singular (c=1-1e-12) systems must fail,
-    # whereas solvable c=1-1e-8 converges.
-    b_cross = jnp.array([1.0, 3.0, 0.0, 0.0, 0.0, 0.0])
-    for c in (1.0, 1.0 - 1.0e-12):
-        a = jnp.eye(6).at[0, 1].set(c).at[1, 0].set(c)
-        _, _, _, _, st, ver = run(lambda v, a=a: a @ v, b_cross)
-        assert int(st) == 2
-        assert float(ver) > 1.0e-5
-
-    a_ok = jnp.eye(6).at[0, 1].set(1.0 - 1.0e-8).at[1, 0].set(1.0 - 1.0e-8)
-    x_ok, _, _, _, st_ok, ver_ok = run(lambda v: a_ok @ v, b_cross)
-    assert int(st_ok) == 0
-    assert float(ver_ok) < 1.0e-6
-    np.testing.assert_allclose(a_ok @ x_ok, b_cross, rtol=1.0e-7, atol=1.0e-7)
-
-    # Nonfinite true residual is rejected with nonzero status.
-    b_nan = jnp.array([3.0, 0.0])
-
-    def bad_on_verify(v):
-        # Force NaN only when the verified residual is evaluated on x = [1, 0].
-        # For T = 3 I, Arnoldi/FGMRES vectors have norms 1 or 2, never [1, 0].
-        return jnp.where(jnp.linalg.norm(v - jnp.array([1.0, 0.0])) < 1.0e-12, jnp.nan, 3.0 * v)
-
-    _, _, _, _, st_nan, _ = run(bad_on_verify, b_nan)
-    assert int(st_nan) == 1
-
-    # Benign FP64 roundoff floor when initial residual is tiny relative to ||b|| must pass.
-    eps_mat = jnp.eye(4).at[0, 1].set(1.0e-13).at[1, 0].set(1.0e-13)
-    b_tiny = jnp.array([1.0, 1.0, 1.0, 1.0])
-    x_tiny, _, _, _, st_tiny, ver_tiny = run(lambda v: eps_mat @ v, b_tiny, rtol=1.0e-10)
-    assert int(st_tiny) == 0
-    assert float(ver_tiny) < 1.0e-14
-    np.testing.assert_allclose(eps_mat @ x_tiny, b_tiny, rtol=1.0e-14, atol=1.0e-14)
+    # Choose the loads, so the derivatives of A^-1 b are known exactly.
+    dx, adjoint = np.random.default_rng(1).normal(size=(2, 54))
+    got = run(*(jnp.asarray(v) for v in (b, matrix @ dx, matrix.T @ adjoint)))
+    for value, expected in zip(got, (x, dx, adjoint), strict=True):
+        np.testing.assert_allclose(value, expected, atol=1e-4)
 
 
 @pytest.mark.parametrize("method", ["gmres", "fgmres", "bicgstab"])
-def test_singular_cross_harmonic_bsr_fails_host_and_device(method):
+def test_singular_cross_harmonic_systems_fail(method):
     import jax.numpy as jnp
 
-    from jorex.solvers.linear import (
-        LinearSolveError,
-        solve_linear_device,
-        solve_linear_device_with_info,
-    )
+    from jorex.solvers.linear import solve_linear_device, solve_linear_device_with_info
     from jorex.solvers.radial import partition
 
-    # Block diagonal (mode-family preconditioner) is identity, while cross-harmonic
-    # coupling A[0, 1] = A[1, 0] = 1 makes A singular and inconsistent for b = [1, 3, ...].
-    dense = np.eye(18)
-    dense[0, 1] = dense[1, 0] = 1.0
-    matrix = bsr_matrix(dense, blocksize=(18, 18))
+    # The coupling between harmonics is absent from the preconditioner, which
+    # is the identity. The last system is singular and inconsistent. In the one
+    # before, terms cancel to 1e-12, so roundoff alone exceeds the tolerance.
+    couplings = (0.5, 1.0 - 1.0e-8, 1.0 - 1.0e-12, 1.0)
+    solvable = np.array([True, True, False, False])
     b = np.zeros(18)
     b[:2] = (1.0, 3.0)
+    session = SolverSession(iter_precon=0)
+    options = {"krylov": method, "restart": 6, "max_iter": 20}
+    matrices = []
+    for c, ok in zip(couplings, solvable, strict=True):
+        dense = np.eye(18)
+        dense[0, 1] = dense[1, 0] = c
+        matrix = bsr_matrix(dense, blocksize=(18, 18))
+        matrices.append(matrix)
+        if ok:
+            result = session.solve(matrix, b, 1, **options)
+            assert _equation_error(matrix, b, result.increment) < 1.0e-7
+            assert result.correction_iterations == ()
+        else:
+            with pytest.raises(LinearSolveError, match="breakdown"):
+                session.solve(matrix, b, 1, **options)
 
-    with pytest.raises(LinearSolveError, match="breakdown"):
-        solve(matrix, b, 1, krylov=method, restart=6, max_iter=20)
+    _, cols, gather = _operator(matrices[0])
+    rings, pad, slots = partition(matrices[0], 1)
+    options.update(rings=rings, pad=pad, ring_blocks=1, block_width=18)
 
-    data, cols, gather = _operator(matrix)
-    rings, pad, slots = partition(matrix, 1)
-    kw = {
-        "rings": rings,
-        "pad": pad,
-        "ring_blocks": 1,
-        "block_width": 18,
-        "restart": 6,
-        "max_iter": 20,
-        "krylov": method,
-    }
-    x_dev = solve_linear_device(data, cols, gather, jnp.asarray(b), slots, **kw)
-    assert np.isnan(x_dev).all()
-    x_info, _, status = solve_linear_device_with_info(
-        data, cols, gather, jnp.asarray(b), slots, **kw
-    )
-    assert int(status) == 2
-    assert np.isnan(x_info).all()
+    @jax.jit
+    @jax.vmap
+    def run(data):
+        args = (data, cols, gather, jnp.asarray(b), slots)
+        with_info = solve_linear_device_with_info(*args, **options)
+        return solve_linear_device(*args, **options), *with_info
+
+    x, x_info, _, status = run(jnp.stack([m.data for m in matrices]))
+    np.testing.assert_array_equal(status, np.where(solvable, 0, 2))
+    for solution in (x, x_info):
+        np.testing.assert_array_equal(np.isnan(solution).all(axis=1), ~solvable)
+        np.testing.assert_array_equal(np.isfinite(solution).all(axis=1), solvable)
 
 
 @pytest.mark.parametrize("method", ["gmres", "fgmres", "bicgstab"])
-def test_solve_exposes_verified_preconditioned_residual(system, method):
+def test_solve_reports_residual_of_original_equations(system, method):
     from jorex.solvers.radial import ModeFamilies
 
     matrix, b = system
-    session = SolverSession(iter_precon=50)
-    result = session.solve(matrix, b, 2, krylov=method, restart=4, rtol=1.0e-10)
-    assert result.verified_residual is not None
-    assert np.isfinite(result.verified_residual)
-    check = measure_linear_residual(matrix, b, result, session)
+    result = solve(matrix, b, 2, krylov=method, restart=4, rtol=1.0e-6)
+    assert result.correction_iterations == ()
     np.testing.assert_allclose(
-        result.verified_residual, check.preconditioned_norm, rtol=1.0e-6, atol=1.0e-13
+        result.verified_residual, _equation_error(matrix, b, result.increment), rtol=1.0e-6
     )
     if method == "gmres":
         direct = solve(matrix, b, 2, mode_families=ModeFamilies.coupled(3))
-        assert direct.verified_residual == direct.residual
+        assert direct.verified_residual < 1.0e-14
