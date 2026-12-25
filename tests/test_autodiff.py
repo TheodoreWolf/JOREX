@@ -667,25 +667,17 @@ def test_stepper_step0_gear_matches_advance():
     np.testing.assert_allclose(np.asarray(fd3), ref3.deltas, rtol=1e-12, atol=1e-12)
 
     # Static-closure check: capturing physics statically allows XLA constant folding
-    # of tiny transport coefficients (d_perp=1e-8), which can shift n=0 by ~1e-11
-    # after three steps while still matching within ~1e-9 relative.
-    fv3_static, fd3_static, ft3_static, n3_static, _ = jax.jit(
+    # of tiny transport coefficients (d_perp=1e-8), so allow for rounding. Changing the
+    # input by one ulp moves n=0 by up to 6e-10 after three steps and n>0 by up to 1e-11.
+    # The n>0 fields are smaller than that here, so the stronger seed below tests them.
+    static_rollout = jax.jit(
         lambda v, d: stepper.rollout_until(v, d, t0=0.0, t_end=1250.0, dt=dt_new, max_steps=5)
-    )(values, deltas)
+    )
+    fv3_static, fd3_static, ft3_static, n3_static, _ = static_rollout(values, deltas)
     assert int(n3_static) == 3
     np.testing.assert_allclose(float(ft3_static), 1250.0, rtol=0, atol=1e-14)
-    np.testing.assert_allclose(
-        np.asarray(fv3_static)[:, 0], ref3.values[:, 0], rtol=1e-9, atol=1e-10
-    )
-    np.testing.assert_allclose(
-        np.asarray(fd3_static)[:, 0], ref3.deltas[:, 0], rtol=1e-9, atol=1e-10
-    )
-    np.testing.assert_allclose(
-        np.asarray(fv3_static)[:, 1:], ref3.values[:, 1:], rtol=1e-12, atol=1e-12
-    )
-    np.testing.assert_allclose(
-        np.asarray(fd3_static)[:, 1:], ref3.deltas[:, 1:], rtol=1e-12, atol=1e-12
-    )
+    np.testing.assert_allclose(fv3_static, ref3.values, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(fd3_static, ref3.deltas, rtol=1e-9, atol=1e-9)
 
     # Stronger-seed Gear parity check so n>0 harmonics sit well above the rounding floor,
     # and chained step() + rollout() + rollout_until() with StepperHistory matches advance().
@@ -700,6 +692,9 @@ def test_stepper_step0_gear_matches_advance():
 
     s_values = jnp.asarray(seeded.values)
     s_deltas = jnp.asarray(seeded.deltas)
+    sv3_static, sd3_static, *_ = static_rollout(s_values, s_deltas)
+    np.testing.assert_allclose(sv3_static[:, 1:], sref3.values[:, 1:], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(sd3_static[:, 1:], sref3.deltas[:, 1:], rtol=0, atol=1e-10)
     sv1, sd1, h1 = jax.jit(
         lambda v, d, p: stepper.step(v, d, dt_new, physics=p, return_history=True)
     )(s_values, s_deltas, physics)
