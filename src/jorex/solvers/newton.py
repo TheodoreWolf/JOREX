@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..core.layout import is_jax_value
+from ..core.layout import NumericalAssemblyError, is_jax_value
 from .assembly import unpack_increment
 from .linear import (
     LinearSolveError,
@@ -146,7 +146,10 @@ def solve_newton(
             if linear:
                 trial = first_force
             else:
-                _, tangent, trial = assemble(replace(base, values=values), physics)
+                try:
+                    _, tangent, trial = assemble(replace(base, values=values), physics)
+                except NumericalAssemblyError:
+                    continue
             defect = _jit_defect(op, candidate, rhs, weight, first_force, trial)
             relative = float(jnp.linalg.norm(defect)) / initial
             if np.isfinite(relative) and (
@@ -176,14 +179,17 @@ def solve_newton(
         if linear:
             # mod_newton_solver.f90 updates the state of the matrix assembly
             # but forms b0-A0*delta using the original system.
-            _, matrix, _ = assemble(
-                replace(
-                    state,
-                    values=values,
-                    deltas=unpack(state, scale * correction.increment),
-                ),
-                physics,
-            )
+            try:
+                _, matrix, _ = assemble(
+                    replace(
+                        state,
+                        values=values,
+                        deltas=unpack(state, scale * correction.increment),
+                    ),
+                    physics,
+                )
+            except NumericalAssemblyError as exc:
+                raise LinearSolveError(f"Newton trial assembly failed: {exc}") from exc
         else:
             matrix = tangent
     raise LinearSolveError(

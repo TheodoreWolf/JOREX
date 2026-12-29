@@ -14,6 +14,7 @@ import numpy as np
 from .compensated import determinant, rounded
 from .flux import _axis_flux, _boundary_flux_device, _diverted_locations, flux_search
 from .fourier import Spectrum, synthesize, validate_spectrum
+from .layout import StateGeometryError
 from .restart import Restart
 
 _BASIS_DS = np.array([0, 1, 0, 3, 2, 0], dtype=np.int32)[:, None]
@@ -419,7 +420,7 @@ def interpolate_planes(state: Restart, *, second=False) -> dict[str, np.ndarray]
     if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux_val):
-        raise ValueError("Expected the magnetic axis below the boundary flux")
+        raise StateGeometryError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)
 
 
@@ -442,7 +443,7 @@ def ordered_inputs(state: Restart) -> dict[str, np.ndarray]:
     if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux_val):
-        raise ValueError("Expected the magnetic axis below the boundary flux")
+        raise StateGeometryError("Expected the magnetic axis below the boundary flux")
     return jax.device_get(out)
 
 

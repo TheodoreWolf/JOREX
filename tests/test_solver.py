@@ -686,31 +686,32 @@ def test_weighted_identity_rejects_false_confirmation():
     from jorex.solvers.radial import ModeFamilies
 
     # Legal imbalanced family weights make ||M^-1 r|| tiny after one GMRES step
-    # while leaving an O(1) residual in the original equations.
+    # while leaving an O(1) residual in the original equations. Scale-safe norms
+    # and preconditioned correction rescaling recover exact solutions across both
+    # tiny RHS and extreme matrix scales.
     groups = ModeFamilies(((0,), (1, 2)), weights=(2.0, 1.0e-10))
-    for scale, rhs_scale in ((1.0, 1.0), (1.0e180, 1.0e180)):
+    for scale, rhs_scale in (
+        (1.0, 1.0),
+        (1.0, 1.0e-30),
+        (1.0e180, 1.0e180),
+        (1.0e180, 1.0),
+        (1.0, 1.0e-180),
+    ):
         matrix = bsr_matrix(scale * np.eye(18), blocksize=(18, 18))
         b = np.full(18, rhs_scale)
         result = solve(matrix, b, 1, mode_families=groups, rtol=1.0e-8)
         assert len(result.correction_iterations) >= 1
         np.testing.assert_allclose(result.increment, b / scale, rtol=1.0e-12)
 
-    # At extreme scaling where b = M^-1 rhs underflows or falls below atol,
-    # scale-safe norms must still see the O(1) original-equation error and reject
-    # the unconverged iterate instead of reporting verified_residual == 0.
-    for scale, rhs_scale in ((1.0e180, 1.0), (1.0, 1.0e-180)):
-        matrix = bsr_matrix(scale * np.eye(18), blocksize=(18, 18))
-        b = np.full(18, rhs_scale)
-        with pytest.raises(LinearSolveError, match="original equations hold only to 1"):
-            solve(matrix, b, 1, mode_families=groups, rtol=1.0e-8)
-
     # Four strongly separated families on a seven-harmonic identity exhaust the
-    # two correction passes and must fail with breakdown (status 2).
+    # two correction passes and must fail with breakdown (status 2), including
+    # under extreme scaling where naive Euclidean norms would underflow.
     four = ModeFamilies(
         ((0,), (1, 2), (3, 4), (5, 6)),
         weights=(2.0, 1.0e-10, 1.0e-20, 1.0e-30),
     )
-    matrix7 = bsr_matrix(np.eye(42), blocksize=(42, 42))
-    b7 = np.ones(42)
-    with pytest.raises(LinearSolveError, match="after 2 correction passes"):
-        solve(matrix7, b7, 1, mode_families=four, restart=4, max_iter=20, rtol=1.0e-8)
+    for scale, rhs_scale in ((1.0, 1.0), (1.0e180, 1.0), (1.0, 1.0e-180)):
+        matrix7 = bsr_matrix(scale * np.eye(42), blocksize=(42, 42))
+        b7 = np.full(42, rhs_scale)
+        with pytest.raises(LinearSolveError, match="after 2 correction passes"):
+            solve(matrix7, b7, 1, mode_families=four, restart=4, max_iter=20, rtol=1.0e-8)

@@ -174,9 +174,16 @@ def test_phi_potential_matches_physical_exb_sign():
         vorticity_over_r=_Array(),
         velocity_parallel_over_b_field=_Array(),
     )
-    _transfer(test_state, units, ggd, writing=True, phi_sign=-1.0)
+    # Write with physical sign (+1), manually negate phi_potential to emulate
+    # upstream JOREK, and confirm reading with -1 recovers +u while +1 gives -u.
+    _transfer(test_state, units, ggd, writing=True, phi_sign=1.0)
+    ggd.phi_potential[0].coefficients *= -1.0
+    ggd.phi_potential[0].values *= -1.0
     recovered = _transfer(test_state, units, ggd, writing=False, phi_sign=-1.0)
     np.testing.assert_allclose(recovered, test_state.values, rtol=1e-14, atol=1e-14)
+    wrong = _transfer(test_state, units, ggd, writing=False, phi_sign=1.0)
+    assert np.max(np.abs(test_state.values[..., 1])) > 0
+    np.testing.assert_allclose(wrong[..., 1], -test_state.values[..., 1], rtol=1e-14, atol=1e-14)
 
 
 def test_imas_integrity():
@@ -193,14 +200,21 @@ def test_imas_integrity():
     with pytest.raises(ValueError, match="physical"):
         profiles_from_ids(ids, s, units, phi_potential_sign="jorek")
     # Foreign reduced-MHD files require explicit phi_potential_sign, and must
-    # recover +u when reading JOREK's negated phi_potential convention.
+    # recover nonzero +u when reading JOREK's negated phi_potential convention
+    # while returning -u under physical sign.
+    vals_u = s.values.copy()
+    vals_u[:, 0, 0, 1] = np.linspace(0.2, 1.4, len(vals_u))
+    s_u = replace(s, values=vals_u)
+    ids = plasma_profiles_ids([s_u], units)
     ids.code.name = "JOREK"
     with pytest.raises(ValueError, match="phi_potential_sign"):
-        profiles_from_ids(ids, s, units)
+        profiles_from_ids(ids, s_u, units)
     ids.ggd[0].phi_potential[0].coefficients *= -1
     ids.ggd[0].phi_potential[0].values *= -1
-    (jorek_state,) = profiles_from_ids(ids, s, units, phi_potential_sign="jorek")
-    np.testing.assert_allclose(jorek_state.values, s.values, rtol=1e-14, atol=1e-14)
+    (jorek_state,) = profiles_from_ids(ids, s_u, units, phi_potential_sign="jorek")
+    np.testing.assert_allclose(jorek_state.values, s_u.values, rtol=1e-14, atol=1e-14)
+    (phys_state,) = profiles_from_ids(ids, s_u, units, phi_potential_sign="physical")
+    np.testing.assert_allclose(phys_state.values[..., 1], -s_u.values[..., 1], rtol=1e-14)
     # Foreign files lack JOREX metadata. Reject inconsistent redundant geometry
     # and make sure a template cannot silently discard a parallel velocity.
     ids = plasma_profiles_ids([s], units)

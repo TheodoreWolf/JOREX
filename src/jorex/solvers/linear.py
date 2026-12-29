@@ -251,16 +251,17 @@ def _krylov_mv(
             flexible=krylov == "fgmres",
         )
 
-    rhs_peak = jnp.max(jnp.abs(rhs))
-    _, rhs_shift = jnp.frexp(jnp.where(rhs_peak > 0, rhs_peak, 1.0))
-    rhs_shift = jnp.where(rhs_peak > 0, rhs_shift, jnp.int32(0))
-
     def attempt(state):
         n, _, load, shift, best = state
         first = n == 0
         b = precondition(factors, load)
-        change, iters, initial, error, status = iterate(b)
-        x = best.x + jnp.ldexp(change, shift)
+        b_peak = jnp.max(jnp.abs(b))
+        valid_b = (~first) & (b_peak > 0) & jnp.isfinite(b_peak)
+        _, raw_b_shift = jnp.frexp(jnp.where(valid_b, b_peak, 1.0))
+        b_shift = jnp.where(valid_b, raw_b_shift, jnp.int32(0))
+        b_scaled = jnp.where(valid_b, jnp.ldexp(b, -b_shift), b)
+        change, iters, initial, error, status = iterate(b_scaled)
+        x = best.x + jnp.ldexp(change, shift + b_shift)
         # A breakdown can still leave a usable solution. An iteration limit cannot.
         usable = jnp.all(jnp.isfinite(x)) & (~first | (status == 0) | (status == 2))
         residual, relative, noise, balanced, confirmable = _if_needed(
@@ -303,12 +304,19 @@ def _krylov_mv(
         )
         again = usable & better & ~ok & jnp.isfinite(relative)
         again &= n < _CORRECTION_PASSES
-        # Keep tiny corrections clear of the absolute tolerance while preserving
-        # the matrix/RHS scale. A finished batch member gets zero load.
+        # Keep tiny corrections clear of the absolute tolerance. The next pass
+        # also normalizes M^-1 load so large matrices and tiny loads both work.
         res_peak = jnp.max(jnp.abs(residual))
-        _, res_shift = jnp.frexp(jnp.where(res_peak > 0, res_peak, 1.0))
-        shift = jnp.where(res_peak > 0, res_shift - rhs_shift, jnp.int32(0))
-        return n + 1, again, jnp.where(again, jnp.ldexp(residual, -shift), 0.0), shift, best
+        valid_res = (res_peak > 0) & jnp.isfinite(res_peak)
+        _, raw_res_shift = jnp.frexp(jnp.where(valid_res, res_peak, 1.0))
+        next_shift = jnp.where(valid_res, raw_res_shift, jnp.int32(0))
+        return (
+            n + 1,
+            again,
+            jnp.where(again, jnp.ldexp(residual, -next_shift), 0.0),
+            next_shift,
+            best,
+        )
 
     zero = jnp.zeros((), rhs.dtype)
     none = jnp.int32(0)

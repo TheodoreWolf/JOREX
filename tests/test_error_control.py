@@ -223,6 +223,41 @@ def test_adaptive_retries_midpoint_assembly_error(monkeypatch):
         )
     assert initial_calls == 1
 
+    # Fixed Model 199 ordered_inputs raises StateGeometryError on inverted flux.
+    from jorex.core.ordered_inputs import ordered_inputs
+
+    tear = load_restart(DATA / "tear_begin.h5")
+    flat = replace(tear, values=np.zeros_like(tear.values))
+    with pytest.raises(StateGeometryError, match="magnetic axis"):
+        ordered_inputs(flat)
+
+    # Newton trial assembly hitting StateGeometryError backtracks rather than
+    # leaking out as an unretriable initial-state geometry error.
+    from jorex.solvers.newton import NewtonOptions
+
+    monkeypatch.setattr(ts, "advance", real_advance)
+    real_step_system = ts._step_system
+    tripped = False
+
+    def flaky_newton_system(cur, *args, **kwargs):
+        nonlocal tripped
+        if not tripped and not np.array_equal(cur.values, tear.values):
+            tripped = True
+            raise StateGeometryError("Expected the magnetic axis below the boundary flux")
+        return real_step_system(cur, *args, **kwargs)
+
+    monkeypatch.setattr(ts, "_step_system", flaky_newton_system)
+    updated_newton, newton_info, newton_attempts = advance_adaptive(
+        tear,
+        tstep=10.0,
+        physics=None,
+        batch_size=8,
+        newton=NewtonOptions(max_iterations=3, max_backtracks=3),
+        control=AdaptiveTime(max_retries=2),
+    )
+    assert tripped and newton_attempts >= 1 and newton_info.newton is not None
+    assert updated_newton.index_now == tear.index_now + 1
+
 
 def test_cli_equilibrium_only_floors_and_error_guards(tmp_path, monkeypatch, capsys):
     import sys
