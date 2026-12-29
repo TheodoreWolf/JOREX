@@ -1,8 +1,10 @@
-"""Optional 580-element replay of the upstream circular kink mesh."""
+"""580-element replay of the upstream circular kink mesh on a single MPI rank."""
 
+import hashlib
 import os
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
@@ -12,12 +14,31 @@ from jorex.io.checkpoint import compare_step
 from jorex.models.model710 import FullMHD
 from jorex.stepping.timestep import advance
 
+CAPTURE = Path(__file__).parent / "data" / "kink_large"
 
-def test_large_kink_step():
+
+def test_kink_capture_provenance():
+    digests = {}
+    for row in (CAPTURE / "SHA256SUMS").read_text().splitlines():
+        digest, name = row.split()
+        digests[name] = hashlib.sha256((CAPTURE / name).read_bytes()).hexdigest()
+        assert digests[name] == digest
+    with h5py.File(CAPTURE / "kink22.h5") as capture:
+        assert capture.attrs["jorek_mpi_ranks"] == 1
+        assert capture.attrs["jorek_revision"] == "638fdb26833e6369143ccdd49384cefa8d14027b"
+        assert capture.attrs["jorek_input_sha256"] == digests["input"]
+        assert capture.attrs["jorek_restart_sha256"] == digests["kink21.h5"]
+    start, end = (load_restart(CAPTURE / f"kink{i}.h5") for i in (21, 22))
+    assert (end.index_now, end.t_now) == (22, start.t_now + 300)
+    np.testing.assert_array_equal(start.x, end.x)
+    np.testing.assert_allclose(end.values - start.values, end.deltas, rtol=0, atol=1e-16)
+
+
+def test_large_kink_step(pytestconfig):
     directory = os.environ.get("JOREX_KINK_LARGE_DIR")
-    if not directory:
-        pytest.skip("set JOREX_KINK_LARGE_DIR to the directory containing kink21.h5 and kink22.h5")
-    data = Path(directory)
+    if not directory and not pytestconfig.getoption("--require-gpu"):
+        pytest.skip("use --require-gpu or set JOREX_KINK_LARGE_DIR for the 580-element replay")
+    data = Path(directory) if directory else CAPTURE
     start = load_restart(data / "kink21.h5")
     expected = load_restart(data / "kink22.h5")
     assert (start.model, start.index_now, len(start.vertex)) == (710, 21, 580)
