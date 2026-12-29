@@ -138,6 +138,72 @@ def test_thermal_floor_and_between_plane_device_guard():
     assert _is_positive_device(*args, control=floor)
     assert not _is_positive_device(*args, control=replace(floor, bernstein=True))
 
+    # Rounding counterexample: mean=1.25 with cosines -1 and -2^-53 has true
+    # minimum 0.25 - 2^-53 < 0.25 - 3e-17, so the device Bernstein check must
+    # not falsely accept a floor above the true minimum.
+    v_round = np.zeros((4, 5, 4, state.values.shape[-1]))
+    v_round[:, 0, 0, -2] = 1.0
+    v_round[:, 0, 0, -1] = 1.25
+    v_round[:, 1, 0, -1] = -1.0
+    v_round[:, 3, 0, -1] = -(2.0**-53)
+    tight = AdaptiveTime(temperature_floor=0.25 - 3e-17, bernstein=True)
+    assert not _is_positive_device(
+        jnp.asarray(v_round), state.vertex, state.size, 8, state.layout, control=tight
+    )
+
+
+def test_adaptive_retries_midpoint_assembly_error(monkeypatch):
+    import jorex.stepping.timestep as ts
+
+    state = load_restart(DATA / "kink_begin.h5")
+    real_advance = ts.advance
+    calls = []
+
+    def flaky_advance(cur, *args, tstep=None, **kwargs):
+        calls.append((cur.index_now, tstep))
+        # Simulate a numerical assembly failure on the second half-step of the first proposal.
+        if cur.index_now > state.index_now and tstep == 10.0:
+            raise ts._NumericalAssemblyError("Expected the magnetic axis below the boundary flux")
+        return real_advance(cur, *args, tstep=tstep, **kwargs)
+
+    monkeypatch.setattr(ts, "advance", flaky_advance)
+    updated, info, attempts = advance_adaptive(
+        state,
+        tstep=20.0,
+        physics=FullMHD(),
+        batch_size=8,
+        control=AdaptiveTime(error_rtol=0, error_atol=1, max_retries=2),
+    )
+    assert attempts == 2 and updated.tstep == 10.0 and info.local_error_ratio is not None
+
+
+def test_cli_equilibrium_only_floors_and_error_guards(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from jorex.cli import main
+
+    out = tmp_path / "eq.h5"
+    namelist = DATA / "neutral600/1t.input"
+    base = [
+        "jorex",
+        "--model",
+        "600",
+        "--neutrals",
+        "--namelist",
+        str(namelist),
+        "--equilibrium-only",
+        "--output",
+        str(out),
+    ]
+    monkeypatch.setattr(sys, "argv", [*base, "--error-rtol", "1e-3"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code != 0 and "equilibrium-only" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", [*base, "--density-floor", "1e6"])
+    with pytest.raises(PositivityError, match="density"):
+        main()
+    assert not out.exists()
+
 
 def test_live_local_error_rejection_rolls_back_session():
     state = load_restart(DATA / "kink_begin.h5")

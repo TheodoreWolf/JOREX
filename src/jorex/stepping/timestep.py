@@ -46,6 +46,10 @@ from .stepper import (
 )
 
 
+class _NumericalAssemblyError(ValueError):
+    """Recoverable numerical failure while assembling a trial timestep."""
+
+
 def _reduced_batch(
     values,
     deltas,
@@ -207,11 +211,11 @@ def _step_system(
             if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
             if not bool(valid_flux_v):
-                raise ValueError("Expected the magnetic axis below the boundary flux")
+                raise _NumericalAssemblyError("Expected the magnetic axis below the boundary flux")
             if not bool(valid_geom_v):
                 raise ValueError("Model 710 requires positive R and element Jacobians")
             if not bool(valid_elem_v):
-                raise ValueError("Non-finite element contribution")
+                raise _NumericalAssemblyError("Non-finite element contribution")
             state = replace(state, initial_flux_width=float(init_val))
             matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
@@ -274,9 +278,9 @@ def _step_system(
             if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
             if not bool(valid_flux_v):
-                raise ValueError("Expected the magnetic axis below the boundary flux")
+                raise _NumericalAssemblyError("Expected the magnetic axis below the boundary flux")
             if not bool(valid_elem_v):
-                raise ValueError("Non-finite element contribution")
+                raise _NumericalAssemblyError("Non-finite element contribution")
             matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             local = _reduced_batches(state, physics, dt_prev, batch_size)
@@ -315,9 +319,9 @@ def _step_system(
             if not bool(has_outer_v):
                 raise ValueError("Expected at least one marked exterior boundary edge")
             if not bool(valid_flux_v):
-                raise ValueError("Expected the magnetic axis below the boundary flux")
+                raise _NumericalAssemblyError("Expected the magnetic axis below the boundary flux")
             if not bool(valid_elem_v):
-                raise ValueError("Non-finite element contribution")
+                raise _NumericalAssemblyError("Non-finite element contribution")
             matrix = DeviceBSR(blocks, plan.layout.cols, plan.layout.indptr, verified_finite=True)
         else:
             local = ordered_batches(state, batch_size)
@@ -550,7 +554,22 @@ def advance_adaptive(
                     if raised_floors:
                         positivity.positive_bounds(mid, **floors)
                     probe["restart_history"] = False
-                    fine, _ = advance(mid, tstep=half, **probe)
+                    try:
+                        fine, _ = advance(mid, tstep=half, **probe)
+                    except ValueError as exc:
+                        # Host assembly paths raise plain ValueError for an
+                        # inverted flux ordering or nonfinite midpoint matrix.
+                        if isinstance(exc, _NumericalAssemblyError) or any(
+                            token in str(exc)
+                            for token in (
+                                "magnetic axis",
+                                "boundary flux",
+                                "Non-finite",
+                                "non-finite",
+                            )
+                        ):
+                            raise _NumericalAssemblyError(str(exc)) from exc
+                        raise
                     if raised_floors:
                         positivity.positive_bounds(fine, **floors)
                     ratio = control.error_ratio(state.values, updated.values, fine.values)
@@ -558,7 +577,7 @@ def advance_adaptive(
                         raise LinearSolveError(f"Step-doubling error ratio {ratio:g} exceeds one")
                     result = replace(result, local_error_ratio=float(ratio))
                 return updated, result, attempt + 1
-        except (LinearSolveError, PositivityError) as exc:
+        except (LinearSolveError, PositivityError, _NumericalAssemblyError) as exc:
             if (
                 attempt == control.max_retries
                 or state.t_now + length * control.backoff <= state.t_now

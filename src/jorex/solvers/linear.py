@@ -206,14 +206,19 @@ def _krylov_mv(
         )
         total = jnp.linalg.norm(loads)
         total = jnp.where(total > 0, total, 1.0)
+        relative = jnp.linalg.norm(parts) / total
+        total_noise = jnp.linalg.norm(noise) / total
         balanced = jnp.all(parts <= _SLACK * limit * loads + noise)
-        return residual, jnp.linalg.norm(parts) / total, jnp.linalg.norm(noise) / total, balanced
+        confirmable = (relative <= limit + _SLACK * total_noise) & jnp.all(
+            parts <= _SLACK * limit * loads + _SLACK * noise
+        )
+        return residual, relative, total_noise, balanced, confirmable
 
     if factors.groups.direct:
         # The coupled matrix has already been factored. apply includes a
         # residual correction in the original equations.
         x = precondition(factors, rhs)
-        residual, verified, _, _ = inspect(x)
+        residual, verified, _, _, _ = inspect(x)
         initial, error = jnp.linalg.norm(rhs), jnp.linalg.norm(residual)
         finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
         converged = error <= jnp.maximum(atol, rtol * initial)
@@ -245,36 +250,45 @@ def _krylov_mv(
         x = best.x + jnp.ldexp(change, shift)
         # A breakdown can still leave a usable solution. An iteration limit cannot.
         usable = jnp.all(jnp.isfinite(x)) & (~first | (status == 0) | (status == 2))
-        residual, relative, noise, balanced = _if_needed(
+        residual, relative, noise, balanced, confirmable = _if_needed(
             usable,
             lambda: inspect(x),
-            lambda: (load, jnp.float64(jnp.inf), jnp.float64(jnp.inf), jnp.bool_(False)),
+            lambda: (
+                load,
+                jnp.float64(jnp.inf),
+                jnp.float64(jnp.inf),
+                jnp.bool_(False),
+                jnp.bool_(False),
+            ),
         )
-        holds = relative + noise <= limit
+        accepted = (relative + noise <= limit) & balanced
 
         def confirm():
-            # Large terms can also cancel in the rows of a well converged or
-            # deliberately inexact solve. Accept it if its estimate was right.
+            # Large terms can also cancel in the rows of a well converged solve.
+            # Accept only when the original residual stays within the roundoff
+            # allowance and the recomputed preconditioned norm confirms it.
             drift = jnp.minimum(_SLACK * rtol, 0.99) * jnp.minimum(initial, jnp.linalg.norm(b))
             return jnp.linalg.norm(precondition(factors, residual)) <= jnp.maximum(atol, drift)
 
         confirmed = _if_needed(
-            first & usable & ~(holds & balanced) & (noise <= _SLACK * limit),
+            first & usable & ~accepted & confirmable & (noise <= _SLACK * limit),
             confirm,
             lambda: jnp.bool_(False),
         )
-        better = first | (relative < best.verified)
+        ok = accepted | confirmed
         start = _KrylovResult(
             x, iters, initial, error, jnp.where(usable, jnp.int32(2), status), relative, unused
         )
         best = jax.tree.map(lambda new, old: jnp.where(first, new, old), start, best)
+        best_ok = best.status == 0
+        better = first | (ok & ~best_ok) | ((ok == best_ok) & (relative < best.verified))
         best = best._replace(
             x=jnp.where(better, x, best.x),
             verified=jnp.where(better, relative, best.verified),
-            status=jnp.where(better & (holds | confirmed), jnp.int32(0), best.status),
+            status=jnp.where(better & ok, jnp.int32(0), best.status),
             corrections=jnp.where(first, unused, best.corrections.at[n - 1].set(iters)),
         )
-        again = usable & better & ~(holds & balanced) & ~confirmed & jnp.isfinite(relative)
+        again = usable & better & ~ok & jnp.isfinite(relative)
         again &= n < _CORRECTION_PASSES
         # Keep tiny corrections clear of the absolute tolerance. A finished
         # member of a batch gets a zero load, so it adds no iterations.

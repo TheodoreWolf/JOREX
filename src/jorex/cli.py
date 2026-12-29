@@ -433,6 +433,8 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
             args.steps = len(args.reference)
     assess_error = args.error_rtol is not None or args.error_atol is not None
     explicit_control = assess_error or args.density_floor or args.temperature_floor
+    if args.equilibrium_only and assess_error:
+        parser.error("Step-doubling error tolerances conflict with --equilibrium-only")
     if args.adaptive is False and explicit_control:
         parser.error("Thermal floors and error tolerances conflict with --no-adaptive")
     if args.adaptive is None:
@@ -633,7 +635,11 @@ def _run_trajectory(
             )
 
     if args.equilibrium_only:
-        positivity.positive_bounds(state)
+        positivity.positive_bounds(
+            state,
+            density_floor=args.density_floor,
+            temperature_floor=args.temperature_floor,
+        )
         save_final(state)
         return
     if args.save_steps:

@@ -132,7 +132,7 @@ class DistributedStepper:
         )
         result = (v, d)
         if return_history:
-            result += (_next_history(hist, dt, prev, width),)
+            result += (_next_history(hist, dt, prev, width, valid=info["status"] == 0),)
         if return_info:
             result += (info,)
         return result

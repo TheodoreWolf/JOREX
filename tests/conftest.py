@@ -73,9 +73,14 @@ def synthetic_element():
 
 def pytest_sessionstart(session):
     if session.config.getoption("--require-gpu"):
+        import os
+
         import jax
 
-        device = jax.devices()[0]
-        if device.platform != "gpu":
-            raise pytest.UsageError(f"Expected GPU execution, got {device}")
-        print(f"JAX {jax.__version__} on {device.device_kind}")
+        gpus = [d for d in jax.local_devices() if d.platform == "gpu"]
+        needed = int(os.environ.get("JOREX_REQUIRE_GPUS", "1"))
+        if len(gpus) < needed:
+            raise pytest.UsageError(
+                f"Expected at least {needed} local GPU(s), got {jax.local_devices()}"
+            )
+        print(f"JAX {jax.__version__} on {len(gpus)}x {gpus[0].device_kind}")

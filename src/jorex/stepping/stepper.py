@@ -72,11 +72,18 @@ def _is_positive_device(
         )
         if control.bernstein:
             # Every point is a convex combination of these sixteen controls.
-            # For each control bound the sum of trigonometric pairs from below.
+            # For each control bound the sum of trigonometric pairs from below,
+            # leaving a conservative FP64 rounding margin so roundoff cannot
+            # accept a field below the requested floor.
             p, u, v, w = jnp.moveaxis(coeff.reshape(n, 4, 4, *coeff.shape[2:]), 2, 0)
             net = jnp.stack((p, p + u, p + v, p + u + v + w), axis=2)
             radius = jnp.hypot(net[..., 1::2, :], net[..., 2::2, :]).sum(axis=-2)
-            return jnp.all(net[..., 0, :] - radius > floors)
+            eps = jnp.finfo(coeff.dtype).eps
+            n_harm = net.shape[-2] // 2
+            abs_sum = jnp.abs(p) + jnp.abs(u) + jnp.abs(v) + jnp.abs(w)
+            scale = abs_sum[..., 0, :] + abs_sum[..., 1:, :].sum(axis=-2) + radius + jnp.abs(floors)
+            margin = (6.0 + 2.0 * n_harm) * eps * scale
+            return jnp.all(net[..., 0, :] - radius - margin > floors)
     samples = synthesize(jnp.einsum("eihf,qi->eqfh", coeff, h), n_plane, n_period, modes=modes)
     return jnp.all(samples > jnp.asarray(floors)[..., None])
 
@@ -459,14 +466,14 @@ def _valid_step_dt(dt, previous_dt):
     return valid
 
 
-def _next_history(hist, dt, previous_dt, width):
-    """A traced invalid step cannot establish Gear history or advance time."""
-    valid = _valid_step_dt(dt, previous_dt)
+def _next_history(hist, dt, previous_dt, width, valid=True):
+    """A traced invalid or failed step cannot establish Gear history or advance time."""
+    ok = _valid_step_dt(dt, previous_dt) & jnp.asarray(valid, dtype=bool)
     return StepperHistory(
-        previous_dt=jnp.where(valid, dt, jnp.nan),
-        has_previous=hist.has_previous | valid,
-        initial_flux_width=jnp.where(valid, width, jnp.nan),
-        time=jnp.where(valid, hist.time + dt, jnp.nan),
+        previous_dt=jnp.where(ok, dt, jnp.nan),
+        has_previous=hist.has_previous | ok,
+        initial_flux_width=jnp.where(ok, width, jnp.nan),
+        time=jnp.where(ok, hist.time + dt, jnp.nan),
     )
 
 

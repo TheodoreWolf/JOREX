@@ -123,10 +123,94 @@ def test_single_temperature_compression_and_parallel_heat():
     flux, gradient = jax.jit(jax.value_and_grad(heat))(2.0)
     np.testing.assert_allclose([flux, gradient], [-3.0, -1.5])
 
+    # eta_araz_simple zeros the poloidal current sources in VMS induction while preserving sp.
+    source = jnp.array([2.5, -3.5, 4.5])
+    vms_p = replace(base, eta=0.2, keep_current=True, stabilization=Stabilization(vms=(1.0,) * 8))
+    full_src = vms_point(
+        q,
+        jnp.zeros((6, 8)),
+        2.0,
+        4.0,
+        jnp.array([0.0, 0.0, 2.0]),
+        source,
+        jnp.array([[1.0, 1.0, 1.0]]),
+        jnp.zeros((1, 2)),
+        0.5,
+        1.0,
+        vms_p,
+        jnp.zeros(3),
+    )
+    simple_src = vms_point(
+        q,
+        jnp.zeros((6, 8)),
+        2.0,
+        4.0,
+        jnp.array([0.0, 0.0, 2.0]),
+        source,
+        jnp.array([[1.0, 1.0, 1.0]]),
+        jnp.zeros((1, 2)),
+        0.5,
+        1.0,
+        replace(vms_p, eta_araz_simple=True),
+        jnp.zeros(3),
+    )
+    zero_pol_src = vms_point(
+        q,
+        jnp.zeros((6, 8)),
+        2.0,
+        4.0,
+        jnp.array([0.0, 0.0, 2.0]),
+        jnp.array([0.0, 0.0, 4.5]),
+        jnp.array([[1.0, 1.0, 1.0]]),
+        jnp.zeros((1, 2)),
+        0.5,
+        1.0,
+        vms_p,
+        jnp.zeros(3),
+    )
+    np.testing.assert_allclose(simple_src, zero_pol_src, rtol=1e-14, atol=1e-14)
+    assert not np.allclose(simple_src, full_src)
+
+    # Single-temperature Model 750 freezes tau_sc in the implicit Jacobian even
+    # when jorek_linearization=False, so SC adds no d(tau_sc)/du velocity rows.
+    from jorex.models.model710 import _point
+
+    sc_p = replace(
+        base,
+        jorek_linearization=False,
+        stabilization=Stabilization(d_perp_sc_num=0.5, zk_perp_sc_num=0.5),
+    )
+    q_sc = (
+        jnp.zeros((4, 8))
+        .at[0, 3:6]
+        .set(jnp.array([1.2, -0.7, 2.0]))
+        .at[0, 6:]
+        .set(jnp.array([1.5, 2.0]))
+        .at[1, 6:]
+        .set(jnp.array([0.3, 0.4]))
+    )
+    basis = jnp.array([[1.0, 0.5, -0.25]])
+    jac_sc, _, _ = _point(q_sc, 2.0, 4.0, jnp.zeros(3), basis, sc_p, 0.5, length=1.0)
+    jac_base, _, _ = _point(
+        q_sc, 2.0, 4.0, jnp.zeros(3), basis, replace(sc_p, stabilization=None), 0.5, length=1.0
+    )
+    # Frozen tau_sc only adds linear diffusion in rho (col 6) and T (col 7),
+    # never velocity couplings into the density/energy rows.
+    np.testing.assert_allclose(
+        jac_sc[:, :, 6:, :, 3:6], jac_base[:, :, 6:, :, 3:6], rtol=1e-14, atol=1e-14
+    )
+    assert np.max(np.abs(jac_sc[:, :, 6:, 1:3, 6:] - jac_base[:, :, 6:, 1:3, 6:])) > 1e-3
+
 
 def test_stabilization_guards(tmp_path):
     with pytest.raises(ValueError, match="nonnegative"):
         Stabilization(d_perp_sc_num=-1)
+    with pytest.raises(ValueError, match="nonnegative"):
+        Stabilization(d_perp_sc_num=jnp.array(-1.0))
+    with pytest.raises(ValueError, match="finite"):
+        Stabilization(d_perp_sc_num=jnp.array(jnp.nan))
+    with pytest.raises(ValueError, match="finite"):
+        Stabilization(d_perp_sc_num=jnp.ones(2))
     with pytest.raises(ValueError, match="one VMS"):
         FullMHD(modular=FullTransport(), stabilization=Stabilization(vms=(1.0,)))
     for setting, match in (

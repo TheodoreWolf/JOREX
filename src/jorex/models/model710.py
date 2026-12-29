@@ -462,7 +462,9 @@ def _weak_form(
     if sc is not None:
         if length is None:
             raise ValueError("Shock capturing requires the element length")
-        tau_sc = shock_diffusivity(base_fields, r, length, p, source_flux)
+        # JOREK computes tau_sc before the trial loop, freezing the sensor in
+        # the linearized step for both single- and two-temperature Model 750.
+        tau_sc = shock_diffusivity(background if implicit else q, r, length, p, source_flux)
     charge = charge_state(base_fields[0], p) if p.impurity is not None else None
     variable_eta = p.eta_t_dependent or (p.modular is not None and p.modular.eta_coul_log_dep)
     if p.modular is None:

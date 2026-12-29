@@ -160,6 +160,9 @@ def vms_point(q, q2, r, f, magnetic, source, basis, grad_f, flux, scale, p, neo_
     adv = ur * dr + uz * dz + up * dp / r
     jr, jz, jp = current_density(q, q2, r, grad_f, f)
     sr, sz, sp = (source if p.keep_current or p.bootstrap is not None else jnp.zeros_like(source)).T
+    if p.eta_araz_simple:
+        sr = jnp.zeros_like(sr)
+        sz = jnp.zeros_like(sz)
     eta, _ = full_resistivity(temp[-1], n, p, p.eta)
     # The pinned VMS residual uses the stored current source directly in
     # the A3 equation, including the extra R outside the difference.

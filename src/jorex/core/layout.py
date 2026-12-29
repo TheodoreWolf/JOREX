@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 
 import jax
+import jax.numpy as jnp
 
 FIELDS = ("psi", "u", "zj", "w", "rho", "T")
 FULL_FIELDS = ("A3", "AR", "AZ", "uR", "uZ", "up", "rho", "T")
@@ -36,8 +37,14 @@ def check_bool(value, name: str) -> None:
 
 
 def check_real(value, name: str, *, positive: bool = False, nonnegative: bool = False) -> None:
-    if is_jax_value(value):
+    if isinstance(value, jax.core.Tracer):
         return
+    if isinstance(value, jax.Array):
+        if value.ndim != 0 or not (
+            jnp.issubdtype(value.dtype, jnp.floating) or jnp.issubdtype(value.dtype, jnp.integer)
+        ):
+            raise ValueError(f"Expected a finite {name}")
+        value = float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"Expected a finite {name}")
     if positive and value <= 0:

@@ -163,3 +163,89 @@ def test_weighted_overlap_matches_dense_solve(spatial):
         np.testing.assert_allclose(db, adjoint, rtol=1e-9, atol=1e-15)
         expected = -np.outer(adjoint, x).reshape(n, 18, n, 18).swapaxes(1, 2)
         np.testing.assert_allclose(da[exchange.unpad], expected.reshape(blocks.shape), atol=1e-15)
+
+
+@two_devices
+def test_distributed_failed_solve_preserves_invalid_history_and_weighted_verification():
+    state = load_restart(DATA / "tearing_199/initial.h5")
+    cfg = load_namelist(DATA / "tearing_199/input", state)
+    devices = jax.local_devices()[:2]
+    # A positive-timestep iteration limit failure must mask fields and history
+    # rather than advancing time or establishing Gear history.
+    failing = prepare_distributed_stepper(
+        state,
+        devices=devices,
+        physics=cfg.physics,
+        batch_size=8,
+        max_iter=1,
+        gmres_restart=1,
+        gmres_rtol=1e-15,
+    )
+    hist0 = failing.initial_history()._replace(has_previous=jax.numpy.bool_(False))
+    v, d, hist1, info = failing.step(
+        state.values, state.deltas, dt=0.1, history=hist0, return_history=True, return_info=True
+    )
+    assert int(info["status"]) != 0
+    assert np.isnan(np.asarray(v)).all() and np.isnan(np.asarray(d)).all()
+    assert np.isnan(float(hist1.time)) and np.isnan(float(hist1.previous_dt))
+    assert not bool(hist1.has_previous)
+
+    # Imbalanced weights on an identity matrix must not silently confirm a bad first pass.
+    from types import SimpleNamespace
+
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from jorex.solvers import distributed
+    from jorex.solvers.assembly import _layout
+    from jorex.solvers.device_assembly import DeviceBSR
+    from jorex.solvers.radial import partition
+
+    groups = ModeFamilies(((0,), (1, 2)), weights=(2.0, 1.0e-10))
+    grid = SimpleNamespace(
+        n_tor=3,
+        fields=range(6),
+        full_mhd=False,
+        index=np.arange(16, dtype=np.int32).reshape(4, 4),
+        boundary=np.zeros(4, np.int32),
+        vertex=np.arange(4)[None],
+    )
+    layout = _layout(grid, False, False)
+    n = len(layout.indptr) - 1
+    eye = np.eye(n * 18)
+    blocks = eye.reshape(n, 18, n, 18).swapaxes(1, 2).reshape(-1, 18, 18)
+    matrix = DeviceBSR(blocks, layout.cols, layout.indptr)
+    _, _, plan = partition(matrix, mode_families=groups)
+    shard, exchange, rows = distributed.partition(layout, groups, 2, 1)
+    padded = np.zeros((len(shard.cols), 18, 18))
+    padded[exchange.unpad] = blocks
+    b = np.ones(n * 18)
+
+    def run(data, local, rhs):
+        return distributed.solve(
+            data,
+            rhs,
+            local,
+            rows,
+            exchange,
+            plan,
+            groups,
+            restart=4,
+            max_iter=20,
+            rtol=1e-8,
+            atol=1e-36,
+        )
+
+    axis = distributed.AXIS
+    sharded = jax.jit(
+        jax.shard_map(
+            run,
+            mesh=Mesh(np.array(devices), (axis,)),
+            in_specs=(P(axis), P(axis), P()),
+            out_specs=P(),
+            check_vma=False,
+        )
+    )
+    res = sharded(padded, shard, b)
+    assert int(res.status) == 0 and np.any(np.asarray(res.corrections) > 0)
+    np.testing.assert_allclose(np.asarray(res.x), b, rtol=1e-12)
