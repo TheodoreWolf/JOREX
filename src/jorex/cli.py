@@ -178,6 +178,14 @@ def _build_parser():
     parser.add_argument("--backoff", type=float, default=0.5)
     parser.add_argument("--growth", type=float, default=1.25)
     parser.add_argument(
+        "--error-rtol",
+        type=float,
+        help="Enable step doubling with this relative tolerance (zero for absolute only)",
+    )
+    parser.add_argument("--error-atol", type=float, help="Step-doubling absolute tolerance")
+    parser.add_argument("--density-floor", type=float, default=0.0)
+    parser.add_argument("--temperature-floor", type=float, default=0.0)
+    parser.add_argument(
         "--t-end", type=float, help="Advance to this absolute time, shortening the last step"
     )
     parser.add_argument(
@@ -423,11 +431,25 @@ def _resolve_run_options(parser, args, state, config, physics, standalone):
         args.steps = config.steps if config else max(1, len(args.tstep or ()))
         if args.t_end is not None and args.reference:
             args.steps = len(args.reference)
+    assess_error = args.error_rtol is not None or args.error_atol is not None
+    explicit_control = assess_error or args.density_floor or args.temperature_floor
+    if args.adaptive is False and explicit_control:
+        parser.error("Thermal floors and error tolerances conflict with --no-adaptive")
     if args.adaptive is None:
-        args.adaptive = bool(config and config.adaptive_time)
+        args.adaptive = bool(explicit_control or (config and config.adaptive_time))
     try:
         control = (
-            AdaptiveTime(args.max_retries, args.backoff, args.growth) if args.adaptive else None
+            AdaptiveTime(
+                args.max_retries,
+                args.backoff,
+                args.growth,
+                error_rtol=args.error_rtol,
+                error_atol=args.error_atol,
+                density_floor=args.density_floor,
+                temperature_floor=args.temperature_floor,
+            )
+            if args.adaptive
+            else None
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -675,6 +697,8 @@ def _run_trajectory(
             )
         if control:
             details += f" dt={state.tstep:.12g} attempts={attempts}"
+            if info.local_error_ratio is not None:
+                details += f" local_error_ratio={info.local_error_ratio:.9e}"
         if outer := info.newton:
             details += (
                 f" newton_iterations={len(outer.damping)}"

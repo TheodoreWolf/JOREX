@@ -157,7 +157,7 @@ def _step_system(
                         f"Restart wall F is near {candidate.f0}, inconsistent with "
                         f"the selected {physics.profile.name.lower()} profile"
                     )
-        second = bool(physics.eta_ohmic or physics.hyperdiffusion)
+        second = bool(physics.eta_ohmic or physics.hyperdiffusion or physics.use_vms)
         history = bool(physics.zeta)
         if device_assembly:
             if state.fprof_eq is None:
@@ -509,17 +509,55 @@ def advance_adaptive(
 
     Only recoverable numerical failures are retried. The accepted state's
     tstep holds the actual length. Reuse the same SolverSession across calls.
+    With error_rtol set, two independent half steps estimate local error.
+    The full step is retained when Solve.local_error_ratio is at most one.
     """
     length = state.tstep if tstep is None else tstep
     if not isinstance(control, AdaptiveTime):
         raise TypeError("Expected an AdaptiveTime policy")
     options.setdefault("require_positive", control.require_positive)
+    floors = {
+        "density_floor": control.density_floor,
+        "temperature_floor": control.temperature_floor,
+    }
+    raised_floors = any(floors.values())
+    if raised_floors and not options["require_positive"]:
+        raise ValueError("Thermal floors require positivity checks")
     if options["require_positive"]:
-        positivity.positive_bounds(state)
+        positivity.positive_bounds(state, **floors)
+    session = options.get("solver_session")
+    check_error = control.error_rtol is not None
     for attempt in range(control.max_retries + 1):
         try:
-            updated, result = advance(state, tstep=length, **options)
-            return updated, result, attempt + 1
+            # Keep the accepted cache alive until *all* trial checks pass.
+            # advance handles its own new-block and iteration-count policy.
+            pending = (
+                session._pending_step(new_block=True)
+                if (check_error or raised_floors) and isinstance(session, SolverSession)
+                else nullcontext()
+            )
+            with pending:
+                updated, result = advance(state, tstep=length, **options)
+                if raised_floors:
+                    positivity.positive_bounds(updated, **floors)
+                if check_error:
+                    half = length / 2
+                    if not state.t_now < state.t_now + half < updated.t_now:
+                        raise LinearSolveError("Half step does not advance the simulation clock")
+                    # A probe must never mutate the caller's preconditioner.
+                    probe = dict(options, solver_session=None, check_linear_residual=False)
+                    mid, _ = advance(state, tstep=half, **probe)
+                    if raised_floors:
+                        positivity.positive_bounds(mid, **floors)
+                    probe["restart_history"] = False
+                    fine, _ = advance(mid, tstep=half, **probe)
+                    if raised_floors:
+                        positivity.positive_bounds(fine, **floors)
+                    ratio = control.error_ratio(state.values, updated.values, fine.values)
+                    if not np.isfinite(ratio) or ratio > 1:
+                        raise LinearSolveError(f"Step-doubling error ratio {ratio:g} exceeds one")
+                    result = replace(result, local_error_ratio=float(ratio))
+                return updated, result, attempt + 1
         except (LinearSolveError, PositivityError) as exc:
             if (
                 attempt == control.max_retries

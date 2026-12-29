@@ -51,6 +51,7 @@ from .physics.profiles import (
 from .physics.rmp import RMP, boundary_nodes
 from .physics.runaways import RunawayMoments
 from .physics.sheath import Sheath
+from .physics.stabilization import Stabilization
 from .physics.two_temperature import SpeciesHeat, TwoTemperature, electron_ion_exchange
 from .setup.device_equilibrium import EquilibriumSolution
 from .setup.diverted import diverted_equilibrium
@@ -145,6 +146,7 @@ __all__ = [
     "Solve",
     "SolverSession",
     "SpeciesHeat",
+    "Stabilization",
     "StepRejected",
     "StepperHistory",
     "TimeBlock",

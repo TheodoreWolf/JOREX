@@ -169,14 +169,20 @@ def _check(lo, hi, ids, level, s, t, modes):
     return result
 
 
-def positive_bounds(state: Restart) -> PositiveBounds:
+def positive_bounds(
+    state: Restart, *, density_floor: float = 0.0, temperature_floor: float = 0.0
+) -> PositiveBounds:
     """Prove strict positivity of ρ and T on the stored cubic fields.
 
     The host check uses outward binary64 intervals. It raises PositivityError
     for a negative witness or an unresolved bound after eight subdivisions.
     Element numbers in failures start at one. Assumes round-to-nearest with
-    gradual underflow.
+    gradual underflow. Optional nonnegative floors are strict lower limits.
+    The returned bounds are in the original field units.
     """
+    for limit in (density_floor, temperature_floor):
+        if not np.isfinite(limit) or limit < 0:
+            raise ValueError("Expected finite, nonnegative positivity floors")
     if (
         state.n_tor < 1
         or state.n_tor % 2 == 0
@@ -200,9 +206,20 @@ def positive_bounds(state: Restart) -> PositiveBounds:
         with np.errstate(over="raise", invalid="raise", under="ignore"):
             c = values[state.vertex].transpose(0, 1, 3, 2, 4) * state.size[..., None, None]
             modes = tuple(k // state.n_period for k in state.mode_numbers[1:])
-            bounds = _check(
-                _controls(c, _down), _controls(c, _up), np.arange(len(c)), 0, 0.0, 0.0, modes
-            )
+            lo, hi = _controls(c, _down), _controls(c, _up)
+            if density_floor or temperature_floor:
+                # Subtract a spatially constant floor only from the Fourier
+                # means. Subdivision can then resolve a marginal first bound.
+                floors = np.array([density_floor] + [temperature_floor] * (len(indices) - 1))
+                lo[..., 0, :] = _down(lo[..., 0, :] - floors)
+                hi[..., 0, :] = _up(hi[..., 0, :] - floors)
+            bounds = _check(lo, hi, np.arange(len(c)), 0, 0.0, 0.0, modes)
+            if density_floor or temperature_floor:
+                bounds = _down(bounds + floors)
+    except PositivityError as exc:
+        if density_floor or temperature_floor:
+            raise PositivityError(f"Positivity relative to requested floors: {exc}") from exc
+        raise
     except FloatingPointError as exc:
         raise PositivityError("Unable to enclose density and temperature") from exc
     return PositiveBounds(float(bounds[0]), float(bounds[1:].min()))

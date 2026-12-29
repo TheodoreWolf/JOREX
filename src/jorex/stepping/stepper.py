@@ -44,9 +44,17 @@ from .loops import while_loop_bounded, whilei_loop
 
 
 def _is_positive_device(
-    values, vertex, size, n_plane, layout: FieldLayout | int, n_period=1, modes=None
+    values,
+    vertex,
+    size,
+    n_plane,
+    layout: FieldLayout | int,
+    n_period=1,
+    modes=None,
+    *,
+    control=None,
 ):
-    """Check positive density and temperature at all Gauss points across all planes."""
+    """Test thermal floors at samples, or over all Bernstein controls and angles."""
     if not isinstance(layout, FieldLayout):
         layout = FieldLayout.for_model(layout)
     n = vertex.shape[0]
@@ -57,8 +65,20 @@ def _is_positive_device(
     selected = values[..., cols]
     rt = selected[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, values.shape[1], len(cols))
     coeff = rt * size_flat[:, :, None, None]
+    floors = 0.0
+    if control is not None:
+        floors = jnp.asarray(
+            [control.density_floor] + [control.temperature_floor] * (len(cols) - 1)
+        )
+        if control.bernstein:
+            # Every point is a convex combination of these sixteen controls.
+            # For each control bound the sum of trigonometric pairs from below.
+            p, u, v, w = jnp.moveaxis(coeff.reshape(n, 4, 4, *coeff.shape[2:]), 2, 0)
+            net = jnp.stack((p, p + u, p + v, p + u + v + w), axis=2)
+            radius = jnp.hypot(net[..., 1::2, :], net[..., 2::2, :]).sum(axis=-2)
+            return jnp.all(net[..., 0, :] - radius > floors)
     samples = synthesize(jnp.einsum("eihf,qi->eqfh", coeff, h), n_plane, n_period, modes=modes)
-    return jnp.all(samples > 0.0)
+    return jnp.all(samples > jnp.asarray(floors)[..., None])
 
 
 def _assemble_199_general_device(
@@ -218,7 +238,7 @@ def _assemble_710_device(
     n_period,
     modes=None,
 ):
-    second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
+    second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion or physics.use_vms)
     history = bool(_is_active(physics.zeta))
     data, init_out, has_outer, valid_flux, valid_geom = kink_inputs_device(
         values,
@@ -280,12 +300,25 @@ _jit_assemble_710 = partial(
 
 @dataclass(frozen=True)
 class AdaptiveTime:
-    """Back off after a failed step and grow back to the requested step length."""
+    """Retry numerical failures and optionally estimate local error by step doubling.
+
+    Set error_rtol or error_atol to enable a componentwise full-step versus
+    two-half-step check. Omitted tolerances default to zero relative and
+    1e-10 absolute once enabled. The accepted solution is
+    the full step, preserving the normal increment and Gear history. Device
+    positivity checks can use conservative Bernstein envelopes instead of
+    Gauss samples. The host always uses continuous interval bounds.
+    """
 
     max_retries: int = 4
     backoff: float = 0.5
     growth: float = 1.25
     require_positive: bool = True
+    error_rtol: float | None = None
+    error_atol: float | None = None
+    density_floor: float = 0.0
+    temperature_floor: float = 0.0
+    bernstein: bool = False
 
     def __post_init__(self):
         if type(self.max_retries) is not int or self.max_retries < 0:
@@ -296,6 +329,31 @@ class AdaptiveTime:
             raise ValueError("growth must be finite and at least one")
         if not isinstance(self.require_positive, bool):
             raise TypeError("require_positive must be a boolean")
+        if not isinstance(self.bernstein, bool):
+            raise TypeError("bernstein must be a boolean")
+        if self.error_atol is not None and self.error_rtol is None:
+            object.__setattr__(self, "error_rtol", 0.0)
+        if self.error_rtol is not None and self.error_atol is None:
+            object.__setattr__(self, "error_atol", 1e-10)
+        for name in ("density_floor", "temperature_floor", "error_atol", "error_rtol"):
+            value = getattr(self, name)
+            if name in ("error_rtol", "error_atol") and value is None:
+                continue
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if self.error_atol == 0:
+            raise ValueError("error_atol must be positive")
+        if not self.require_positive and (
+            self.bernstein or self.density_floor or self.temperature_floor
+        ):
+            raise ValueError("Thermal floors and Bernstein bounds require positivity checks")
+
+    def error_ratio(self, initial, coarse, fine, *, xp=np):
+        """Maximum normalized difference across fields, modes, and spatial coefficients."""
+        if self.error_rtol is None:
+            raise ValueError("Step doubling needs error_rtol or error_atol")
+        scale = self.error_atol + self.error_rtol * xp.maximum(xp.abs(initial), xp.abs(fine))
+        return xp.max(xp.abs(coarse - fine) / scale)
 
 
 class StepRejected(RuntimeError):
@@ -384,6 +442,24 @@ def _gear_previous_dt(stepper, dt, previous_dt, has_previous, phys):
     if not stepper._uses_gear(phys):
         return None
     return jnp.where(has_previous, previous_dt, dt)
+
+
+def _valid_step_dt(dt, previous_dt):
+    valid = jnp.isfinite(dt) & (dt > 0.0)
+    if previous_dt is not None:
+        valid &= jnp.isfinite(previous_dt) & (previous_dt > 0.0)
+    return valid
+
+
+def _next_history(hist, dt, previous_dt, width):
+    """A traced invalid step cannot establish Gear history or advance time."""
+    valid = _valid_step_dt(dt, previous_dt)
+    return StepperHistory(
+        previous_dt=jnp.where(valid, dt, jnp.nan),
+        has_previous=hist.has_previous | valid,
+        initial_flux_width=jnp.where(valid, width, jnp.nan),
+        time=jnp.where(valid, hist.time + dt, jnp.nan),
+    )
 
 
 def _mesh_structure(state: Restart):
@@ -681,10 +757,7 @@ class DeviceStepper:
     def _step_with_width(self, values, deltas, dt, previous_dt, init_width, phys=None, time=None):
         phys = self._resolve_physics(phys)
         dt_arr = jnp.asarray(dt, dtype=jnp.float64)
-        valid_dt = jnp.isfinite(dt_arr) & (dt_arr > 0.0)
-        if self._uses_gear(phys) and previous_dt is not None:
-            prev_arr = jnp.asarray(previous_dt, dtype=jnp.float64)
-            valid_dt = valid_dt & jnp.isfinite(prev_arr) & (prev_arr > 0.0)
+        valid_dt = _valid_step_dt(dt_arr, previous_dt if self._uses_gear(phys) else None)
         blocks, rhs, init_out = self._assemble_step(
             values, deltas, dt_arr, previous_dt, init_width, phys
         )
@@ -788,16 +861,7 @@ class DeviceStepper:
             values, deltas, dt_val, use_prev, hist.initial_flux_width, phys, hist.time
         )
         if return_history:
-            valid_dt = jnp.isfinite(dt_val) & (dt_val > 0.0)
-            if use_prev is not None:
-                valid_dt = valid_dt & jnp.isfinite(use_prev) & (use_prev > 0.0)
-            next_history = StepperHistory(
-                previous_dt=jnp.where(valid_dt, dt_val, jnp.nan),
-                has_previous=hist.has_previous | valid_dt,
-                initial_flux_width=init_out,
-                time=jnp.where(valid_dt, hist.time + dt_val, jnp.nan),
-            )
-            return next_values, next_deltas, next_history
+            return next_values, next_deltas, _next_history(hist, dt_val, use_prev, init_out)
         return next_values, next_deltas
 
     def adaptive_step(
@@ -809,6 +873,7 @@ class DeviceStepper:
         max_retries: int = 4,
         backoff: float = 0.5,
         require_positive: bool = False,
+        control: AdaptiveTime | None = None,
         previous_dt: float | jax.Array | None = None,
         time: float | jax.Array | None = None,
         initial_flux_width: float | jax.Array | None = None,
@@ -826,10 +891,15 @@ class DeviceStepper:
         Gear rescaling from the same accepted ``previous_dt`` (resolved from
         ``history``, ``previous_dt``, or the prepared restart).
 
+        Pass ``control`` to select the entire policy in place of the separate
+        retry and positivity keywords, including optional local error control.
         Returns ``(next_values, next_deltas, dt_used, attempts, converged)``,
         plus the updated :class:`StepperHistory` when ``return_history=True``.
         """
-        control = AdaptiveTime(max_retries, backoff, require_positive=require_positive)
+        if control is None:
+            control = AdaptiveTime(max_retries, backoff, require_positive=require_positive)
+        elif not isinstance(control, AdaptiveTime):
+            raise TypeError("Expected an AdaptiveTime policy")
         phys = self._resolve_physics(physics)
         dt_raw = self.default_dt if dt is None else dt
         _validate_dt(dt_raw, allow_vector=False)
@@ -842,7 +912,7 @@ class DeviceStepper:
             time=time,
             restart_history=restart_history,
         )
-        v, d, w, used, ok, attempts = self._retry(
+        v, d, w, used, ok, attempts, _ = self._retry(
             values,
             deltas,
             length,
@@ -866,8 +936,23 @@ class DeviceStepper:
     def _retry(self, values, deltas, dt, previous, has_previous, width, phys, control, time):
         """Evaluate each trial from the same accepted state, including the Gear history."""
 
+        def admissible(v, d):
+            valid = jnp.all(jnp.isfinite(v)) & jnp.all(jnp.isfinite(d))
+            if control.require_positive:
+                valid &= _is_positive_device(
+                    v,
+                    self.vertex,
+                    self.size,
+                    self.n_plane,
+                    self.layout,
+                    self.n_period,
+                    self.modes,
+                    control=control,
+                )
+            return valid
+
         def cond(state, *_):
-            *_, ok, count = state
+            *_, ok, count, _ = state
             return ~ok & (count <= control.max_retries)
 
         def trial(i, stats, vals, dlts, requested, prev, has_prev, init_width, parameters, start):
@@ -876,19 +961,40 @@ class DeviceStepper:
             v, d, w = self._step_with_width(
                 vals, dlts, length, use_prev, init_width, parameters, start
             )
-            ok = (
-                (length > 0)
-                & jnp.isfinite(length)
-                & jnp.all(jnp.isfinite(v))
-                & jnp.all(jnp.isfinite(d))
-            )
-            if control.require_positive:
-                ok = ok & _is_positive_device(
-                    v, self.vertex, self.size, self.n_plane, self.layout, self.n_period, self.modes
-                )
-            return (v, d, w, length, ok, i + jnp.int32(1)), stats
+            ok = (length > 0) & jnp.isfinite(length) & (start + length > start) & admissible(v, d)
+            ratio = jnp.float64(0.0)
+            if control.error_rtol is not None:
+                half = length / 2
 
-        initial = (values, deltas, width, dt, jnp.bool_(False), jnp.int32(0))
+                def compare(_):
+                    prior = _gear_previous_dt(self, half, prev, has_prev, parameters)
+                    mid, delta, mid_width = self._step_with_width(
+                        vals, dlts, half, prior, init_width, parameters, start
+                    )
+                    fine, end_delta, _ = self._step_with_width(
+                        mid,
+                        delta,
+                        half,
+                        half if self._uses_gear(parameters) else None,
+                        mid_width,
+                        parameters,
+                        start + half,
+                    )
+                    ratio = control.error_ratio(vals, v, fine, xp=jnp)
+                    return jnp.where(
+                        admissible(mid, delta) & admissible(fine, end_delta), ratio, jnp.inf
+                    )
+
+                ratio = jax.lax.cond(
+                    ok & (start + half > start) & (start + length > start + half),
+                    compare,
+                    lambda _: jnp.float64(jnp.inf),
+                    None,
+                )
+                ok = ratio <= 1
+            return (v, d, w, length, ok, i + jnp.int32(1), jax.lax.stop_gradient(ratio)), stats
+
+        initial = (values, deltas, width, dt, jnp.bool_(False), jnp.int32(0), jnp.float64(0.0))
         out = whilei_loop(
             cond,
             trial,
@@ -902,7 +1008,7 @@ class DeviceStepper:
             phys,
             jnp.asarray(time, dtype=jnp.float64),
         )
-        v, d, w, used, ok, attempts = out.state
+        v, d, w, used, ok, attempts, ratio = out.state
         # Never pass a rejected state or a failed trial's width to the next step.
         return (
             jnp.where(ok, v, values),
@@ -911,6 +1017,7 @@ class DeviceStepper:
             jnp.where(ok, used, 0.0),
             ok,
             attempts,
+            ratio,
         )
 
     def rollout(
@@ -1216,14 +1323,14 @@ class DeviceStepper:
         end = jnp.asarray(t_end, dtype=jnp.float64)
 
         def cond(carry):
-            vals, dlts, t, _, _, _, _, success, _ = carry
+            vals, dlts, t, _, _, _, _, success, _, _ = carry
             active = (t < end) & success
             if cond_fn is not None:
                 active = active & cond_fn(vals, dlts, t)
             return active
 
         def body(carry):
-            vals, dlts, t, previous, has_prev, width, proposal, _, _ = carry
+            vals, dlts, t, previous, has_prev, width, proposal, _, _, _ = carry
             valid_proposal = jnp.isfinite(proposal) & (proposal > 0.0)
             remaining = end - t
             is_last = valid_proposal & (remaining <= proposal * (1.0 + 1e-12))
@@ -1240,8 +1347,9 @@ class DeviceStepper:
                     & jnp.all(jnp.isfinite(d))
                 )
                 next_length = ceiling
+                ratio = jnp.float64(0)
             else:
-                v, d, w, used, ok, attempts = self._retry(
+                v, d, w, used, ok, attempts, ratio = self._retry(
                     vals, dlts, length, previous, has_prev, width, phys, adaptive, t
                 )
                 ok = ok & valid_proposal
@@ -1259,6 +1367,7 @@ class DeviceStepper:
                 next_length,
                 ok,
                 attempts,
+                ratio,
             )
 
         initial = (
@@ -1271,11 +1380,12 @@ class DeviceStepper:
             ceiling,
             jnp.bool_(True),
             jnp.int32(0),
+            jnp.float64(0),
         )
         final, count, traj = while_loop_bounded(
             cond, body, initial, max_steps=max_steps, implementation=implementation
         )
-        v, d, t, final_prev, final_has_prev, final_w, _, success, _ = final
+        v, d, t, final_prev, final_has_prev, final_w, _, success, _, _ = final
         accepted = count - (~success).astype(count.dtype)
         final_history = StepperHistory(
             previous_dt=final_prev,
@@ -1293,6 +1403,8 @@ class DeviceStepper:
                 "reached_end": t == end,
                 "history": final_history,
             }
+            if adaptive is not None and adaptive.error_rtol is not None:
+                stats["local_error_ratio"] = traj[9]
             result = (*result, stats)
         if return_history:
             result = (*result, final_history)
@@ -1339,7 +1451,7 @@ def prepare_stepper(
         grid_dev, y_dev, dy_dev = _table_device(
             physics.profile, physics.ff_coef6, diverted=state.regions is not None
         )
-        second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion)
+        second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion or physics.use_vms)
         history = bool(_is_active(physics.zeta))
         linear_stride = state.n_tor if linear_run else 0
         init_width = 0.0 if state.initial_flux_width is None else float(state.initial_flux_width)

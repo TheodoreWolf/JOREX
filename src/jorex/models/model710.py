@@ -30,6 +30,7 @@ from ..physics.neutrals import FluidNeutrals, neutral_sources
 from ..physics.ohmic import heating, second_phi
 from ..physics.profiles import Diffusivity, EquilibriumProfiles, Neoclassical
 from ..physics.sources import sources, validate_gaussians
+from ..physics.stabilization import Stabilization, shock_diffusivity, vms_point, vms_timescale
 from ..physics.two_temperature import TwoTemperature, electron_ion_exchange
 from . import model710_tangents as tangents
 from .reference.kink import CircularProfile
@@ -70,6 +71,7 @@ _FULL_DYNAMIC_FIELDS = (
     "neutrals",
     "impurity",
     "cutoffs",
+    "stabilization",
 )
 _FULL_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -157,6 +159,7 @@ class FullMHD:
     neutrals: FluidNeutrals | None = None
     cutoffs: TransportCutoffs | None = None
     impurity: Impurity750 | None = None
+    stabilization: Stabilization | None = None
 
     @property
     def model(self):
@@ -242,8 +245,19 @@ class FullMHD:
             if not isinstance(self.cutoffs, TransportCutoffs):
                 raise TypeError("Expected TransportCutoffs")
             self.cutoffs.validate()
+        if self.stabilization is not None:
+            if not isinstance(self.stabilization, Stabilization):
+                raise TypeError("Expected Model 750 Stabilization")
+            self.stabilization.validate(self.layout)
         for k, x in vars(self).items():
-            if k in ("two_temperature", "modular", "neutrals", "impurity", "cutoffs"):
+            if k in (
+                "two_temperature",
+                "modular",
+                "neutrals",
+                "impurity",
+                "cutoffs",
+                "stabilization",
+            ):
                 continue
             if k == "bootstrap":
                 if x is not None:
@@ -314,6 +328,10 @@ class FullMHD:
                 raise ValueError("Negative transport coefficient")
 
     @property
+    def use_vms(self):
+        return self.stabilization is not None and bool(self.stabilization.vms)
+
+    @property
     def hyperdiffusion(self):
         if self.impurity is not None and _is_active(self.impurity.dn_perp_num):
             return True
@@ -369,7 +387,9 @@ def magnetic_field(q, r, f):
     return jnp.array([(dz[0] - dp[2]) / r, (dp[1] - dr[0]) / r, (dr[2] - dz[1]) + f / r])
 
 
-def weak_form(q, r, f, source, basis, physics=FullMHD(), psi_norm=None, *, rotation=None):
+def weak_form(
+    q, r, f, source, basis, physics=FullMHD(), psi_norm=None, *, rotation=None, length=None
+):
     """Return coefficients multiplying a test harmonic and its phi derivative.
 
     q contains values and (R,Z,phi) derivatives for one quadrature point
@@ -377,9 +397,12 @@ def weak_form(q, r, f, source, basis, physics=FullMHD(), psi_norm=None, *, rotat
     for each test function. Optional rotation holds the target toroidal
     speed and its (R,Z) derivatives. Profiles are frozen in the implicit solve.
     For hyperdiffusion append a poloidal Laplacian to q and to each basis
-    row. Ohmic heating needs the full Hessian and is added in plane_integrals.
+    row. For shock capturing pass the element length. VMS and Ohmic
+    heating need the full Hessian and are added in plane_integrals.
     """
-    return _weak_form(q, r, f, source, basis, physics, psi_norm, implicit=False, rotation=rotation)
+    return _weak_form(
+        q, r, f, source, basis, physics, psi_norm, implicit=False, rotation=rotation, length=length
+    )
 
 
 def _neo_force(q, r, f, p, flux):
@@ -405,7 +428,9 @@ def _neo_force(q, r, f, p, flux):
     return scale * br, scale * bz
 
 
-def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None, rotation=None):
+def _weak_form(
+    q, r, f, source, basis, p, psi_norm, *, implicit, background=None, rotation=None, length=None
+):
     q = jnp.asarray(q)
     diffusion = source_flux = psi_norm
     if isinstance(psi_norm, ProfileFlux):
@@ -433,6 +458,11 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
     # toroidal equation the extra R in A3 gives the 2v + R v_R term.
     fixed = implicit and p.jorek_linearization
     base_fields = background if fixed else q
+    sc = p.stabilization if not p.use_vms else None
+    if sc is not None:
+        if length is None:
+            raise ValueError("Shock capturing requires the element length")
+        tau_sc = shock_diffusivity(base_fields, r, length, p, source_flux)
     charge = charge_state(base_fields[0], p) if p.impurity is not None else None
     variable_eta = p.eta_t_dependent or (p.modular is not None and p.modular.eta_coul_log_dep)
     if p.modular is None:
@@ -551,7 +581,7 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
     else:
         mp = tangents.product(br, cr) + tangents.product(bz, cz) + tangents.product(bp, cp)
     mr_k, mz_k, mp_k = -(br * bk), -(bz * bk), (pressure * bk)
-    if _is_active(p.viscosity):
+    if _is_active(p.viscosity) or (sc is not None and _is_active(sc.visco_sc_num)):
         # ViscType 22, div and curl form of the vector Laplacian.
         a = dr[4] - dz[3]
         b = dp[3] - up - (r * dr[5])
@@ -581,6 +611,8 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
                 t_mu = jnp.where(electron < p.cutoffs.t_min, p.cutoffs.t_min, t_mu)
             t_mu = t_mu / mu_axis
             mu = mu / (t_mu * jnp.sqrt(t_mu))
+        if sc is not None:
+            mu += sc.visco_sc_num * tau_sc
         mr, mz = mr + (mu * sr), mz + (mu * sz)
         mr_k, mz_k = mr_k + (mu * sr_k), mz_k + (mu * sz_k)
         fields = jnp.array([br, bz, bp])
@@ -642,8 +674,12 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
             d = p.particle_diffusivity.evaluate(diffusion, d)
         if p.heat_diffusivity is not None:
             k = p.heat_diffusivity.evaluate(diffusion, k)
-    if _is_active(d) or _is_active(p.d_parallel):
-        density, density_k = diffuse(6, d, p.d_parallel, density, density_k)
+    d_par = p.d_parallel
+    if sc is not None:
+        d += sc.d_perp_sc_num * tau_sc
+        d_par += sc.d_par_sc_num * tau_sc
+    if _is_active(d) or _is_active(d_par):
+        density, density_k = diffuse(6, d, d_par, density, density_k)
     if split is not None:
 
         def heat_flux(index, settings, term):
@@ -676,11 +712,14 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
                 if psi_norm is None:
                     raise ValueError("Species heating requires normalized flux")
                 term += v * settings.source(source_flux, p)
+            if sc is not None:
+                perp += (sc.zk_i_perp_sc_num if index == 7 else sc.zk_e_perp_sc_num) * tau_sc
+                parallel += (sc.zk_i_par_sc_num if index == 7 else sc.zk_e_par_sc_num) * tau_sc
             return diffuse(index, perp, parallel, term, zero)
 
         energy, energy_k = heat_flux(7, split.ion, energy)
         electrons, electron_k = heat_flux(8, split.electron, electrons)
-    elif _is_active(k) or _is_active(p.k_parallel) or p.cutoffs is not None:
+    elif _is_active(k) or _is_active(p.k_parallel) or p.cutoffs is not None or sc is not None:
         parallel = p.k_parallel
         if p.k_t_dependent:
             t_k = _transport_temperature(temp, p) / p.profile.t0
@@ -697,6 +736,9 @@ def _weak_form(q, r, f, source, basis, p, psi_norm, *, implicit, background=None
                 p.cutoffs,
                 p.modular,
             )
+        if sc is not None:
+            k += sc.zk_perp_sc_num * tau_sc
+            parallel += sc.zk_par_sc_num * tau_sc
         energy, energy_k = diffuse(7, k, parallel, energy, zero)
     if p.neutrals is not None:
         # At rest, ionized particles dilute velocity. The parallel
@@ -916,7 +958,7 @@ def mass_matrix(q, r, f, *, neutrals=False, physics=None, history=False):
     return m.at[te, -1].set(temp * alpha + energy - hydrogen)
 
 
-def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None):
+def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None, length=None):
     def residual(fields):
         out = _weak_form(
             fields,
@@ -929,12 +971,13 @@ def _point(q, r, f, source, basis, physics, psi_norm=None, rotation=None):
             implicit=True,
             background=q,
             rotation=rotation,
+            length=length,
         )
         return out, out
 
     derivative, rhs = jax.jacfwd(residual, has_aux=True)(q)
     if physics.eta_t_dependent:
-        rhs = weak_form(q, r, f, source, basis, physics, psi_norm, rotation=rotation)
+        rhs = weak_form(q, r, f, source, basis, physics, psi_norm, rotation=rotation, length=length)
     if physics.jorek_linearization and _is_active(physics.tau_ic):
         # Qjac_n(AR,rho) uses a negative sign for d_phi rho (line 2426).
         derivative = derivative.at[0, :, 1, 3, 6].multiply(-1.0)
@@ -966,7 +1009,9 @@ def _trial_mass(q, r, f, basis, *, neutrals=False, physics=None):
     return m.transpose(0, 2, 1, 3)
 
 
-def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, rotation=None):
+def _trial_point(
+    q, r, f, source, basis, physics, psi_norm, trial_basis, rotation=None, length=None
+):
     """Differentiate along each trial function before summing force terms.
 
     Contracting a field Jacobian with the basis afterwards changes where
@@ -986,6 +1031,7 @@ def _trial_point(q, r, f, source, basis, physics, psi_norm, trial_basis, rotatio
             implicit=True,
             background=q,
             rotation=rotation,
+            length=length,
         )
 
     _, linear = jax.linearize(residual, q)
@@ -1067,7 +1113,9 @@ def _project_jacobian(data, q, tests, trials, weights, dt, zeta, physics):
     unit_tests = jnp.eye(tests.shape[-1], dtype=q.dtype)
 
     def coefficients(fields, r, f, source, flux, rotation):
-        jac, _, mass = _point(fields, r, f, source, unit_tests, physics, flux, rotation)
+        jac, _, mass = _point(
+            fields, r, f, source, unit_tests, physics, flux, rotation, data.get("length")
+        )
         # Only the product of undifferentiated test and trial carries mass.
         return (-dt * physics.theta * jac).at[0, 0, :, 0, :].add((1 + zeta) * mass)
 
@@ -1105,11 +1153,15 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
     if "profile_flux" in data:
         data = {**data, "psi_norm": data["profile_flux"]}
 
+    length = data.get("length")
+
     def point(q, r, f, source, h, psi_norm, rotation):
-        return _weak_form(q, r, f, source, h, physics, psi_norm, implicit=False, rotation=rotation)
+        return _weak_form(
+            q, r, f, source, h, physics, psi_norm, implicit=False, rotation=rotation, length=length
+        )
 
     def trial(q, r, f, source, h, psi_norm, trial_basis, rotation):
-        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis, rotation)
+        return _trial_point(q, r, f, source, h, physics, psi_norm, trial_basis, rotation, length)
 
     per_plane = jax.vmap(point, in_axes=(0, None, None, None, None, None, None))
     trial_planes = jax.vmap(trial, in_axes=(0, None, None, None, None, None, None, None))
@@ -1126,6 +1178,36 @@ def plane_integrals(data, dt, physics=FullMHD(), *, gear=None):
         tests = jnp.concatenate((basis, data["test_lap"][:, :, None]), axis=2)
     rotation = data.get("rotation")
     rhs = jax.vmap(per_plane)(q, r, data["f"], data["source"], tests, data["psi_norm"], rotation)
+    if physics.use_vms:
+        # In 638fdb26 add_vms_to_rhs is gated by use_vms whereas
+        # add_vms_to_elm is gated by use_sc. For standalone VMS the
+        # contribution is therefore explicit in the linearized step.
+        if length is None or "q2" not in data:
+            raise ValueError("Model 750 VMS requires the element length and second derivatives")
+        field = jax.vmap(jax.vmap(magnetic_field, in_axes=(0, None, None)))(data["q"], r, data["f"])
+        timescale = vms_timescale(data["q"], field, length, physics.gamma)
+
+        def stabilize(q, q2, r, f, magnetic, source, h, grad_f, flux):
+            neo = jnp.zeros(3)
+            if physics.neoclassical is not None:
+                profile = flux[0] if isinstance(flux, ProfileFlux) else flux
+                neo = jnp.array([*_neo_force(q, r, f, physics, profile), 0.0])
+            return vms_point(
+                q, q2, r, f, magnetic, source, h, grad_f, flux, timescale, physics, neo
+            )
+
+        over_planes = jax.vmap(stabilize, in_axes=(0, 0, None, None, 0, None, None, None, None))
+        rhs += jax.vmap(over_planes)(
+            data["q"],
+            data["q2"],
+            r,
+            data["f"],
+            field,
+            data["source"],
+            basis,
+            data["grad_f"],
+            data["psi_norm"],
+        )
     weights = gauss4()[1]
     w = jnp.outer(weights, weights).ravel()
     if _is_active(physics.eta_ohmic):

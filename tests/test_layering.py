@@ -114,6 +114,7 @@ def test_zero_circular_imports_between_subpackages():
 def test_public_exports_and_sampling_reexports():
     expected = (
         "StepperHistory",
+        "Stabilization",
         "NeutralParticles",
         "NeutralStep",
         "evolve_neutrals",

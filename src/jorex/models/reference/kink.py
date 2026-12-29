@@ -16,6 +16,7 @@ from ...core.restart import Restart
 from ...physics.bootstrap import _bootstrap_surfaces, _full_delta
 from ...physics.profiles import EquilibriumProfiles
 from ...physics.profiles import derivative as _derivative
+from ...physics.stabilization import element_length
 
 __all__ = [
     "CircularProfile",
@@ -374,6 +375,7 @@ def kink_inputs_device(
     metrics = g["x_s"], g["x_t"], g["y_s"], g["y_t"]
     shape = g["eq_g"].shape
     data = {
+        "length": element_length(x[vertex, 0]),
         "r": r,
         "jac": jac,
         "f": _sample_device(f, g["H"]),

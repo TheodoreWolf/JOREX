@@ -86,6 +86,7 @@ class Solve:
     newton: NewtonHistory | None = None
     verified_residual: float | None = None
     correction_iterations: tuple[int, ...] = ()
+    local_error_ratio: float | None = None
 
 
 def _finite(x):

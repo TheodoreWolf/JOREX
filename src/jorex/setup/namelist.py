@@ -31,6 +31,7 @@ from ..physics.profiles import (
 )
 from ..physics.rmp import RMP
 from ..physics.sheath import Sheath
+from ..physics.stabilization import _SHOCK_FIELDS, Stabilization
 from ..physics.two_temperature import SpeciesHeat, TwoTemperature
 from ..solvers.newton import NewtonOptions
 from ..solvers.radial import ModeFamilies
@@ -1142,6 +1143,37 @@ def _sheath(nml, layout, xpoint):
     )
 
 
+def _stabilization(nml, layout):
+    sc = _logical(nml, "use_sc")
+    vms = _logical(nml, "use_vms")
+    if not (sc or vms):
+        return None
+    if sc and vms:
+        raise ValueError("Combined use_sc and use_vms is unsupported")
+    switch = "use_sc" if sc else "use_vms"
+    if layout.model != 750 or layout.neutrals or layout.impurities:
+        raise ValueError(f"{switch} requires Model 750 without extra species")
+    if sc:
+        values = {name: _real(nml.pop(name, 0), name) for name in _SHOCK_FIELDS}
+        if not any(values.values()):
+            raise ValueError("use_sc requires nonzero shock capturing coefficients")
+        cfg = Stabilization(**values, add_sources_in_sc=_logical(nml, "add_sources_in_sc"))
+    else:
+        names = [f"vms_coeff_{field.lower()}" for field in layout.fields]
+        coefficients = tuple(_real(nml.pop(k, 0), k) for k in names)
+        if not any(coefficients):
+            raise ValueError("use_vms requires nonzero VMS coefficients")
+        cfg = Stabilization(vms=coefficients)
+    for key in tuple(nml):
+        # The pinned JOREK matrix gate is use_sc even when use_vms is false.
+        # A residual VMS coefficient would change that implicit operator.
+        unused = (sc and key.endswith("_sc_num")) or key.startswith("vms_coeff_")
+        if unused and _real(nml.pop(key), key) != 0:
+            raise ValueError(f"Unsupported nonzero {key} with {switch}")
+    cfg.validate(layout)
+    return cfg
+
+
 def load_namelist(
     path,
     model: int | Restart,
@@ -1227,6 +1259,7 @@ def load_namelist(
         raise ValueError("Model 750 impurity injection by SPI is unsupported")
     if any(_real(v, "ns_amplitude") for v in _numbers(nml.pop("ns_amplitude", 0)) if v is not None):
         raise ValueError("Unsupported nonzero impurity injection option ns_amplitude")
+    stabilization = _stabilization(nml, layout)
     for name in (
         "freeboundary",
         "freeboundary_equil",
@@ -1239,8 +1272,6 @@ def load_namelist(
         "init_particles_only",
         "treat_axis",
         "shock_capturing",
-        "use_sc",
-        "use_vms",
         *(("eta_num_t_dependent", "visco_num_t_dependent") if not layout.has_parallel else ()),
         *(("eta_num_psin_dependent",) if layout.model != 600 else ()),
     ):
@@ -1306,6 +1337,8 @@ def load_namelist(
         ion_fraction,
         xpoint,
     )
+    if stabilization is not None:
+        physics = replace(physics, stabilization=stabilization)
     if sheath is not None:
         physics = replace(physics, sheath=sheath)
         if rmp is not None or nml.get("use_newton", False):

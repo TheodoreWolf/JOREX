@@ -122,5 +122,6 @@ use the [private-region mapping](transport-cutoffs.md) on diverted grids.
 Model 401 uses `T_min` for both numerical coefficients below the X-point
 temperature threshold and sets the implicit slope to zero. These branches
 have analytic checks. Loss of the magnetic axis remains unsupported. The ordinary full MHD
-viscosity limit tests use manufactured point states. Shock capturing and
-alternate viscous tensors are outside this implementation.
+viscosity limit tests use manufactured point states. Model 750 also supports
+[pressure-based shock capturing](stabilization.md) without neutrals or impurities.
+Alternate viscous tensors remain unsupported.
