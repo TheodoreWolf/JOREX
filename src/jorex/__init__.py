@@ -6,6 +6,8 @@ from jax import config as _config
 _config.update("jax_enable_x64", True)
 
 from .core.flux import fixed_boundary_fluxes
+from .core.fourier import Spectrum
+from .core.geometry3d import HarmonicMesh
 from .core.layout import FieldLayout
 from .core.mesh import (
     BoundaryRegion,
@@ -28,6 +30,7 @@ from .diagnostics.targets import strike_points, target_heat_flux
 from .diagnostics.trajectory import TrajectoryComparison, compare_physics, compare_trajectory
 from .diagnostics.wall import wall_forces
 from .io.checkpoint import compare_step, write_checkpoint
+from .io.gvec import GvecEquilibrium, read_gvec
 from .io.imas import (
     ProfileUnits,
     plasma_profiles_ids,
@@ -38,6 +41,7 @@ from .io.imas import (
 )
 from .io.output import JorekHistory
 from .io.vtk import write_field_lines, write_vtk
+from .models.model183 import StellaratorPhysics
 from .models.model199 import ParallelFlow, ReducedMHD
 from .models.model710 import FullMHD
 from .models.reference.kink import CircularProfile
@@ -110,6 +114,7 @@ from .stepping.neutrals import (
 )
 from .stepping.particles import ParticleStep, ParticleTracker
 from .stepping.runaways import RunawayStep, RunawayTracker
+from .stepping.stellarator import Stellarator, StellaratorState
 from .stepping.stepper import (
     AdaptiveTime,
     DeviceStepper,
@@ -156,6 +161,8 @@ __all__ = [
     "Gas",
     "GridSpacing",
     "GuidingCenters",
+    "GvecEquilibrium",
+    "HarmonicMesh",
     "HeatCutoffs",
     "Impurity600",
     "Impurity750",
@@ -187,7 +194,11 @@ __all__ = [
     "Solve",
     "SolverSession",
     "SpeciesHeat",
+    "Spectrum",
     "Stabilization",
+    "Stellarator",
+    "StellaratorPhysics",
+    "StellaratorState",
     "StepRejected",
     "StepperHistory",
     "TimeBlock",
@@ -232,6 +243,7 @@ __all__ = [
     "read_adas",
     "read_ccd",
     "read_eqdsk",
+    "read_gvec",
     "read_imas_profiles",
     "read_profile",
     "read_profile_files",

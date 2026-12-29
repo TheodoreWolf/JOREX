@@ -1,0 +1,18 @@
+&in1
+ regrid=.false., refinement=.false., freeboundary=.false.
+ xpoint=.false., nout=1, rst_hdf5=1
+ F0=-2.4, r_geo=2., z_geo=0., amin=0.2
+ n_flux=3, n_tht=8, n_open=0, n_leg=0, n_private=0
+ n_radial=8, n_pol=8, n_R=0, n_Z=0
+ force_central_node=.true., fix_axis_nodes=.false., treat_axis=.false.
+ bc_natural_open=.false., keep_current_prof=.false.
+ eta_T_dependent=.false., visco_T_dependent=.false., zkpar_T_dependent=.false.
+ rho_0=1., rho_1=1., rho_coef(1:5)=0.,0.,0.,1.,5.
+ eta=1.d-5, eta_ohmic=8.d-6, visco=2.d-6, visco_par=3.d-6
+ D_perp=1.d-6, D_par=2.d-5, ZK_perp=1.d-5, ZK_par=1.d-3
+ eta_num=0., visco_num=0., visco_par_num=0., ZK_perp_num=0.
+ gmres=.false., use_mumps=.true., use_mumps_eq=.true.
+ use_strumpack=.false., use_strumpack_eq=.false.
+ time_evol_scheme='implicit Euler'
+ restart=.false., gvec_grid_import=.true., tstep=1., nstep=1
+/
