@@ -128,5 +128,21 @@ resident memory across both shards. The first and second timed steps took
 relative residuals were 2.51e-16 and 2.50e-16 respectively. To reproduce
 the CPU check, use the same benchmark arguments through `--steps 2` with
 `JAX_PLATFORMS=cpu`, `JAX_NUM_CPU_DEVICES=2`, `OMP_NUM_THREADS=1` and
-`OPENBLAS_NUM_THREADS=4`. GPU peak memory and collective timings require a
-separate run on the target devices.
+`OPENBLAS_NUM_THREADS=4`.
+
+On two NVIDIA H200 GPUs on one Slurm node (`h200-2`, JAX 0.12.1), compilation
+took 16.865 s with 11,978,334,800 bytes (~11.16 GiB) of compiled temporary
+workspace. The first and second timed steps took 3.6052 s and 3.6200 s
+respectively, each converging in two GMRES iterations with verified relative
+residuals of 2.307e-16 and 2.306e-16 (increment norms 6.068040e-5 and
+6.081626e-5). Peak GPU allocator usage was 12,233,683,456 bytes (11.39 GiB)
+on `cuda:0` and 12,173,682,944 bytes (11.34 GiB) on `cuda:1`. In the XProf
+trace of the third step, each GPU executed one `ncclDevKernel_SendRecv`
+(1.818 ms on GPU 0, 2.704 ms on GPU 1 for the 605.3 MB family exchange) and
+nine `ncclDevKernel_AllGather_RING` kernels (0.490 ms total on GPU 0,
+0.025–0.200 ms each; 147.450 ms total on GPU 1, dominated by 135.778 ms
+initial arrival skew and 11.268 ms mid-solve wait while the remaining seven
+gathers took 0.025–0.141 ms). The full seven-test
+[distributed regression suite](../tests/test_distributed.py) also passed on
+2× H200 (`tearing_199` max relative magnetic-field error 3.83e-8, `polar_710`
+final relative magnetic-field error 2.00e-7).
