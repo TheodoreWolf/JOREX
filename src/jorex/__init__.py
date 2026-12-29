@@ -45,6 +45,7 @@ from .physics.adas import ChargeExchangeRate, CoronalRadiation, read_adas, read_
 from .physics.bootstrap import Bootstrap, BootstrapSurfaces, bootstrap_surfaces
 from .physics.charge_exchange import ChargeExchangeFeedback, kinetic_charge_exchange
 from .physics.cutoffs import HeatCutoffs, TransportCutoffs
+from .physics.guiding_centers import GuidingCenters
 from .physics.impurities import BackgroundImpurity
 from .physics.impurity600 import Impurity600
 from .physics.impurity750 import Impurity750
@@ -107,6 +108,7 @@ from .stepping.neutrals import (
     load_kinetic_checkpoint,
     write_kinetic_checkpoint,
 )
+from .stepping.particles import ParticleStep, ParticleTracker
 from .stepping.runaways import RunawayStep, RunawayTracker
 from .stepping.stepper import (
     AdaptiveTime,
@@ -153,6 +155,7 @@ __all__ = [
     "FullTransport",
     "Gas",
     "GridSpacing",
+    "GuidingCenters",
     "HeatCutoffs",
     "Impurity600",
     "Impurity750",
@@ -167,6 +170,8 @@ __all__ = [
     "NewtonOptions",
     "NumericalProfile",
     "ParallelFlow",
+    "ParticleStep",
+    "ParticleTracker",
     "Pellet",
     "PositiveBounds",
     "PositivityError",

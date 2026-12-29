@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from functools import cached_property
 from typing import NamedTuple
 
 import h5py
@@ -112,13 +113,8 @@ def _projection(state, f0, perp, hyper, parallel):
     return project
 
 
-class RunawayTracker:
-    """One relativistic REP group on a fixed Model 600 mesh.
-
-    Supply the fluid physics without prescribed runaway moments. tstep_particles
-    is an upper bound in seconds. Each smoothing coefficient applies to the mean
-    and all Fourier pairs. Reuse the tracker to keep the initial projection.
-    """
+class _ParticleMesh:
+    """Fixed mesh, time normalization and shared electron projection."""
 
     def __init__(
         self,
@@ -131,7 +127,7 @@ class RunawayTracker:
         filter_par=0.0,
     ):
         if state.model != 600 or not isinstance(physics, ReducedMHD) or physics.model != 600:
-            raise ValueError("Kinetic runaways require Model 600")
+            raise ValueError("Particle tracking requires Model 600")
         if state.layout != physics.layout or state.neutrals:
             raise ValueError("Expected matching Model 600 layouts without fluid neutrals")
         if state.refinement is not None and state.refinement.hanging:
@@ -155,11 +151,19 @@ class RunawayTracker:
         self._t_norm = math.sqrt(
             _MU_ZERO * (norm.central_mass * _AMU * (norm.central_density * 1e20))
         )
-        self._project = _projection(state, physics.f0, filter_perp, filter_hyper, filter_par)
 
-    def _check(self, state, particles):
-        if not isinstance(particles, RunawayParticles):
-            raise TypeError("Expected RunawayParticles")
+    @cached_property
+    def _project(self):
+        # Passive guiding centers and neutral-only runs never factor the REP operator.
+        return _projection(
+            self._initial,
+            self.physics.f0,
+            self._controls["filter_perp"],
+            self._controls["filter_hyper"],
+            self._controls["filter_par"],
+        )
+
+    def _check_state(self, state):
         _validate(state)
         initial = self._initial
         if (
@@ -173,16 +177,36 @@ class RunawayTracker:
         ):
             raise ValueError("Tracker requires the original mesh, spectrum and layout")
 
+    def _interval(self, state, tstep):
+        dt = state.tstep if tstep is None else tstep
+        check_real(dt, "timestep", positive=True)
+        return dt * self._t_norm
+
+    def _count(self, duration, particle_dt):
+        ratio = duration / particle_dt
+        if not 0 < ratio < 2**63:
+            raise ValueError("Expected a finite positive particle substep count in int64 range")
+        return math.ceil(ratio)
+
+
+class RunawayTracker(_ParticleMesh):
+    """One relativistic REP group on a fixed Model 600 mesh.
+
+    Supply the fluid physics without prescribed runaway moments. tstep_particles
+    is an upper bound in seconds. Each smoothing coefficient applies to the mean
+    and all Fourier pairs. Reuse the tracker to keep the initial projection.
+    """
+
+    def _check(self, state, particles):
+        if not isinstance(particles, RunawayParticles):
+            raise TypeError("Expected RunawayParticles")
+        self._check_state(state)
+
     def track(self, state, particles, *, tstep=None):
         """Return the new particles, interval-averaged RunawayMoments and substep count."""
         self._check(state, particles)
-        dt = state.tstep if tstep is None else tstep
-        check_real(dt, "timestep", positive=True)
-        duration = dt * self._t_norm
-        ratio = duration / self._controls["tstep_particles"]
-        if not 0 < ratio < 2**63:
-            raise ValueError("Expected a finite positive particle substep count in int64 range")
-        count = math.ceil(ratio)
+        duration = self._interval(state, tstep)
+        count = self._count(duration, self._controls["tstep_particles"])
         updated, rhs = evolve(state, particles, self.physics, self._t_norm, duration, count)
         return updated, self._project(rhs), count
 

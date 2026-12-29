@@ -206,8 +206,8 @@ def load_restart(
     Pass impurities=True for any unmarked file containing rhoimp. For
     shared T with both extra fields, pass both switches explicitly.
 
-    Checkpoints with kinetic_neutrals or runaways groups require
-    load_kinetic_checkpoint, RunawayTracker.from_checkpoint, or
+    Checkpoints with particle groups require load_kinetic_checkpoint,
+    RunawayTracker.from_checkpoint, ParticleTracker.from_checkpoint, or
     allow_particles=True. Free-boundary JOREK restarts require
     FreeBoundary.restart or allow_freeboundary=True.
     """
@@ -217,6 +217,11 @@ def load_restart(
         raise TypeError("allow_freeboundary must be boolean")
     with h5py.File(path, "r") as file:
         if not allow_particles:
+            if "particle_groups" in file:
+                raise ValueError(
+                    "Checkpoint contains particle groups; use "
+                    "ParticleTracker.from_checkpoint or pass allow_particles=True"
+                )
             if "kinetic_neutrals" in file:
                 raise ValueError(
                     "Checkpoint contains kinetic neutral markers; use "

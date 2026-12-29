@@ -39,9 +39,17 @@ Following [kinetic_main](https://github.com/iterorganization/JOREK/blob/638fdb26
 [The field gather](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/mod_fields.f90#L166-L205) evaluates cubic Bézier functions and real Fourier harmonics at each marker. In (R, Z, φ) components,
 
 * B = (∂Z ψ, −∂R ψ, F₀) / R.
-* E = −(F₀ / τ) (∂R u, ∂Z u, ∂φ u / R) − (0, 0, Δψ / (R τ tstep)).
+* E = −(F₀ / τ) (∂R u, ∂Z u, ∂φ u / R) − (0, 0, Δψ / (R τ Δtψ)).
 
-The fields stay fixed over a fluid step. The inductive term uses the stored flux increment and the requested interval, including after a step-size change, following the [static restart branch](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/mod_fields_linear.f90#L64-L90). The [volume-preserving pusher](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/pushers/mod_kinetic_relativistic.f90#L29-L151) drifts half a step, gathers E and B at the midpoint, applies an electric half kick, the full relativistic Cayley rotation and the second kick, then completes the drift.
+The fields stay fixed over a fluid step. Δtψ is the normalized duration of
+the step that produced the stored flux increment. Both charged-particle
+pushers use `state.restart_tstep` when the saved timestamps give a different
+interval, otherwise `state.tstep`. At `index_now == 0` no previous step is
+available, so Δtψ is the requested interval. When the step size changes,
+this differs from JOREK's [static restart branch](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/mod_fields_linear.f90#L64-L90),
+which uses the [upcoming step](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/kinetic_main.f90#L280-L282).
+
+The [volume-preserving pusher](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/pushers/mod_kinetic_relativistic.f90#L29-L151) drifts half a step, gathers E and B at the midpoint, applies an electric half kick, the full relativistic Cayley rotation and the second kick, then completes the drift.
 
 [Before each push](https://github.com/iterorganization/JOREK/blob/638fdb26833e6369143ccdd49384cefa8d14027b/particles/mod_particle_evolution.f90#L189-L250), each live marker contributes its weight times μ₀ times the following quantities, multiplied by the cubic and Fourier test functions.
 
@@ -65,7 +73,7 @@ Filters apply equally to the mean and nonzero harmonics. The parallel operator c
 
 The JAX subcycle uses local Newton inversions with a host search at element crossings. Active markers must start on the mesh. A failed midpoint or endpoint location marks a loss and stops later deposits. A midpoint loss keeps the previous physical momentum and position. An endpoint loss keeps the completed push. This approximates an absorbing mesh boundary. It does not trace wall intersections, assign wall loads or reproduce lost-marker bookkeeping. Avoid singular coordinates on a collapsed polar edge. The sparse projection and fluid driver run on the host. The projection requires a mesh without hanging nodes. This path has no end-to-end automatic differentiation or distributed particle decomposition.
 
-There is no random source sampler, avalanche, guiding-center evolution, collision or radiation operator, separate mean filter, Dirichlet projection, fluid neutral coupling or runaway fluid. The fluid namelist reader rejects particle groups. The tracker uses the plasma's physical mode numbers, including sparse spectra. The pinned particle routines assume consecutive multiples of the period. Only consecutive modes are compared to JOREK. Model 750 has no active REP terms in the pinned equations.
+For seeded energy and gyrophase initialization use `RunawayParticles.from_energy`. The [mixed particle tracker](guiding_centers.md) supports guiding centers with Coulomb scattering and synchrotron losses alongside these collisionless full orbits. The full-orbit path excludes spatial source sampling, avalanche, separate mean filters, Dirichlet projection, fluid neutral coupling and runaway fluid. The fluid namelist reader rejects particle groups. The tracker uses the plasma's physical mode numbers, including sparse spectra. The pinned particle routines assume consecutive multiples of the period. Only consecutive modes are compared to JOREK. Model 750 has no active REP terms in the pinned equations.
 
 ## Independent reference and replay
 

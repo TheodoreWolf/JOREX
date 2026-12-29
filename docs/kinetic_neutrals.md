@@ -6,6 +6,8 @@ implements the charge-exchange part of JOREK's neutral coupling scheme
 (NCS). For the local collision law and the fluid residual see
 [Charge exchange](charge_exchange.md).
 
+Use [ParticleTracker](guiding_centers.md) to advance several neutral groups together with charged markers on the same plasma interval.
+
 ## Coupling one step
 
 Start with a plasma restart `state` and matching `physics` from a fluid

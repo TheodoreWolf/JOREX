@@ -116,6 +116,7 @@ def test_public_exports_and_sampling_reexports():
         "StepperHistory",
         "Stabilization",
         "prepare_distributed_stepper",
+        "ParticleTracker",
         "Actuators",
         "CurrentState",
         "advance_actuators",

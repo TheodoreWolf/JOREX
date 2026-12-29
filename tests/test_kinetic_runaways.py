@@ -94,7 +94,8 @@ def test_uniform_field_gyro_orbit_conserves_energy_and_converges():
     np.testing.assert_allclose(np.array(errors[:-1]) / errors[1:], 4.0, rtol=0.08)
 
 
-def test_sparse_phi_and_inductive_electric_field():
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_sparse_phi_and_inductive_electric_field(index):
     state, physics = _rectangle(3)
     # Exercise the eight-field Ti/Te layout with species normalization.
     physics = replace(physics, two_temperature=TwoTemperature(central_density=0.25))
@@ -102,16 +103,26 @@ def test_sparse_phi_and_inductive_electric_field():
     state = replace(state, n_plane=8, n_period=2, modes=(0, 6), values=fields, deltas=fields.copy())
     state.values[:, 2, 0, 1] = 3e-3
     state.deltas[:, 0, 0, 0] = -8e-7
+    dt = 9e-13
+    norm = 0.5 * T_NORM
+    # At startup use the requested interval. After a step the stored delta
+    # spans the previous step, including a timestamp override on restart.
+    delta_dt = (dt, 2 * dt, 4 * dt)[index]
+    state = replace(
+        state,
+        index_now=index,
+        t_now=(0, 2, 6)[index] * dt / norm,
+        tstep=2 * dt / norm,
+        restart_tstep=4 * dt / norm if index == 2 else None,
+    )
     tracker = RunawayTracker(state, physics=physics)
     particles = RunawayParticles([[10.1, 0.1, 0.0]], [[0.0, 0.0, 0.0]], [1.0])
     # The first half drift vanishes. The kick is parallel to B, and the
     # initial particle at rest contributes no current or pressure.
-    dt = 9e-13
-    norm = 0.5 * T_NORM
     end, m, count = tracker.track(state, particles, tstep=dt / norm)
     assert count == 1
     np.testing.assert_array_equal(m, 0.0)
-    e_phi = (8e-7 / dt - physics.f0 * 6 * 3e-3 / norm) / 10.1
+    e_phi = (8e-7 / delta_dt - physics.f0 * 6 * 3e-3 / norm) / 10.1
     np.testing.assert_allclose(end.p[0], [0.0, dt * E * e_phi / AMU, 0.0], atol=1e-11)
 
 

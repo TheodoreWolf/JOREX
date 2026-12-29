@@ -9,10 +9,58 @@ import numpy as np
 
 from ..core.elements import cubic_basis
 from ..core.layout import check_real
-from ..core.sampling import _geometry, _locate
+from ..core.sampling import _geometry, _locate, _sample, _validate
 from .two_temperature import _AMU, _CHARGE, _ELECTRON_MASS, _MU_ZERO
 
 _C = 2.997924580105029e8  # models/constants.f90
+
+
+def _delta_duration(state, time_unit, duration):
+    """SI interval of the stored flux increment, shared by both pushers."""
+    if state.index_now == 0:
+        # No accepted step yet. Retain JOREK's static-field convention.
+        return duration
+    previous = state.tstep if state.restart_tstep is None else state.restart_tstep
+    check_real(previous, "previous timestep", positive=True)
+    return previous * time_unit
+
+
+def _array(value, shape, name):
+    a = np.asarray(value)
+    if a.dtype.kind not in "fiu" or a.shape != shape or not np.isfinite(a).all():
+        raise ValueError(f"Expected finite real {name} of shape {shape}")
+    return a.astype(float, copy=False)
+
+
+def _initial_momenta(state, x, f0, kinetic_ev, pitch, weight, mass, *, std_ev=0.0, rng=None):
+    """Validate marker inputs and gather B at the requested initial positions."""
+    _validate(state, f0)
+    if state.model != 600:
+        raise ValueError("Expected Model 600")
+    check_real(mass, "mass", positive=True)
+    n = len(x)
+    x = _array(x, (n, 3), "positions")
+    energy, pitch, weight = (
+        _array(np.broadcast_to(value, (n,)), (n,), name)
+        for value, name in ((kinetic_ev, "energy"), (pitch, "pitch"), (weight, "weight"))
+    )
+    if np.any(energy < 0) or np.any(np.abs(pitch) > 1):
+        raise ValueError("Expected nonnegative kinetic energy and pitch in [-1, 1]")
+    if std_ev:
+        energy = rng.normal(energy, std_ev)
+        if (energy < 0).any():
+            raise ValueError("Gaussian draw produced negative kinetic energy")
+    geometry = _geometry(state)
+    field = np.empty((n, 3))
+    for start in range(0, n, 1024):
+        batch = slice(start, start + 1024)
+        cells, uv = _locate(geometry, x[batch, :2])
+        sample = _sample(state, cells, uv, x[batch, 2], f0, flux_range=(0, 1))
+        field[batch] = sample.magnetic
+    # Avoid cancellation in (K + mc²)² - (mc²)² for cold ions.
+    k = energy * _CHARGE / _AMU
+    p2 = k * (2 * mass + k / _C**2)
+    return x, field, p2, pitch, weight
 
 
 @dataclass(frozen=True)
@@ -45,6 +93,35 @@ class RunawayParticles:
         if (self.weight < 0).any() or (self.x[mask, 0] <= 0).any():
             raise ValueError("Expected nonnegative weights and positive active radii")
         object.__setattr__(self, "active", mask)
+
+    @classmethod
+    def from_energy(
+        cls, state, x, *, f0, kinetic_ev, pitch, weight, std_ev=0.0, seed=1, gyrophase=None
+    ):
+        """Initialize full orbits from kinetic energy in eV and signed p_parallel/|p|.
+
+        The seed controls optional Gaussian energy spread and, when gyrophase
+        in radians is omitted, independent uniform gyrophases. The supplied
+        points are particle positions, with no guiding-center offset.
+        """
+        check_real(std_ev, "energy spread", nonnegative=True)
+        rng = np.random.default_rng(seed)
+        mass = _ELECTRON_MASS / _AMU
+        x, field, p2, pitch, weight = _initial_momenta(
+            state, x, f0, kinetic_ev, pitch, weight, mass, std_ev=std_ev, rng=rng
+        )
+        if gyrophase is None:
+            gyrophase = rng.uniform(0, 2 * np.pi, len(x))
+        angle = _array(np.broadcast_to(gyrophase, (len(x),)), (len(x),), "gyrophase")
+        # JOREK get_orthonormals uses the Cartesian x axis as a reference.
+        b = np.asarray(_cartesian(x[:, 2], field)) / np.linalg.norm(field, axis=1, keepdims=True)
+        e1 = np.cross(b, [1, 0, 0])
+        e1[np.all(e1 == 0, axis=1)] = [0, 1, 0]
+        e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
+        e2 = np.cross(b, e1)
+        perp = e1 * np.cos(angle)[:, None] + e2 * np.sin(angle)[:, None]
+        p = np.sqrt(p2)[:, None] * (pitch[:, None] * b + np.sqrt(1 - pitch**2)[:, None] * perp)
+        return cls(x, p, weight, mass=mass)
 
     @classmethod
     def from_jorek(cls, path, *, group="REs"):
@@ -220,7 +297,8 @@ def evolve(state, particles, physics, t_norm, duration, count):
     live = np.flatnonzero(particles.active)
     if not len(live):
         return particles, rhs
-    fields = np.concatenate((state.values[..., :2], state.deltas[..., :1] / duration), axis=-1)
+    delta_dt = _delta_duration(state, t_norm, duration)
+    fields = np.concatenate((state.values[..., :2], state.deltas[..., :1] / delta_dt), axis=-1)
     coeff = fields[state.vertex].transpose(0, 1, 3, 2, 4).reshape(len(size), 16, state.n_tor, 3)
     grid = jax.device_put((geometry, size, index, coeff * size[..., None, None]))
     modes = np.asarray(state.mode_numbers[1:])
