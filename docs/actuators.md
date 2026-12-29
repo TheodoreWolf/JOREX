@@ -82,7 +82,8 @@ outside the base plasma namelist.
   Pressure is in bar, area in m², volume in m³ and length in m. The JET tube
   model includes the propagation shift. ASDEX mirrors JOREK's upstream opening
   ramp, post-opening exponential `exp(-opening / (2 * gamma))`, `mnum = 20.2`
-  for D₂ and `1× P V / (k_B T)` particle count (see [upstream issues](../UPSTREAM_JOREK_ISSUES.md)).
+  for D₂ and `1× P V / (k_B T)` particle count (delivering half the physical
+  deuterium atom count of an ideal D₂ reservoir; see [upstream issues](../UPSTREAM_JOREK_ISSUES.md)).
   Valve delivery is integrated over each command segment and capped at the
   matching initial ideal-gas inventory at 293 K (`2×` for JET D₂, `1×` for
   ASDEX and monoatomic gases). `remaining` overrides the available atom count.

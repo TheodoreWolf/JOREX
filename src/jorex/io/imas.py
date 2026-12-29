@@ -169,7 +169,25 @@ def _radius_product(values, x, *, divide):
     )
 
 
-def _mappings(state, units, ggd, writing):
+def _resolve_phi_potential_sign(code_name: str, full_mhd: bool, phi_potential_sign: str | None):
+    """Resolve the reduced-MHD electrostatic potential sign convention (+1 or -1)."""
+    if phi_potential_sign is not None and phi_potential_sign not in ("physical", "jorek"):
+        raise ValueError("Expected phi_potential_sign to be 'physical' or 'jorek'")
+    if full_mhd:
+        return 1.0
+    if code_name == "JOREX":
+        if phi_potential_sign == "jorek":
+            raise ValueError("JOREX IMAS files use phi_potential_sign='physical'")
+        return 1.0
+    if phi_potential_sign is None:
+        raise ValueError(
+            "Foreign reduced-MHD IMAS profiles require explicit "
+            "phi_potential_sign ('physical' or 'jorek')"
+        )
+    return -1.0 if phi_potential_sign == "jorek" else 1.0
+
+
+def _mappings(state, units, ggd, writing, *, phi_sign: float = 1.0):
     """(field, IDS array, SI factor, vector component) in COCOS 17."""
     yield "rho", ggd.mass_density, units.mass_density, None
     temperature = 1 / (_CHARGE * _MU_ZERO * 1e20 * units.central_density)
@@ -188,7 +206,7 @@ def _mappings(state, units, ggd, writing):
     else:
         yield "psi", ggd.psi, -2 * np.pi, None
         # Electrostatic potential is a physical scalar: E = -v x B = -grad(F0*u/t_norm).
-        yield "u", ggd.phi_potential, units.f0 / units.time, None
+        yield "u", ggd.phi_potential, phi_sign * units.f0 / units.time, None
         yield "zj", ggd.r_j_total_phi, 1 / _MU_ZERO, None
         yield "w", ggd.vorticity_over_r, -1 / units.time, "phi"
         if state.layout.has_parallel:
@@ -220,11 +238,11 @@ def _mappings(state, units, ggd, writing):
         yield key, group[0].density, 1e20 * units.central_density * scale, None
 
 
-def _transfer(state, units, ggd, *, writing):
+def _transfer(state, units, ggd, *, writing, phi_sign: float = 1.0):
     n, h, dofs, _ = state.values.shape
     values = state.values if writing else np.empty_like(state.values, dtype=float)
     seen = set()
-    for key, array, scale, component in _mappings(state, units, ggd, writing):
+    for key, array, scale, component in _mappings(state, units, ggd, writing, phi_sign=phi_sign):
         name = "values" if component is None else component
         coeff = "coefficients" if component is None else component + "_coefficients"
         field = values[..., state.fields.index(key)]
@@ -318,15 +336,22 @@ def plasma_profiles_ids(states, units: ProfileUnits):
     return ids
 
 
-def profiles_from_ids(ids, template, units: ProfileUnits):
-    """Initialize states on a matching template with fresh integrator history."""
+def profiles_from_ids(ids, template, units: ProfileUnits, *, phi_potential_sign: str | None = None):
+    """Initialize states on a matching template with fresh integrator history.
+
+    For reduced-MHD profiles not written by JOREX, pass
+    ``phi_potential_sign="physical"`` (``Phi = +F0*u/t_norm``) or
+    ``phi_potential_sign="jorek"`` (pinned ``mod_jorek2IMAS.f90`` sign).
+    """
     units.check(template)
     if ids.metadata.name != "plasma_profiles" or not str(
         _imas().util.get_data_dictionary_version(ids)
     ).startswith("4."):
         raise ValueError("Expected a DD4 plasma_profiles IDS")
-    if str(ids.code.name) == "JOREX" and str(ids.code.parameters) != _parameters(template, units):
+    code_name = str(ids.code.name)
+    if code_name == "JOREX" and str(ids.code.parameters) != _parameters(template, units):
         raise ValueError("Mismatched normalization, equilibrium or model")
+    phi_sign = _resolve_phi_potential_sign(code_name, template.full_mhd, phi_potential_sign)
     if len(ids.grid_ggd) != 1 or not len(ids.ggd):
         raise ValueError("Expected a single static grid and at least one profile")
     _check_grid(ids.grid_ggd[0], template)
@@ -349,7 +374,7 @@ def profiles_from_ids(ids, template, units: ProfileUnits):
         states.append(
             replace(
                 template,
-                values=_transfer(template, units, ggd, writing=False),
+                values=_transfer(template, units, ggd, writing=False, phi_sign=phi_sign),
                 t_now=float(t / units.time),
                 index_now=0,
                 deltas=np.zeros_like(template.deltas),
@@ -382,12 +407,19 @@ def write_imas_profiles(path, states, units: ProfileUnits, *, diagnostics=()):
             entry.put(diagnostic)
 
 
-def read_imas_profiles(path, template, units: ProfileUnits):
+def read_imas_profiles(
+    path, template, units: ProfileUnits, *, phi_potential_sign: str | None = None
+):
     """Load DD4 GGD slices using the template's mesh, equilibrium and solver metadata."""
     if Path(path).suffix != ".nc":
         raise ValueError("Use a .nc file for IMAS netCDF exchange")
     with _imas().DBEntry(str(path), "r", dd_version="4.1.1") as entry:
-        return profiles_from_ids(entry.get("plasma_profiles"), template, units)
+        return profiles_from_ids(
+            entry.get("plasma_profiles"),
+            template,
+            units,
+            phi_potential_sign=phi_potential_sign,
+        )
 
 
 def synthetic_ids(

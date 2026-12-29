@@ -91,7 +91,10 @@ nodes. The equilibrium F profile comes from the template. For a single
 impurity fluid specify `impurity=(A, Z)` in ProfileUnits.
 
 The reader checks grid geometry, normalization metadata for JOREX files,
-species and coefficient shapes. It initializes fresh integration history
+species and coefficient shapes. For reduced-MHD files not written by JOREX,
+pass `phi_potential_sign="jorek"` (pinned `mod_jorek2IMAS.f90` sign) or
+`phi_potential_sign="physical"` (`Φ = +F0 * u / t_norm`) to `read_imas_profiles`
+or `profiles_from_ids`. It initializes fresh integration history
 on a matching template. Use a JOREX checkpoint to continue a Gear history
 or particle simulation. The bridge assumes consecutive toroidal harmonics,
 axisymmetric cubic geometry and a conforming grid. It does not reconstruct

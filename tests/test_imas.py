@@ -141,6 +141,43 @@ def test_phi_potential_matches_physical_exb_sign():
     e_grad_phi = -phi_scale * np.array([2.0, -3.0, 0.0])
     np.testing.assert_allclose(e_grad_phi[:2], e_vxB[:2], rtol=1e-12, atol=1e-12)
 
+    # Foreign reduced-MHD files must declare phi_potential_sign explicitly so
+    # upstream JOREK files are never silently negated on import.
+    from jorex.io.imas import _resolve_phi_potential_sign, _transfer
+
+    assert _resolve_phi_potential_sign("JOREX", False, None) == 1.0
+    assert _resolve_phi_potential_sign("JOREX", False, "physical") == 1.0
+    assert _resolve_phi_potential_sign("", True, None) == 1.0
+    assert _resolve_phi_potential_sign("", False, "physical") == 1.0
+    assert _resolve_phi_potential_sign("", False, "jorek") == -1.0
+    with pytest.raises(ValueError, match="phi_potential_sign"):
+        _resolve_phi_potential_sign("", False, None)
+    with pytest.raises(ValueError, match="phi_potential_sign"):
+        _resolve_phi_potential_sign("JOREK", False, None)
+    with pytest.raises(ValueError, match="physical"):
+        _resolve_phi_potential_sign("JOREX", False, "jorek")
+    with pytest.raises(ValueError, match="phi_potential_sign"):
+        _resolve_phi_potential_sign("JOREK", False, "unknown")
+
+    # Emulate reading a JOREK-exported reduced-MHD slice with negated phi_potential.
+    class _Array(list):
+        def resize(self, n):
+            self[:] = [SimpleNamespace() for _ in range(n)]
+
+    ggd = SimpleNamespace(
+        mass_density=_Array(),
+        t_i_average=_Array(),
+        electrons=SimpleNamespace(temperature=_Array()),
+        psi=_Array(),
+        phi_potential=_Array(),
+        r_j_total_phi=_Array(),
+        vorticity_over_r=_Array(),
+        velocity_parallel_over_b_field=_Array(),
+    )
+    _transfer(test_state, units, ggd, writing=True, phi_sign=-1.0)
+    recovered = _transfer(test_state, units, ggd, writing=False, phi_sign=-1.0)
+    np.testing.assert_allclose(recovered, test_state.values, rtol=1e-14, atol=1e-14)
+
 
 def test_imas_integrity():
     pytest.importorskip("imas")
@@ -153,24 +190,36 @@ def test_imas_integrity():
         profiles_from_ids(ids, s, replace(units, central_density=2))
     with pytest.raises(ValueError, match="grid"):
         profiles_from_ids(ids, replace(s, x=s.x + 1e-3), units)
+    with pytest.raises(ValueError, match="physical"):
+        profiles_from_ids(ids, s, units, phi_potential_sign="jorek")
+    # Foreign reduced-MHD files require explicit phi_potential_sign, and must
+    # recover +u when reading JOREK's negated phi_potential convention.
+    ids.code.name = "JOREK"
+    with pytest.raises(ValueError, match="phi_potential_sign"):
+        profiles_from_ids(ids, s, units)
+    ids.ggd[0].phi_potential[0].coefficients *= -1
+    ids.ggd[0].phi_potential[0].values *= -1
+    (jorek_state,) = profiles_from_ids(ids, s, units, phi_potential_sign="jorek")
+    np.testing.assert_allclose(jorek_state.values, s.values, rtol=1e-14, atol=1e-14)
     # Foreign files lack JOREX metadata. Reject inconsistent redundant geometry
     # and make sure a template cannot silently discard a parallel velocity.
+    ids = plasma_profiles_ids([s], units)
     ids.code.name = "JOREK"
     geometry = ids.grid_ggd[0].space[0].objects_per_dimension[0].object[0].geometry
     assert not np.shares_memory(geometry, s.x)
     geometry[0] = 0
     with pytest.raises(ValueError, match="grid"):
-        profiles_from_ids(ids, s, units)
+        profiles_from_ids(ids, s, units, phi_potential_sign="physical")
     ids = plasma_profiles_ids([s], units)
     ids.code.name = "JOREK"
     ids.grid_ggd[0].grid_subset[1].element[0].object[0].index = 0
     with pytest.raises(ValueError, match="boundary"):
-        profiles_from_ids(ids, s, units)
+        profiles_from_ids(ids, s, units, phi_potential_sign="physical")
     ids = plasma_profiles_ids([s], units)
     ids.code.name = "JOREK"
     ids.ggd[0].velocity_parallel_over_b_field.resize(0)
     with pytest.raises(ValueError, match="parallel velocity"):
-        profiles_from_ids(ids, s, units)
+        profiles_from_ids(ids, s, units, phi_potential_sign="physical")
     ids = plasma_profiles_ids([s], units)
     ids.ggd[0].psi[0].coefficients[0, 0] += 1.0
     with pytest.raises(ValueError, match="Bézier"):
