@@ -115,6 +115,7 @@ def test_public_exports_and_sampling_reexports():
     expected = (
         "StepperHistory",
         "Stabilization",
+        "prepare_distributed_stepper",
         "NeutralParticles",
         "NeutralStep",
         "evolve_neutrals",

@@ -212,6 +212,9 @@ def _chunk_schedule(index_array, batch_size, n_out):
         sorted_sl = sl[order]
         uniq, first_idx, cnts = np.unique(sorted_sl, return_index=True, return_counts=True)
         for sel, target in ((cnts <= 4, bulk_list), (cnts > 4, high_list)):
+            # A spatial shard uses n_out for test rows owned by another
+            # device. Never pad the high-valence bucket to that count.
+            sel &= uniq < n_out
             dest = uniq[sel].astype(np.int32)
             counts = cnts[sel].astype(np.int32)
             starts = first_idx[sel].astype(np.int32)

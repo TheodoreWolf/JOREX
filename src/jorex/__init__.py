@@ -75,6 +75,7 @@ from .solvers.linear import (
 from .solvers.newton import NewtonOptions
 from .solvers.positivity import PositiveBounds, PositivityError, positive_bounds
 from .solvers.radial import ModeFamilies
+from .stepping.distributed import DistributedStepper, prepare_distributed_stepper
 from .stepping.loops import while_loop_bounded, whilei_loop
 from .stepping.neutrals import (
     advance_kinetic_neutrals,
@@ -107,6 +108,7 @@ __all__ = [
     "CubicMesh",
     "DeviceStepper",
     "Diffusivity",
+    "DistributedStepper",
     "Equilibrium",
     "EquilibriumProfiles",
     "EquilibriumSolution",
@@ -179,6 +181,7 @@ __all__ = [
     "neutral_rates",
     "polar_mesh",
     "positive_bounds",
+    "prepare_distributed_stepper",
     "prepare_equilibrium",
     "prepare_stepper",
     "read_adas",

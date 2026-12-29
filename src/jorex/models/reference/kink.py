@@ -318,6 +318,7 @@ def kink_inputs_device(
     n_plane=4,
     n_period=1,
     modes=None,
+    element_ids=None,
 ):
     """Pure-JAX point values, spatial derivatives, basis functions and frozen drive."""
     n_tor = values.shape[1]
@@ -331,7 +332,11 @@ def kink_inputs_device(
         n_plane=n_plane,
         n_period=n_period,
         modes=modes,
+        element_ids=element_ids,
     )
+    all_vertex, all_size = vertex, size
+    if element_ids is not None:
+        vertex, size = vertex[element_ids], size[element_ids]
     r, jac = g["x_g"], g["xjac"]
     valid_geom = jnp.all(r > 0) & jnp.all(jac > 0)
 
@@ -390,12 +395,12 @@ def kink_inputs_device(
         if profiles is None:
             raise ValueError("Bootstrap requires equilibrium profiles")
         surfaces = _bootstrap_surfaces(
-            values[vertex, 0, :, 0] * size,
-            x[vertex] * size[..., None],
+            values[all_vertex, 0, :, 0] * all_size,
+            x[all_vertex] * all_size[..., None],
             boundary,
             f0,
             bootstrap,
-            fprof_eq[vertex] * size,
+            fprof_eq[all_vertex] * all_size,
         )
         delta = _full_delta(
             data, dr[..., 0], dz[..., 0], axis, bound - axis, surfaces, profiles, bootstrap

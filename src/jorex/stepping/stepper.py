@@ -96,6 +96,7 @@ def _assemble_199_general_device(
     penalties,
     *,
     targets=None,
+    element_ids=None,
     n_blocks,
     n_rows,
     n_tor,
@@ -115,6 +116,8 @@ def _assemble_199_general_device(
             physics.f0,
             physics.bootstrap,
         )
+    if element_ids is not None:
+        vertex, size = vertex[element_ids], size[element_ids]
     per_element = {
         "values": values[vertex],
         "deltas": deltas[vertex],
@@ -186,8 +189,11 @@ def _assemble_199_device(
     n_blocks,
     n_rows,
     batch_size,
+    element_ids=None,
 ):
-    data, has_outer, valid_flux = ordered_inputs_device(values, x, vertex, size, boundary)
+    data, has_outer, valid_flux = ordered_inputs_device(
+        values, x, vertex, size, boundary, element_ids=element_ids
+    )
     constants = {"H": data["H"], "H_s": data["H_s"], "H_t": data["H_t"], "tstep": tstep}
     per_element = {key: data[key] for key in _ORDERED_KEYS}
     blocks, rhs, valid_elem, _ = assemble_chunked(
@@ -196,7 +202,7 @@ def _assemble_199_device(
         block_schedule,
         row_schedule,
         penalties,
-        ne=vertex.shape[0],
+        ne=len(data["size"]),
         n_blocks=n_blocks,
         n_rows=n_rows,
         width=18,
@@ -237,6 +243,7 @@ def _assemble_710_device(
     n_plane,
     n_period,
     modes=None,
+    element_ids=None,
 ):
     second = bool(_is_active(physics.eta_ohmic) or physics.hyperdiffusion or physics.use_vms)
     history = bool(_is_active(physics.zeta))
@@ -263,6 +270,7 @@ def _assemble_710_device(
         n_plane=n_plane,
         n_period=n_period,
         modes=modes,
+        element_ids=element_ids,
     )
     if physics.modular is not None:
         # Model 750 has one current drive per point. Remove the broadcast
@@ -274,7 +282,7 @@ def _assemble_710_device(
         block_schedule,
         row_schedule,
         penalties,
-        ne=vertex.shape[0],
+        ne=len(data["r"]),
         n_blocks=n_blocks,
         n_rows=n_rows,
         width=values.shape[-1] * values.shape[1],
@@ -653,7 +661,9 @@ class DeviceStepper:
             )
         return physics
 
-    def _assemble_step(self, values, deltas, dt, previous_dt, init_width, phys):
+    def _assemble_step(
+        self, values, deltas, dt, previous_dt, init_width, phys, *, element_ids=None
+    ):
         # A differentiated physical parameter can be the only traced
         # input. Convert captured host restarts before the mesh gathers.
         values, deltas = jnp.asarray(values), jnp.asarray(deltas)
@@ -689,6 +699,7 @@ class DeviceStepper:
                 self.row_sched,
                 self.penalties,
                 physics=phys,
+                element_ids=element_ids,
                 n_blocks=self.n_blocks,
                 n_rows=self.n_rows,
                 batch_size=self.batch_size,
@@ -721,6 +732,7 @@ class DeviceStepper:
                 self.row_sched,
                 self.penalties,
                 targets=self.targets,
+                element_ids=element_ids,
                 n_blocks=self.n_blocks,
                 n_rows=self.n_rows,
                 n_tor=self.n_tor,
@@ -740,6 +752,7 @@ class DeviceStepper:
             self.block_sched,
             self.row_sched,
             self.penalties,
+            element_ids=element_ids,
             n_blocks=self.n_blocks,
             n_rows=self.n_rows,
             batch_size=self.batch_size,

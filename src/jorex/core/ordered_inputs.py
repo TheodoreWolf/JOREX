@@ -254,7 +254,17 @@ def _sample_planes(coeff, basis, n_plane, n_period, derivative=0, modes=None):
 
 
 def interpolate_planes_device(
-    values, x, vertex, size, boundary, *, second=False, n_plane=4, n_period=1, modes=None
+    values,
+    x,
+    vertex,
+    size,
+    boundary,
+    *,
+    second=False,
+    n_plane=4,
+    n_period=1,
+    modes=None,
+    element_ids=None,
 ):
     """Pure-JAX point data in (element, ms*4+mt, plane, field) order."""
     n = vertex.shape[0]
@@ -289,6 +299,12 @@ def interpolate_planes_device(
         axis = _axis_flux(psi_grid, rz_grid, bound)
     valid_flux = jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
 
+    # Flux limits are global. Restrict the much larger Fourier transforms
+    # and quadrature data to the elements incident on this device's rows.
+    if element_ids is not None:
+        vertex = vertex[element_ids]
+        size_flat, rz_flat = size_flat[element_ids], rz_flat[element_ids]
+        n = len(element_ids)
     vals = values[vertex].transpose(0, 1, 3, 2, 4).reshape(n, 16, n_tor, -1)
     coeff = vals * size_flat[:, :, None, None]
 
@@ -347,7 +363,9 @@ def interpolate_planes_device(
     return out, has_outer, valid_flux
 
 
-def ordered_inputs_device(values, x, vertex, size, boundary, *, n_plane=4, n_period=1, modes=None):
+def ordered_inputs_device(
+    values, x, vertex, size, boundary, *, n_plane=4, n_period=1, modes=None, element_ids=None
+):
     """Pure-JAX fixed Model 199 transport coefficients and equilibrium current."""
     out, has_outer, valid_flux = interpolate_planes_device(
         values,
@@ -359,6 +377,7 @@ def ordered_inputs_device(values, x, vertex, size, boundary, *, n_plane=4, n_per
         n_plane=n_plane,
         n_period=n_period,
         modes=modes,
+        element_ids=element_ids,
     )
     out["current_source"] = _current_device(
         out["x_g"], out["eq_g"][:, :, 0, 0], out["psi_axis"], out["psi_bnd"]

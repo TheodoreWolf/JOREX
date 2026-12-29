@@ -165,7 +165,19 @@ class _KrylovResult(NamedTuple):
     corrections: jax.Array  # iterations of each correction pass, or -1
 
 
-def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, krylov="gmres"):
+def _krylov_mv(
+    matvec,
+    factors,
+    rhs,
+    sizes,
+    *,
+    restart,
+    max_iter,
+    rtol,
+    atol,
+    krylov="gmres",
+    precondition=apply,
+):
     """Solve A x = rhs with left preconditioning, then verify the original equations.
 
     The iteration stops on an estimate of ||M^-1 (rhs - A x)|| relative to its
@@ -200,7 +212,7 @@ def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, kr
     if factors.groups.direct:
         # The coupled matrix has already been factored. apply includes a
         # residual correction in the original equations.
-        x = apply(factors, rhs)
+        x = precondition(factors, rhs)
         residual, verified, _, _ = inspect(x)
         initial, error = jnp.linalg.norm(rhs), jnp.linalg.norm(residual)
         finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
@@ -209,7 +221,7 @@ def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, kr
         return _KrylovResult(x, jnp.int32(0), initial, error, status, verified, unused)
 
     def operator(x):
-        return apply(factors, matvec(x))
+        return precondition(factors, matvec(x))
 
     def iterate(b):
         """Use the same left scaling and initial guess across Krylov methods."""
@@ -228,7 +240,7 @@ def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, kr
     def attempt(state):
         n, _, load, shift, best = state
         first = n == 0
-        b = apply(factors, load)
+        b = precondition(factors, load)
         change, iters, initial, error, status = iterate(b)
         x = best.x + jnp.ldexp(change, shift)
         # A breakdown can still leave a usable solution. An iteration limit cannot.
@@ -244,7 +256,7 @@ def _krylov_mv(matvec, factors, rhs, sizes, *, restart, max_iter, rtol, atol, kr
             # Large terms can also cancel in the rows of a well converged or
             # deliberately inexact solve. Accept it if its estimate was right.
             drift = jnp.minimum(_SLACK * rtol, 0.99) * jnp.minimum(initial, jnp.linalg.norm(b))
-            return jnp.linalg.norm(apply(factors, residual)) <= jnp.maximum(atol, drift)
+            return jnp.linalg.norm(precondition(factors, residual)) <= jnp.maximum(atol, drift)
 
         confirmed = _if_needed(
             first & usable & ~(holds & balanced) & (noise <= _SLACK * limit),
