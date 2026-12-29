@@ -218,8 +218,8 @@ def _krylov_mv(
         relative = _safe_norm(parts) / total
         total_noise = _safe_norm(noise) / total
         balanced = jnp.all(parts <= _SLACK * limit * loads + noise)
-        confirmable = (relative <= limit + _SLACK * total_noise) & jnp.all(
-            parts <= _SLACK * limit * loads + _SLACK * noise
+        confirmable = (relative <= _SLACK * (limit + total_noise)) & jnp.all(
+            parts <= _SLACK * (limit * loads + noise)
         )
         return residual, relative, total_noise, balanced, confirmable
 
