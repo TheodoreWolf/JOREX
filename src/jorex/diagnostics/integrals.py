@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..core.elements import gauss4
-from ..core.flux import _flux_locations, flux_search
+from ..core.flux import _flux_locations, _profile_geometry, flux_search
 from ..core.mesh import CellRegion
 from ..core.ordered_inputs import _plane_basis, _quadrature
 from ..physics.impurity600 import impurity_integrands as impurity600_integrands
@@ -13,6 +13,8 @@ from ..physics.impurity750 import impurity_integrands as impurity750_integrands
 from ..physics.neutral600 import deuterium_rates
 from ..physics.transport import corr_neg_temp, reduced_temperature
 from ..physics.two_temperature import _AMU, _CHARGE, _MU_ZERO
+from .balances import _boundary_terms, _volume_terms
+from .targets import _units
 
 
 @jax.jit
@@ -117,17 +119,17 @@ def _neutral_integrands(values, physics, psi_n=None):
 
 
 def _full_current(r, geometry, derivatives):
-    """Mean toroidal current from Δ* A3. The toroidal derivatives integrate to zero."""
+    """Δ* A3 for the mean or for each physical plane."""
     _, gs, gt, gst, gss, gtt = geometry
     _, ps, pt, pst, pss, ptt = derivatives
-    rs, zs = gs.T
-    rt, zt = gt.T
+    rs, zs = np.moveaxis(gs, -1, 0)
+    rt, zt = np.moveaxis(gt, -1, 0)
     jac = rs * zt - rt * zs
     pr = (ps * zt - pt * zs) / jac
     pz = (pt * rs - ps * rt) / jac
 
     def hessian(value, metric):
-        return value - pr * metric[:, 0] - pz * metric[:, 1]
+        return value - pr * metric[..., 0] - pz * metric[..., 1]
 
     # Remove the curvature of the coordinate map before transforming H.
     laplacian = (
@@ -138,11 +140,14 @@ def _full_current(r, geometry, derivatives):
     return laplacian - pr / r
 
 
-def _samples(state):
+def _samples(state, balances=False):
     """Use the same 4x4 rule on each plane as mod_integrals3D.f90."""
     basis = _quadrature()[1]
     w = np.asarray(gauss4()[1])
-    plane = _plane_basis(state.n_tor, state.n_plane, state.n_period, state.modes)[0]
+    plane, derivative = _plane_basis(state.n_tor, state.n_plane, state.n_period, state.modes)
+    if balances and not state.full_mhd:
+        wave = np.repeat(state.mode_numbers, [1] + [2] * (state.n_tor // 2))
+        second = -(wave[:, None] ** 2) * plane
     fields = len(state.fields)
     # Bound temporary storage even on a many-plane production mesh.
     chunk = max(1, 8192 // state.n_plane)
@@ -161,11 +166,12 @@ def _samples(state):
             * size[..., None]
         )
 
-        def evaluate(b, coeff=coeff):
-            return ((b @ coeff).reshape(-1, fields, state.n_tor) @ plane).transpose(1, 0, 2)
+        def evaluate(b, hz=plane, coeff=coeff):
+            return ((b @ coeff).reshape(-1, fields, state.n_tor) @ hz).transpose(1, 0, 2)
 
         values = evaluate(basis[0])
-        ds, dt = (evaluate(b)[:2] for b in basis[1:3])
+        count = fields if balances else 2
+        ds, dt = (evaluate(b)[:count] for b in basis[1:3])
         dr = (ds * zt[:, None] - dt * zs[:, None]) / jac[:, None]
         dz = (dt * rs[:, None] - ds * rt[:, None]) / jac[:, None]
         if state.full_mhd:
@@ -173,11 +179,37 @@ def _samples(state):
             current = _full_current(r, geometry, d)[:, None]
         else:
             current = values[2]
-        yield start, r[:, None], z[:, None], area[:, None], values, dr, dz, current
+        derivatives = None
+        if balances and state.full_mhd:
+            # mod_integrals3D uses the axisymmetric current for the integral
+            # after toroidal averaging, but J² requires the full curl first.
+            a3 = coeff[..., : state.n_tor]
+            d = [(b @ a3).reshape(-1, state.n_tor) @ plane for b in basis]
+            radius = r[:, None]
+            j = _full_current(radius, [g[:, None, :] for g in geometry], d)
+            sp, tp = (evaluate(b, derivative) for b in basis[1:3])
+            ar_rp = (sp[1] * zt[:, None] - tp[1] * zs[:, None]) / jac[:, None]
+            az_zp = (tp[2] * rs[:, None] - sp[2] * rt[:, None]) / jac[:, None]
+            derivatives = j + evaluate(basis[0], derivative)[1] / radius - ar_rp - az_zp
+        elif balances:
+            us, ut = (evaluate(b, second)[1] for b in basis[1:3])
+            urpp = (us * zt[:, None] - ut * zs[:, None]) / jac[:, None]
+            uzpp = (ut * rs[:, None] - us * rt[:, None]) / jac[:, None]
+            derivatives = evaluate(basis[0], derivative), urpp, uzpp
+        yield start, r[:, None], z[:, None], area[:, None], values, dr, dz, current, derivatives
 
 
 def volume_integrals(
-    state, *, f0, central_density=1.0, r_geo=10.0, gamma=5.0 / 3.0, flux_state=None, physics=None
+    state,
+    *,
+    f0,
+    central_density=None,
+    r_geo=10.0,
+    gamma=5.0 / 3.0,
+    flux_state=None,
+    physics=None,
+    balances=False,
+    central_mass=None,
 ):
     """JOREK integral histories for an unrefined fixed-wall grid.
 
@@ -187,6 +219,9 @@ def volume_integrals(
     vector magnetic and kinetic diagnostics. Evolving Model 600 and 750
     impurities require matching physics settings for charge-dependent pressures
     and radiation; neutral-only runs also use physics when supplied.
+    With balances=True include work, sources, momentum and outward fluxes.
+    Full MHD has no reduced-flow variables, so those terms are NaN.
+    Supply the same physics and normalization as the stepper.
     """
     # jorek2_main records the last equilibrium search and the updated
     # fields together. During an advance the flux surface is one step older.
@@ -217,12 +252,26 @@ def volume_integrals(
         central_density = normalization.central_density
         if full:
             gamma = physics.gamma
+    if central_density is None:
+        norm = (physics.two_temperature or physics.modular) if balances and physics else None
+        central_density = getattr(norm, "central_density", 1.0)
+    if balances:
+        if physics is None or (physics.profile.f0 if full else physics.f0) != f0:
+            raise ValueError("Balances require matching physics and F0")
+        if full:
+            gamma = physics.gamma
+        elif gamma != 5.0 / 3.0:
+            raise ValueError("Reduced MHD balances require gamma=5/3")
+        units = _units(state, physics, central_density, central_mass)
+        saddles = None if equilibrium.regions is None else _profile_geometry(equilibrium)[2]
+        flux = axis, bnd, saddles
+        _boundary_terms(add, state, physics, units, flux)
     need_psi_n = (
         (active_imp or active_neut)
         and not full
         and any(item.profile is not None for item in physics.modular.impurities)
     )
-    for start, r, z, area, v, dr, dz, current in _samples(state):
+    for start, r, z, area, v, dr, dz, current, derivatives in _samples(state, balances):
         psi = v[0]
         rho = v[layout.rho]
         if layout.two_temperature:
@@ -237,6 +286,10 @@ def volume_integrals(
             private = np.isin(regions, (CellRegion.LOWER_PRIVATE, CellRegion.UPPER_PRIVATE))
             inside &= ~np.repeat(private, 16)[:, None]
         dv = 2 * np.pi * r * area / state.n_plane
+        if balances:
+            _volume_terms(
+                add, state, physics, units, flux, r, z, dv, v, dr, dz, derivatives, inside
+            )
         dmag = dv * (dr[0] ** 2 + dz[0] ** 2) / (2 * _MU_ZERO * r**2)
         psi_n = (psi - axis) / (bnd - axis) if need_psi_n else None
         if active_imp:
@@ -286,6 +339,9 @@ def volume_integrals(
         totals["xtime_rad_cooling_power"] = 0.0
         if layout.neutrals:
             totals["xtime_E_ion_power"] = 0.0
+    if balances and (full or active_imp):
+        for key in ("xtime_P_ei", "npart_tot_t", "npart_flux_t", "flux_poynting_t"):
+            totals.setdefault(key, np.nan)
     totals.setdefault("kin_perp_tot_t", 0.0)
     totals.setdefault("kin_par_tot_t", 0.0)
     totals["thermal_tot_t"] = totals["thermal_i_tot_t"] + totals["thermal_e_tot_t"]

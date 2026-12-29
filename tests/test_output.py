@@ -61,6 +61,28 @@ def test_native_initial_mesh(tmp_path, folder, kind):
         assert "xtime" not in h
 
 
+def test_volume_only_history(tmp_path):
+    from jorex import ReducedMHD
+
+    source = DATA / "tear_begin.h5"
+    first = load_restart(source)
+    last = load_restart(DATA / "tear_end.h5")
+    with pytest.raises(ValueError, match="explicit physics"):
+        JorekHistory(first, source=source, balances=True)
+    with pytest.raises(TypeError, match="balances"):
+        JorekHistory(first, source=source, balances="no")
+    histories = []
+    for enabled in (True, False):
+        history = JorekHistory(first, physics=ReducedMHD.tearing(), source=source, balances=enabled)
+        history.append(last)
+        output = tmp_path / f"history_{enabled}.h5"
+        history.write(output)
+        with h5py.File(output) as f:
+            assert bool(np.isfinite(f["Magwork_tot_t"][-1])) is enabled
+            histories.append(f["thermal_tot_t"][:])
+    np.testing.assert_array_equal(*histories)
+
+
 def test_resume_with_history(tmp_path):
     source = DATA / "tear_begin.h5"
     first = load_restart(source)

@@ -7,6 +7,7 @@ import numpy as np
 
 from ..core.flux import limiter_edges
 from ..core.fourier import physical_modes
+from ..core.layout import check_bool
 from ..core.restart import Restart, load_restart
 from ..diagnostics.energies import harmonic_energies
 from ..diagnostics.integrals import volume_integrals
@@ -88,6 +89,9 @@ _SCALARS = [
 ]
 _XPOINT = ("R_xpoint_t", "Z_xpoint_t", "psi_xpoint_t")
 _RATES = {
+    "dPx_dt": "Px_t",
+    "dPy_dt": "Py_t",
+    "dnpart_tot_dt": "npart_tot_t",
     "dE_tot_dt": "E_tot_t",
     "dWmag_tot_dt": "Wmag_tot_t",
     "dkinpar_tot_dt": "kin_par_tot_t",
@@ -161,7 +165,14 @@ def _topology(state):
     return data
 
 
-def _parameters(state, physics, config):
+def _parameters(state, physics, config, balances):
+    supplied = physics is not None or config is not None
+    if balances is None:
+        balances = supplied
+    else:
+        check_bool(balances, "balances")
+        if balances and not supplied:
+            raise ValueError("Balance histories require explicit physics or a RunConfiguration")
     if physics is None:
         if config is not None:
             physics = config.physics
@@ -197,8 +208,8 @@ def _parameters(state, physics, config):
         "r_geo": getattr(config, "r_geo", 10.0),
         "gamma": physics.gamma if full else 5.0 / 3.0,
     }
-    if state.impurities or state.neutrals:
-        options["physics"] = physics
+    if balances or state.impurities or state.neutrals:
+        options.update(physics=physics, balances=balances, central_mass=mass)
     return scalars, options
 
 
@@ -208,9 +219,11 @@ class JorekHistory:
     Provide the original HDF5 path as source when resuming a nonzero step.
     The source must contain its timeline and, for Model 710, its initial A3.
     Compact checkpoints cannot reconstruct that information.
+    With explicit physics or a configuration, include work and boundary fluxes
+    by default. Set balances=False to record the volume histories alone.
     """
 
-    def __init__(self, initial: Restart, config=None, *, source=None, physics=None):
+    def __init__(self, initial: Restart, config=None, *, source=None, physics=None, balances=None):
         _validate(initial)
         if initial.refinement is not None:
             raise ValueError("Cubic refinement requires compact checkpoint output")
@@ -220,7 +233,7 @@ class JorekHistory:
             raise ValueError("Diverted meshes require compact output to retain physical regions")
         if config is not None and physics is not None:
             raise ValueError("Choose either a RunConfiguration or explicit physics")
-        self._meta, self._options = _parameters(initial, physics, config)
+        self._meta, self._options = _parameters(initial, physics, config, balances)
         self._mesh = _topology(initial)
         self._state = initial
         self._history = {key: [] for key in [*_SCALARS, *_XPOINT, "energies"]}
@@ -353,6 +366,8 @@ class JorekHistory:
             rates = {**rates, "xtime_E_ion_power": "xtime_E_ion"}
         for name, field in rates.items():
             y = h[field]
+            if not np.isfinite(y[-3:]).all():
+                continue
             rate = (y[-1] - y[-2]) / dt
             if len(y) > 2:
                 back = h["xtime"][-2] - h["xtime"][-3]

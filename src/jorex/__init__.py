@@ -21,8 +21,11 @@ from .diagnostics.energies import harmonic_energies, modal_energies
 from .diagnostics.field_lines import FieldLines, FieldSample, sample_fields, trace_field_lines
 from .diagnostics.integrals import volume_integrals
 from .diagnostics.magnetic import magnetic_comparison
+from .diagnostics.sol import sol_currents
 from .diagnostics.surfaces import FluxSurfaces, flux_surfaces
+from .diagnostics.targets import strike_points, target_heat_flux
 from .diagnostics.trajectory import TrajectoryComparison, compare_physics, compare_trajectory
+from .diagnostics.wall import wall_forces
 from .io.checkpoint import compare_step, write_checkpoint
 from .io.output import JorekHistory
 from .io.vtk import write_field_lines, write_vtk
@@ -191,12 +194,16 @@ __all__ = [
     "read_profile_files",
     "rectangular_mesh",
     "sample_fields",
+    "sol_currents",
     "solve_equilibrium",
     "solve_linear_device",
     "solve_linear_device_with_info",
     "square_polar_mesh",
+    "strike_points",
+    "target_heat_flux",
     "trace_field_lines",
     "volume_integrals",
+    "wall_forces",
     "while_loop_bounded",
     "whilei_loop",
     "write_checkpoint",
