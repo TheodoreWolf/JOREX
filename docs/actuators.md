@@ -80,11 +80,13 @@ outside the base plasma namelist.
 - `Gas.rate` accepts a constant atom rate in s⁻¹ or a `Valve`, for example
   `Valve("JET", pressure=1.1, area=0.0177, volume=9.75e-4, length=2.4)`.
   Pressure is in bar, area in m², volume in m³ and length in m. The JET tube
-  model includes the propagation shift. ASDEX uses the upstream opening
-  ramp and post-opening exponential. Valve delivery is integrated over each
-  command segment and capped at the initial ideal-gas inventory at 293 K.
-  `remaining` overrides the available atom count. Use `species="Ne"` or
-  `"Ar"` only with a matching evolving impurity.
+  model includes the propagation shift. ASDEX mirrors JOREK's upstream opening
+  ramp, post-opening exponential `exp(-opening / (2 * gamma))`, `mnum = 20.2`
+  for D₂ and `1× P V / (k_B T)` particle count (see [upstream issues](../UPSTREAM_JOREK_ISSUES.md)).
+  Valve delivery is integrated over each command segment and capped at the
+  matching initial ideal-gas inventory at 293 K (`2×` for JET D₂, `1×` for
+  ASDEX and monoatomic gases). `remaining` overrides the available atom count.
+  Use `species="Ne"` or `"Ar"` only with a matching evolving impurity.
 - The default uses the actual toroidal planes and 4×4 element rule to normalize
   the source. A periodic sector repeats the cloud and divides the total among
   its copies. `Gas(…, analytic_volume=True)` uses the upstream full-torus

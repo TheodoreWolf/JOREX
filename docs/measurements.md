@@ -82,6 +82,9 @@ defines the combined RZ and Fourier grid and DD4 sign conventions. The
 first coefficient index runs over nodes within each harmonic. The second
 index holds the value and three Bézier derivatives. The DD4 conversion
 reverses the sine coefficients and transforms poloidal flux by −2π.
+Reduced MHD writes the scalar electrostatic potential as `phi_potential = +F0 * u / t_norm`
+so that `E = -∇Φ = -v × B` holds physically (unlike upstream `mod_jorek2IMAS.f90`,
+which negates `fact_phi`; see [upstream issues](../UPSTREAM_JOREK_ISSUES.md)).
 Full MHD additionally maps the physical velocity and vector potential.
 The toroidal potential uses −A3/R with the derivative product rule at the
 nodes. The equilibrium F profile comes from the template. For a single

@@ -101,7 +101,8 @@ deposit is retained.
   functions on a thermal scale instead of interpolating a table. It follows
   the pinned code's signed test charge in the impact parameter and its
   reflection at normalized momentum 0.0001 and pitch ±1. Excessive pitch
-  overshoot raises an error so the caller can reduce the step.
+  overshoot (`|ξ| > 2`) emits a `RuntimeWarning` and deactivates only the
+  offending marker(s), matching JOREK instead of aborting the other groups.
 * Each scattering marker consumes one eight-draw PCG32 block per successful
   substep. The first two uniforms give independent signs. Give independent
   groups distinct seeds. The stream replays exactly in JOREX. The upstream

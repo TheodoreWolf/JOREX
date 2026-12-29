@@ -167,6 +167,8 @@ class Stellarator:
         """Assemble the coupled linearized system restricted to free increments."""
         if not np.isfinite(dt) or dt <= 0 or not 0 < theta <= 1:
             raise ValueError("Require dt > 0 and 0 < theta <= 1")
+        if gear and theta != 1.0:
+            raise ValueError("Gear time integration requires theta == 1")
         if not np.isfinite(physics).all() or min(physics) < 0 or physics.gamma <= 1:
             raise ValueError("Invalid transport coefficients or adiabatic index")
         if physics.eta == 0 and physics.eta_ohmic != 0:

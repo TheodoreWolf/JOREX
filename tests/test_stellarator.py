@@ -255,3 +255,5 @@ def test_complete_model180_to_183_runs():
     signal = reference["transport"] - reference["ideal"]
     assert np.all(np.sqrt((signal**2).sum(axis=(1, 2, 3))) > 1e-12)
     assert np.max(relative(runs["transport"] - runs["ideal"], signal, (1, 3))) < 2e-5
+    with pytest.raises(ValueError, match="theta == 1"):
+        sim.system(sim.initial, 0.001, StellaratorPhysics(), theta=0.5, gear=True)

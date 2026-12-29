@@ -271,6 +271,16 @@ def test_erosion_refinement_and_delayed_valve(neutral_case):
     assert early == 0.0 and coarse > 0
     assert coarse == pytest.approx(late, rel=1e-13)
 
+    # ASDEX D2 default inventory matches asdex_rate's 1x P*V/(k*T) scale and drains to zero.
+    asdex_valve = Valve("ASDEX", 1.1, 0.0177, 9.75e-4)
+    asdex_gas = Gas(PORT, 0.25, 0.7, asdex_valve, species="D2")
+    drained, _, _, (delivered,) = prepare_actuators(
+        s, Actuators(gas=(asdex_gas,)), physics=p, tstep=1e4
+    )
+    expected_inv = asdex_valve.pressure * 1e5 * asdex_valve.volume / (1.3806488e-23 * 293)
+    assert drained.gas[0].remaining == 0.0
+    assert delivered == pytest.approx(expected_inv, rel=1e-14)
+
 
 def test_mixed_shard_and_electron_heating(tmp_path):
     from test_impurity600 import _case, _polynomial_tables

@@ -213,6 +213,37 @@ def test_restart_validation_and_loss(tmp_path):
         replace(live, charge=1, rep=True)
     with pytest.raises(ValueError, match="particle_dt"):
         tracker.track(state, {"live": live}, tstep=DT, particle_dt={"typo": 1e-10})
+    with pytest.raises(ValueError, match="linear_run"):
+        ParticleTracker(state, physics=replace(physics, linear_run=True))
+
+
+def test_excessive_pitch_scattering_deactivates_only_offending_marker():
+    state, physics, electron, _ = _case()
+    # Combine a low-energy thermal electron (high collision frequency -> |xi| > 2
+    # at a 50 ns substep) with a relativistic electron that survives intact.
+    thermal = GuidingCenters.from_energy(
+        state,
+        [[9.995, 0.32, -0.74]],
+        f0=physics.f0,
+        kinetic_ev=5.0,
+        pitch=0.5,
+        weight=1e12,
+        collisions=True,
+        seed=5,
+    )
+    pair = GuidingCenters(
+        x=np.vstack((thermal.x, electron.x)),
+        p=np.vstack((thermal.p, electron.p)),
+        weight=np.concatenate((thermal.weight, electron.weight)),
+        collisions=True,
+        seed=5,
+    )
+    tracker = ParticleTracker(state, physics=physics, tstep_particles=6e-8)
+    with pytest.warns(RuntimeWarning, match=r"\|xi\| > 2"):
+        step = tracker.track(state, {"mixed": pair}, tstep=5e-8 / tracker._t_norm)
+    out = step.groups["mixed"]
+    np.testing.assert_array_equal(out.active, [False, True])
+    assert np.isfinite(out.p).all()
 
 
 def test_initialized_gyrophase_pair_and_seeded_energy_spread():

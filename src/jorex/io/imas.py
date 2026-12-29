@@ -187,7 +187,8 @@ def _mappings(state, units, ggd, writing):
             yield key, ggd.velocity_mass_centre, sign / units.time, axis
     else:
         yield "psi", ggd.psi, -2 * np.pi, None
-        yield "u", ggd.phi_potential, -units.f0 / units.time, None
+        # Electrostatic potential is a physical scalar: E = -v x B = -grad(F0*u/t_norm).
+        yield "u", ggd.phi_potential, units.f0 / units.time, None
         yield "zj", ggd.r_j_total_phi, 1 / _MU_ZERO, None
         yield "w", ggd.vorticity_over_r, -1 / units.time, "phi"
         if state.layout.has_parallel:
@@ -275,6 +276,7 @@ def _parameters(state, units):
         attrs["fprof_eq_sha256"] = sha256(np.asarray(state.fprof_eq, "<f8").tobytes()).hexdigest()
     else:
         attrs["f0"] = str(float(units.f0))
+        attrs["phi_potential_sign"] = "physical"
     return tostring(Element("jorex", attrs), encoding="unicode")
 
 

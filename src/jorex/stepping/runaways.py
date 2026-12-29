@@ -130,6 +130,8 @@ class _ParticleMesh:
             raise ValueError("Particle tracking requires Model 600")
         if state.layout != physics.layout or state.neutrals:
             raise ValueError("Expected matching Model 600 layouts without fluid neutrals")
+        if physics.linear_run:
+            raise ValueError("Kinetic particle tracking is incompatible with linear_run")
         if state.refinement is not None and state.refinement.hanging:
             raise ValueError("Runaway projection requires a mesh without hanging nodes")
         if physics.runaways is not None:

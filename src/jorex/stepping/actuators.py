@@ -236,7 +236,9 @@ class Gas:
         if isinstance(self.rate, Valve):
             valve = self.rate
             if remaining is None:
-                count = 2 if self.species == "D2" else 1
+                # JOREK's JET_MGI counts 2 atoms per D2 molecule, whereas
+                # ASDEX_MGI omits that factor and scales directly with P*V/(k*T).
+                count = 2 if valve.model == "JET" and self.species == "D2" else 1
                 remaining = count * valve.pressure * 1e5 * valve.volume / (1.3806488e-23 * 293)
             if left < stop:
                 points = [

@@ -89,6 +89,10 @@ def test_profiles_netcdf(case, tmp_path):
             )
         else:
             np.testing.assert_allclose(g.psi[0].values[:n], -2 * np.pi * later.values[:, 0, 0, 0])
+            np.testing.assert_allclose(
+                g.phi_potential[0].values[:n],
+                units.f0 / units.time * later.values[:, 0, 0, 1],
+            )
         temp = later.values[:, 0, 0, later.layout.te] / (_CHARGE * _MU_ZERO * 0.72e20)
         np.testing.assert_allclose(
             g.electrons.temperature[0].values[:n],
@@ -99,6 +103,43 @@ def test_profiles_netcdf(case, tmp_path):
         np.testing.assert_allclose(actual.values, expected.values, atol=5e-15, rtol=2e-14)
         assert actual.t_now == pytest.approx(expected.t_now)
         assert actual.index_now == 0 and not np.any(actual.deltas)
+
+
+def test_phi_potential_matches_physical_exb_sign():
+    from types import SimpleNamespace
+
+    from jorex.diagnostics.field_lines import sample_fields
+    from jorex.io.imas import _mappings
+
+    state = load_restart(DATA / "wave_303/initial.h5")
+    units = ProfileUnits(1.0, 2.0, 10.0)
+    dummy = SimpleNamespace(
+        mass_density=None,
+        t_i_average=None,
+        electrons=SimpleNamespace(temperature=None),
+        psi=None,
+        phi_potential="phi_potential",
+        r_j_total_phi=None,
+        vorticity_over_r=None,
+        velocity_parallel_over_b_field=None,
+    )
+    factors = {key: scale for key, _, scale, _ in _mappings(state, units, dummy, writing=True)}
+    phi_scale = factors["u"]
+    assert phi_scale == pytest.approx(units.f0 / units.time)
+
+    # Verify E = -grad(Phi) = -v x B on the poloidal E x B drift for a linear u(R, Z).
+    vals = state.values.copy()
+    vals[:, :, :, 1] = 0.0
+    # u(R, Z) = 2*R - 3*Z -> grad u = (2, -3, 0)
+    vals[:, 0, :, 1] = 2.0 * state.x[:, :, 0] - 3.0 * state.x[:, :, 1]
+    test_state = replace(state, values=vals)
+    sample = sample_fields(test_state, np.array([[10.0, 0.1, 0.0]]), f0=units.f0)
+    # Remove parallel velocity from v to isolate poloidal E x B drift.
+    b = sample.magnetic[0]
+    v = sample.velocity[0] / units.time
+    e_vxB = -np.cross(v, b)
+    e_grad_phi = -phi_scale * np.array([2.0, -3.0, 0.0])
+    np.testing.assert_allclose(e_grad_phi[:2], e_vxB[:2], rtol=1e-12, atol=1e-12)
 
 
 def test_imas_integrity():

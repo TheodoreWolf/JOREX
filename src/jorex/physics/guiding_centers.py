@@ -4,6 +4,7 @@ Coordinates and momenta use particles/mod_particle_types.f90 conventions.
 The orbit is the fixed-step Cash–Karp branch of mod_gc_relativistic.f90.
 """
 
+import warnings
 from dataclasses import InitVar, dataclass, replace
 from numbers import Integral
 from typing import NamedTuple
@@ -227,7 +228,20 @@ def _collision_functions(u, theta):
     return mu0, mu1, mu2
 
 
-def _collision_step(u, pitch, mass, charge, density, te, ti, ion_mass, dt, noise):
+def _collision_step(
+    u,
+    pitch,
+    mass,
+    charge,
+    density,
+    te,
+    ti,
+    ion_mass,
+    dt,
+    noise,
+    *,
+    return_lost: bool = False,
+):
     """JOREK's relativistic guiding-center Euler–Maruyama step for hydrogenic ions.
 
     Temperatures are in eV, density in m^-3, momenta normalized to mc.
@@ -265,9 +279,15 @@ def _collision_step(u, pitch, mass, charge, density, te, ti, ion_mass, dt, noise
         pitch * (1 - dt * frequency)
         + np.sqrt(np.maximum(0, 1 - pitch**2) * dt * frequency) * noise[:, 1]
     )
-    if np.any(np.abs(xi) > 2):
+    excessive = np.abs(xi) > 2
+    folded = np.fmod(xi, 2.0)
+    folded = np.where(np.abs(folded) > 1.0, np.sign(folded) * (2.0 - np.abs(folded)), folded)
+    u_out = 1e-4 + np.abs(speed - 1e-4)
+    if return_lost:
+        return u_out, folded, excessive
+    if np.any(excessive):
         raise ValueError("Excessive pitch scattering, reduce the particle timestep")
-    return 1e-4 + np.abs(speed - 1e-4), np.sign(xi) * (1 - np.abs(1 - np.abs(xi)))
+    return u_out, folded
 
 
 def _scatter(group, p, sample, physics, dt, noise):
@@ -295,7 +315,7 @@ def _scatter(group, p, sample, physics, dt, noise):
     magnitude = np.sqrt(p[:, 0] ** 2 + 2 * group.mass * field * p[:, 1])
     if np.any(magnitude == 0):
         raise ValueError("Cannot scatter a stationary guiding center")
-    u, pitch = _collision_step(
+    u, pitch, lost = _collision_step(
         magnitude / (group.mass * _C),
         p[:, 0] / magnitude,
         group.mass,
@@ -306,11 +326,13 @@ def _scatter(group, p, sample, physics, dt, noise):
         norm.central_mass,
         dt,
         noise,
+        return_lost=True,
     )
     magnitude = u * group.mass * _C
-    return np.column_stack(
+    updated = np.column_stack(
         (magnitude * pitch, magnitude**2 * (1 - pitch**2) / (2 * group.mass * field))
     )
+    return updated, lost
 
 
 _STAGES = (
@@ -425,6 +447,17 @@ def evolve(state, group, physics, time_unit, duration, count):
                 )
                 rng, draws = _draw(rng, len(surviving))
                 noise = np.where(draws[:, :2] < 0.5, -1.0, 1.0)
-                y[surviving, 3:] = _scatter(group, y[surviving, 3:], sample, physics, dt, noise)
+                y[surviving, 3:], lost = _scatter(
+                    group, y[surviving, 3:], sample, physics, dt, noise
+                )
+                if np.any(lost):
+                    dropped = int(np.count_nonzero(lost))
+                    warnings.warn(
+                        f"Deactivated {dropped} guiding-center marker(s) with |xi| > 2 after "
+                        "Coulomb pitch scattering",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    active[surviving[lost]] = False
     updated = replace(group, x=y[:, :3], p=y[:, 3:], active=active, rng_state=rng)
     return updated, None if rhs is None else rhs / count
