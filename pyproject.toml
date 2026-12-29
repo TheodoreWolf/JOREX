@@ -13,6 +13,7 @@ dependencies = ["f90nml>=1.4", "jax>=0.12", "numpy>=2", "h5py>=3.11", "scipy>=1.
 
 [project.optional-dependencies]
 cuda13 = ["jax[cuda13]>=0.12"]
+imas = ["imas-python[netcdf]>=2.3.1,<3", "imas-data-dictionaries>=4.1.1"]
 test = ["pytest>=8"]
 
 [tool.pytest.ini_options]

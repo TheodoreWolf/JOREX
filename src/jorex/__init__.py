@@ -23,10 +23,19 @@ from .diagnostics.integrals import volume_integrals
 from .diagnostics.magnetic import magnetic_comparison
 from .diagnostics.sol import sol_currents
 from .diagnostics.surfaces import FluxSurfaces, flux_surfaces
+from .diagnostics.synthetic import ChordSignal, synthetic_chord, thomson_profiles
 from .diagnostics.targets import strike_points, target_heat_flux
 from .diagnostics.trajectory import TrajectoryComparison, compare_physics, compare_trajectory
 from .diagnostics.wall import wall_forces
 from .io.checkpoint import compare_step, write_checkpoint
+from .io.imas import (
+    ProfileUnits,
+    plasma_profiles_ids,
+    profiles_from_ids,
+    read_imas_profiles,
+    synthetic_ids,
+    write_imas_profiles,
+)
 from .io.output import JorekHistory
 from .io.vtk import write_field_lines, write_vtk
 from .models.model199 import ParallelFlow, ReducedMHD
@@ -106,6 +115,7 @@ __all__ = [
     "CellRegion",
     "ChargeExchangeFeedback",
     "ChargeExchangeRate",
+    "ChordSignal",
     "CircularProfile",
     "CoronalRadiation",
     "CubicMesh",
@@ -140,6 +150,7 @@ __all__ = [
     "ParallelFlow",
     "PositiveBounds",
     "PositivityError",
+    "ProfileUnits",
     "ReducedMHD",
     "Restart",
     "RunConfiguration",
@@ -182,14 +193,17 @@ __all__ = [
     "magnetic_comparison",
     "modal_energies",
     "neutral_rates",
+    "plasma_profiles_ids",
     "polar_mesh",
     "positive_bounds",
     "prepare_distributed_stepper",
     "prepare_equilibrium",
     "prepare_stepper",
+    "profiles_from_ids",
     "read_adas",
     "read_ccd",
     "read_eqdsk",
+    "read_imas_profiles",
     "read_profile",
     "read_profile_files",
     "rectangular_mesh",
@@ -200,7 +214,10 @@ __all__ = [
     "solve_linear_device_with_info",
     "square_polar_mesh",
     "strike_points",
+    "synthetic_chord",
+    "synthetic_ids",
     "target_heat_flux",
+    "thomson_profiles",
     "trace_field_lines",
     "volume_integrals",
     "wall_forces",
@@ -208,6 +225,7 @@ __all__ = [
     "whilei_loop",
     "write_checkpoint",
     "write_field_lines",
+    "write_imas_profiles",
     "write_kinetic_checkpoint",
     "write_vtk",
 ]
