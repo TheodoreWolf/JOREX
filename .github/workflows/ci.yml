@@ -66,7 +66,7 @@ jobs:
       - name: Install JOREX with test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[test]"
+          python -m pip install -e ".[test,imas]"
 
       - name: Run fast CPU test gate
         run: |
@@ -78,7 +78,27 @@ jobs:
             tests/test_solver.py \
             tests/test_variable_time.py \
             tests/test_field_lines.py \
-            tests/test_trajectory.py
+            tests/test_trajectory.py \
+            tests/test_layering.py \
+            tests/test_synthetic.py \
+            tests/test_imas.py
+
+      - name: Check physics references and time integration
+        run: |
+          python -m pytest -q \
+            tests/test_stellarator.py::test_complete_model180_to_183_runs \
+            tests/test_actuators.py::test_fortran_probes \
+            tests/test_eccd.py::test_current_rows_with_fortran_flux_increments \
+            tests/test_balances.py::test_strike_heat_flux_and_spectrum \
+            tests/test_guiding_centers.py::test_fortran_orbits_with_and_without_synchrotron \
+            tests/test_guiding_centers.py::test_fortran_coulomb_kick \
+            tests/test_stabilization.py::test_pressure_sensor_vanishes_and_scales_cubically \
+            tests/test_error_control.py::test_error_rejection_and_discrete_derivative
+
+      - name: Check distributed assembly, solves and derivatives
+        env:
+          JAX_NUM_CPU_DEVICES: "2"
+        run: python -m pytest -q tests/test_distributed.py
 
   jax-gear-parity:
     name: JAX Gear parity (${{ matrix.label }})

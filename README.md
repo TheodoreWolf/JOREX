@@ -99,6 +99,24 @@ See the [simulation guide](docs/simulations.md) for command-line runs,
 boundary conditions, GPU batching and ParaView exports. The
 [roadmap](MISSING_FEATURES.md) tracks coverage and limitations.
 
+## Additional workflows
+
+* [Stabilization and adaptive integration](docs/stabilization.md) covers
+  Model 750 shock capturing and variational multiscale stabilization, local
+  error estimates and density and temperature bounds.
+* [Distributed timesteps](docs/distributed.md) shows how to advance one
+  simulation across multiple devices on a single host.
+* [Balances and loads](docs/balances.md) covers volume transfers, strike
+  points, target heat flux, scrape-off layer currents and wall forces.
+  [Synthetic measurements and IMAS](docs/measurements.md) shows how to
+  sample the plasma and exchange profiles and instrument data via netCDF.
+* [Actuators](docs/actuators.md) describes pellet, gas and current drive
+  sources with feedback. [Guiding centers](docs/guiding_centers.md) covers
+  Model 600 particles and coupled checkpoints.
+* The [stellarator example](docs/stellarator.md) uses a separate host solver
+  for closed surfaces. It starts from a GVEC Fourier export, reconstructs
+  the magnetic field with Model 180 and evolves Model 183.
+
 ## Validation
 
 The reference tests compare fields, mode energies and growth rates against

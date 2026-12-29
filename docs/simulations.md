@@ -80,8 +80,8 @@ support [local refinement and hanging nodes](refinement.md). A separate
   [full-orbit runaway tracking](kinetic_runaways.md).
 
 Check the unused namelist keys before interpreting a new run. Diverted
-EQDSK reconstruction, native JOREK refinement trees and distributed multi-GPU
-runs remain outside the [supported scope](../MISSING_FEATURES.md).
+EQDSK reconstruction and native JOREK refinement trees remain outside the
+[supported scope](../MISSING_FEATURES.md).
 
 ## Choose a linear solver
 
@@ -99,6 +99,11 @@ before failing the step. The solve result and rollout statistics report
 `correction_iterations`. If this is often nonzero, pass
 `mode_families=ModeFamilies.default(state.n_tor, cache_inverse=False)`
 to `prepare_stepper` to use pivoted LU. Coupled direct solves always use LU.
+
+To split a single fixed-boundary simulation across local devices, use
+[`prepare_distributed_stepper`](distributed.md). Each device assembles its
+own rows and solves one or more Fourier families. The guide includes a
+two-GPU example and a memory and communication benchmark.
 
 ## Batch independent trajectories on one GPU
 
@@ -167,7 +172,13 @@ See the [postprocessor checks](../tests/data/trajectories/README.md#magnetic-fie
 After installing the [test dependencies](../README.md#validation), run
 `python -m pytest tests` for the full suite. Optional live comparisons
 accept `--jorek-src` and `--restart`. Use `--require-gpu` to fail if JAX
-selects the CPU.
+selects the CPU. Install `.[test,imas]` to include real DD4 netCDF round trips.
+
+On Slurm, `bash scripts/test_gpu.sh --public-steps 1` includes a step on
+each public mesh and the [single-rank kink comparison](../tests/data/kink_large/README.md).
+Set `JOREX_GPUS=2` to include the distributed cases. To run those cases
+separately, use `JOREX_GPUS=2 bash scripts/test_gpu.sh -k test_distributed`.
+Set `JOREX_TIME`, `JOREX_MEM` and `JOREX_CPUS_PER_TASK` to match the allocation.
 
 For atomic comparisons, set `JOREX_ADAS_DIR` to the directory containing
 the [carbon](impurities.md) and [neon](impurity600.md) ADF11 files.
