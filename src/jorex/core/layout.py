@@ -19,6 +19,14 @@ SUPPORTED_MODELS = (199, 303, 401, 600, 710, 750)
 VALID_FIELD_COUNTS = (6, 7, 8, 9, 10, 11)
 
 
+class NumericalAssemblyError(ValueError):
+    """Recoverable numerical failure during timestep assembly."""
+
+
+class StateGeometryError(NumericalAssemblyError):
+    """Invalid magnetic-flux or nested-surface geometry for a candidate state."""
+
+
 def is_jax_value(value) -> bool:
     """Return True for a JAX array or tracer."""
     return isinstance(value, (jax.Array, jax.core.Tracer))

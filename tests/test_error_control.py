@@ -151,19 +151,45 @@ def test_thermal_floor_and_between_plane_device_guard():
         jnp.asarray(v_round), state.vertex, state.size, 8, state.layout, control=tight
     )
 
+    # Multi-element meshes (e.g. 2 and 16 elements) with distinct vertex
+    # magnitudes must broadcast the Bernstein margin cleanly without shape errors.
+    full = load_restart(DATA / "tear710_initial.h5")
+    for n_elem in (2, 16):
+        verts = full.vertex[:n_elem]
+        sizes = full.size[:n_elem]
+        scaled = full.values.copy()
+        scaled[:, 0, 0, -2:] = np.linspace(1.0, 2.0, len(scaled))[:, None]
+        scaled[:, 1:, 0, -1] = 0.05
+        assert _is_positive_device(
+            jnp.asarray(scaled),
+            verts,
+            sizes,
+            full.n_plane,
+            full.layout,
+            control=AdaptiveTime(temperature_floor=0.5, bernstein=True),
+        )
+        assert not _is_positive_device(
+            jnp.asarray(scaled),
+            verts,
+            sizes,
+            full.n_plane,
+            full.layout,
+            control=AdaptiveTime(temperature_floor=1.5, bernstein=True),
+        )
+
 
 def test_adaptive_retries_midpoint_assembly_error(monkeypatch):
     import jorex.stepping.timestep as ts
+    from jorex.core.layout import StateGeometryError
 
     state = load_restart(DATA / "kink_begin.h5")
     real_advance = ts.advance
-    calls = []
 
+    # Host assembly (device_assembly=False) recovers when a trial midpoint fails
+    # magnetic-surface / flux geometry validation.
     def flaky_advance(cur, *args, tstep=None, **kwargs):
-        calls.append((cur.index_now, tstep))
-        # Simulate a numerical assembly failure on the second half-step of the first proposal.
         if cur.index_now > state.index_now and tstep == 10.0:
-            raise ts._NumericalAssemblyError("Expected the magnetic axis below the boundary flux")
+            raise StateGeometryError("Could not find nested bootstrap surfaces")
         return real_advance(cur, *args, tstep=tstep, **kwargs)
 
     monkeypatch.setattr(ts, "advance", flaky_advance)
@@ -172,9 +198,30 @@ def test_adaptive_retries_midpoint_assembly_error(monkeypatch):
         tstep=20.0,
         physics=FullMHD(),
         batch_size=8,
+        device_assembly=False,
         control=AdaptiveTime(error_rtol=0, error_atol=1, max_retries=2),
     )
     assert attempts == 2 and updated.tstep == 10.0 and info.local_error_ratio is not None
+
+    # Invalid geometry on the initial state itself must fail immediately without
+    # wasting retries.
+    initial_calls = 0
+
+    def bad_initial(cur, *args, tstep=None, **kwargs):
+        nonlocal initial_calls
+        initial_calls += 1
+        raise StateGeometryError("Expected the magnetic axis below the boundary flux")
+
+    monkeypatch.setattr(ts, "advance", bad_initial)
+    with pytest.raises(StateGeometryError, match="magnetic axis"):
+        advance_adaptive(
+            state,
+            tstep=20.0,
+            physics=FullMHD(),
+            batch_size=8,
+            control=AdaptiveTime(max_retries=3),
+        )
+    assert initial_calls == 1
 
 
 def test_cli_equilibrium_only_floors_and_error_guards(tmp_path, monkeypatch, capsys):

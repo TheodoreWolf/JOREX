@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .elements import cubic_basis, gauss4
+from .layout import StateGeometryError
 from .restart import Restart
 
 
@@ -373,5 +374,5 @@ def _profile_geometry(state):
         raise ValueError("Expected at least one marked exterior boundary edge")
     axis_val, bound_val = float(axis), float(boundary)
     if not np.isfinite(axis_val) or not axis_val < bound_val:
-        raise ValueError("Could not locate a magnetic axis below the boundary flux")
+        raise StateGeometryError("Could not locate a magnetic axis below the boundary flux")
     return axis_val, bound_val, saddles

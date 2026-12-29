@@ -95,6 +95,15 @@ def _finite(x):
     return np.isfinite(x).all()
 
 
+def _safe_norm(x, axis=None):
+    """Scale-safe Euclidean norm that avoids intermediate underflow and overflow."""
+    peak = jnp.max(jnp.abs(x), axis=axis, keepdims=True)
+    positive = jnp.isfinite(peak) & (peak > 0)
+    norm = jnp.linalg.norm(x / jnp.where(positive, peak, 1.0), axis=axis)
+    peak_s = jnp.reshape(peak, norm.shape)
+    return jnp.where(jnp.isfinite(peak_s), jnp.where(peak_s > 0, peak_s * norm, 0.0), peak_s)
+
+
 def _validate_matrix(matrix):
     harmonic_counts(matrix.blocksize[0])
     counts = np.diff(matrix.indptr)
@@ -202,12 +211,12 @@ def _krylov_mv(
         # Terms that cancel leave roundoff of this size in the residual itself.
         noise = jnp.finfo(rhs.dtype).eps * terms
         parts, loads, noise = (
-            jnp.linalg.norm((v / peaks).reshape(-1, n_tor), axis=0) for v in (residual, rhs, noise)
+            _safe_norm((v / peaks).reshape(-1, n_tor), axis=0) for v in (residual, rhs, noise)
         )
-        total = jnp.linalg.norm(loads)
+        total = _safe_norm(loads)
         total = jnp.where(total > 0, total, 1.0)
-        relative = jnp.linalg.norm(parts) / total
-        total_noise = jnp.linalg.norm(noise) / total
+        relative = _safe_norm(parts) / total
+        total_noise = _safe_norm(noise) / total
         balanced = jnp.all(parts <= _SLACK * limit * loads + noise)
         confirmable = (relative <= limit + _SLACK * total_noise) & jnp.all(
             parts <= _SLACK * limit * loads + _SLACK * noise
@@ -219,7 +228,7 @@ def _krylov_mv(
         # residual correction in the original equations.
         x = precondition(factors, rhs)
         residual, verified, _, _, _ = inspect(x)
-        initial, error = jnp.linalg.norm(rhs), jnp.linalg.norm(residual)
+        initial, error = _safe_norm(rhs), _safe_norm(residual)
         finite = jnp.isfinite(error) & jnp.all(jnp.isfinite(x))
         converged = error <= jnp.maximum(atol, rtol * initial)
         status = jnp.where(finite, jnp.where(converged, 0, 5), 4).astype(jnp.int32)
@@ -241,6 +250,10 @@ def _krylov_mv(
             atol=atol,
             flexible=krylov == "fgmres",
         )
+
+    rhs_peak = jnp.max(jnp.abs(rhs))
+    _, rhs_shift = jnp.frexp(jnp.where(rhs_peak > 0, rhs_peak, 1.0))
+    rhs_shift = jnp.where(rhs_peak > 0, rhs_shift, jnp.int32(0))
 
     def attempt(state):
         n, _, load, shift, best = state
@@ -267,8 +280,8 @@ def _krylov_mv(
             # Large terms can also cancel in the rows of a well converged solve.
             # Accept only when the original residual stays within the roundoff
             # allowance and the recomputed preconditioned norm confirms it.
-            drift = jnp.minimum(_SLACK * rtol, 0.99) * jnp.minimum(initial, jnp.linalg.norm(b))
-            return jnp.linalg.norm(precondition(factors, residual)) <= jnp.maximum(atol, drift)
+            drift = jnp.minimum(_SLACK * rtol, 0.99) * jnp.minimum(initial, _safe_norm(b))
+            return _safe_norm(precondition(factors, residual)) <= jnp.maximum(atol, drift)
 
         confirmed = _if_needed(
             first & usable & ~accepted & confirmable & (noise <= _SLACK * limit),
@@ -290,9 +303,11 @@ def _krylov_mv(
         )
         again = usable & better & ~ok & jnp.isfinite(relative)
         again &= n < _CORRECTION_PASSES
-        # Keep tiny corrections clear of the absolute tolerance. A finished
-        # member of a batch gets a zero load, so it adds no iterations.
-        _, shift = jnp.frexp(jnp.max(jnp.abs(residual)))
+        # Keep tiny corrections clear of the absolute tolerance while preserving
+        # the matrix/RHS scale. A finished batch member gets zero load.
+        res_peak = jnp.max(jnp.abs(residual))
+        _, res_shift = jnp.frexp(jnp.where(res_peak > 0, res_peak, 1.0))
+        shift = jnp.where(res_peak > 0, res_shift - rhs_shift, jnp.int32(0))
         return n + 1, again, jnp.where(again, jnp.ldexp(residual, -shift), 0.0), shift, best
 
     zero = jnp.zeros((), rhs.dtype)

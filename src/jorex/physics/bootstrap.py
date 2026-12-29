@@ -11,6 +11,7 @@ import numpy as np
 
 from ..core.elements import cubic_basis, gauss4
 from ..core.flux import _flux_locations, flux_search
+from ..core.layout import StateGeometryError
 from .transport import corr_neg_temp
 
 
@@ -374,7 +375,7 @@ def bootstrap_surfaces(state, *, f0, options=Bootstrap()):
         None if not state.full_mhd else state.fprof_eq[state.vertex] * state.size,
     )
     if not bool(_jit_bootstrap_valid(table)):
-        raise ValueError("Could not find nested bootstrap surfaces")
+        raise StateGeometryError("Could not find nested bootstrap surfaces")
     return table
 
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import bsr_matrix
 
+from ..core.layout import NumericalAssemblyError
 from ..core.restart import Restart
 from ..physics.sheath import _NODAL_PENALTY, _target_plan, _target_system, _Targets
 
@@ -202,7 +203,7 @@ def assemble(
     for start, stop, matrix, vector in _batches(batches, layout, np.asarray):
         count = stop - start
         if not np.isfinite(matrix).all() or not np.isfinite(vector).all():
-            raise ValueError(f"Non-finite element contribution in batch at {start}")
+            raise NumericalAssemblyError(f"Non-finite element contribution in batch at {start}")
 
         # Unbuffered addition retains repeated indices and JOREK's serial
         # element order, including the two coincident vertices on the axis.
@@ -222,7 +223,7 @@ def assemble(
         edge, load, nodal = _target_terms(state, targets, sheath_physics)
         edge, load = np.asarray(edge), np.asarray(load)
         if not np.isfinite(edge).all() or not np.isfinite(load).all():
-            raise ValueError("Non-finite sheath contribution")
+            raise NumericalAssemblyError("Non-finite sheath contribution")
         start = 4 * state.n_tor
         # Match the conflict-free endpoint order of the device scatter.
         for end in (slice(0, 2), slice(2, 4)):
@@ -241,7 +242,7 @@ def assemble(
     if nodal is not None:
         coefficients, load = np.asarray(nodal.coefficients), np.asarray(nodal.load)
         if not np.isfinite(coefficients).all() or not np.isfinite(load).all():
-            raise ValueError("Non-finite nodal Mach-one contribution")
+            raise NumericalAssemblyError("Non-finite nodal Mach-one contribution")
         blocks[nodal.slots, nodal.velocity, nodal.col_fields] = coefficients
         rhs[nodal.rows, nodal.velocity] = load
         if scale_nodal:

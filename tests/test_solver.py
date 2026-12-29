@@ -688,17 +688,29 @@ def test_weighted_identity_rejects_false_confirmation():
     # Legal imbalanced family weights make ||M^-1 r|| tiny after one GMRES step
     # while leaving an O(1) residual in the original equations.
     groups = ModeFamilies(((0,), (1, 2)), weights=(2.0, 1.0e-10))
-    matrix = bsr_matrix(np.eye(18), blocksize=(18, 18))
-    b = np.ones(18)
-    result = solve(matrix, b, 1, mode_families=groups, rtol=1.0e-8)
-    assert len(result.correction_iterations) >= 1
-    assert _equation_error(matrix, b, result.increment) < 1.0e-12
-    np.testing.assert_allclose(result.increment, b, rtol=1.0e-12)
+    for scale, rhs_scale in ((1.0, 1.0), (1.0e180, 1.0e180)):
+        matrix = bsr_matrix(scale * np.eye(18), blocksize=(18, 18))
+        b = np.full(18, rhs_scale)
+        result = solve(matrix, b, 1, mode_families=groups, rtol=1.0e-8)
+        assert len(result.correction_iterations) >= 1
+        np.testing.assert_allclose(result.increment, b / scale, rtol=1.0e-12)
 
-    # With four distinct scales in the heavily damped family, max_iter=1 cannot
-    # reach the original equations within two correction passes and must fail.
-    diag = np.ones(18)
-    diag[1::3] = np.geomspace(1.0, 1.0e3, 6)
-    hard = bsr_matrix(np.diag(diag), blocksize=(18, 18))
-    with pytest.raises(LinearSolveError, match="breakdown|did not converge"):
-        solve(hard, b, 1, mode_families=groups, restart=1, max_iter=1, rtol=1.0e-8)
+    # At extreme scaling where b = M^-1 rhs underflows or falls below atol,
+    # scale-safe norms must still see the O(1) original-equation error and reject
+    # the unconverged iterate instead of reporting verified_residual == 0.
+    for scale, rhs_scale in ((1.0e180, 1.0), (1.0, 1.0e-180)):
+        matrix = bsr_matrix(scale * np.eye(18), blocksize=(18, 18))
+        b = np.full(18, rhs_scale)
+        with pytest.raises(LinearSolveError, match="original equations hold only to 1"):
+            solve(matrix, b, 1, mode_families=groups, rtol=1.0e-8)
+
+    # Four strongly separated families on a seven-harmonic identity exhaust the
+    # two correction passes and must fail with breakdown (status 2).
+    four = ModeFamilies(
+        ((0,), (1, 2), (3, 4), (5, 6)),
+        weights=(2.0, 1.0e-10, 1.0e-20, 1.0e-30),
+    )
+    matrix7 = bsr_matrix(np.eye(42), blocksize=(42, 42))
+    b7 = np.ones(42)
+    with pytest.raises(LinearSolveError, match="after 2 correction passes"):
+        solve(matrix7, b7, 1, mode_families=four, restart=4, max_iter=20, rtol=1.0e-8)

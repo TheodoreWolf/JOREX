@@ -11,6 +11,7 @@ import numpy as np
 from ...core.compensated import determinant, rounded, two_product
 from ...core.flux import flux_search, profile_flux
 from ...core.fourier import Spectrum, validate_spectrum
+from ...core.layout import StateGeometryError
 from ...core.ordered_inputs import _interpolate_device, _sample_planes, interpolate_planes_device
 from ...core.restart import Restart
 from ...physics.bootstrap import _bootstrap_surfaces, _full_delta
@@ -515,7 +516,7 @@ def kink_inputs(
     if not bool(has_outer_val):
         raise ValueError("Expected at least one marked exterior boundary edge")
     if not bool(valid_flux_val):
-        raise ValueError("Expected the magnetic axis below the boundary flux")
+        raise StateGeometryError("Expected the magnetic axis below the boundary flux")
     if not bool(valid_geom_val):
         raise ValueError("Model 710 requires positive R and element Jacobians")
     return jax.device_get(data), float(init_val)

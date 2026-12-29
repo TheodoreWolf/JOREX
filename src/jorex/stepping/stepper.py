@@ -81,7 +81,8 @@ def _is_positive_device(
             eps = jnp.finfo(coeff.dtype).eps
             n_harm = net.shape[-2] // 2
             abs_sum = jnp.abs(p) + jnp.abs(u) + jnp.abs(v) + jnp.abs(w)
-            scale = abs_sum[..., 0, :] + abs_sum[..., 1:, :].sum(axis=-2) + radius + jnp.abs(floors)
+            magnitude = abs_sum[..., 0, :] + abs_sum[..., 1:, :].sum(axis=-2)
+            scale = magnitude[..., None, :] + radius + jnp.abs(floors)
             margin = (6.0 + 2.0 * n_harm) * eps * scale
             return jnp.all(net[..., 0, :] - radius - margin > floors)
     samples = synthesize(jnp.einsum("eihf,qi->eqfh", coeff, h), n_plane, n_period, modes=modes)
