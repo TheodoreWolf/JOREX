@@ -20,6 +20,7 @@ from ..core.fourier import combine, synthesize, validate_spectrum
 from ..core.interpolation import interpolate
 from ..core.layout import FieldLayout
 from ..core.layout import is_jax_value as _is_jax_value
+from ..physics.actuators import ActuatorSources
 from ..physics.bootstrap import Bootstrap, _bootstrap_delta
 from ..physics.charge_exchange import ChargeExchangeFeedback
 from ..physics.cutoffs import TransportCutoffs
@@ -82,6 +83,7 @@ _REDUCED_DYNAMIC_FIELDS = (
     "sheath",
     "runaways",
     "charge_exchange",
+    "actuation",
 )
 _REDUCED_STATIC_FIELDS = (
     "eta_t_dependent",
@@ -238,13 +240,19 @@ class ReducedMHD:
     runaways: RunawayMoments | None = None
     charge_exchange: ChargeExchangeFeedback | None = None
     impurity: Impurity600 | None = None
+    actuation: ActuatorSources | None = None
+
+    @property
+    def projected_fields(self):
+        current = None if self.actuation is None else self.actuation.parallel
+        return self.runaways, self.charge_exchange, current
 
     @property
     def has_projected_fields(self):
-        return self.runaways is not None or self.charge_exchange is not None
+        return any(fields is not None for fields in self.projected_fields)
 
     def check_projected_fields(self, nodes, harmonics):
-        for fields in (self.runaways, self.charge_exchange):
+        for fields in self.projected_fields:
             if fields is not None:
                 fields.check_shape(nodes, harmonics)
 
@@ -400,6 +408,8 @@ class ReducedMHD:
                 raise ValueError("Mach-one targets require an evolving axisymmetric background")
             if self.bootstrap is not None:
                 raise ValueError("Sheath targets are incompatible with nested-surface bootstrap")
+        if self.actuation is not None and not isinstance(self.actuation, ActuatorSources):
+            raise TypeError("Expected ActuatorSources")
         validate_gaussians(self.particle_gaussians, self.heat_gaussians)
         for name in _REDUCED_DYNAMIC_FIELDS:
             if name.endswith("_gaussians") or name in (
@@ -413,6 +423,7 @@ class ReducedMHD:
                 "impurity",
                 "runaways",
                 "charge_exchange",
+                "actuation",
             ):
                 continue
             val = getattr(self, name)
@@ -506,6 +517,8 @@ class Profiles(NamedTuple):
     impurity: ImpurityPoint | None = None
     runaways: _RunawayPoint | None = None
     charge_exchange: ChargeExchangeFeedback | None = None
+    neutral_injection: float = 0.0
+    eccd_increment: float | None = None
 
 
 _ZERO_PROFILES = Profiles()
@@ -709,6 +722,10 @@ def _point_system(change, state, previous, rz, p, profiles):
         - v * p.f0 / radius * dp[u] * jac
         + eta_num * dot_grad(j) * jac
     )
+    if profiles.eccd_increment is not None:
+        # Move the current-increment column to the RHS in the coupled
+        # block iteration. Only the old current multiplies d(eta)/dT.
+        induction -= v * p.eta * p.theta * profiles.eccd_increment / radius * jac
     speed2 = r2 * (dr[u] ** 2 + dz[u] ** 2)
     # The default modular viscosity uses the full cylindrical stress. Its
     # second toroidal trial derivative is assembled separately below.
@@ -809,7 +826,7 @@ def _point_system(change, state, previous, rz, p, profiles):
                 -radius
                 * jac
                 * (
-                    v * reactions.neutral
+                    v * (reactions.neutral - profiles.neutral_injection)
                     + gas.d_neutral_x * vr * dr[rhon]
                     + gas.d_neutral_y * vz * dz[rhon]
                     + gas.d_neutral_p * vp * dp[rhon] / r2
@@ -1617,6 +1634,13 @@ def _reduced_from_quad(
             else None
         ),
     )
+    if physics.actuation is not None:
+        profiles = physics.actuation.apply(profiles, radius, z, n_plane)
+        if physics.actuation.parallel is not None:
+            old, increment = physics.actuation.parallel.sample(
+                vertex, h, n_tor, n_plane, n_period, modes
+            )
+            profiles = profiles._replace(current=profiles.current + old, eccd_increment=increment)
     p, n, k, kn, rp, rk = _plane_system(
         poloidal_basis, rz, weights, state, previous, params, profiles
     )

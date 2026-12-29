@@ -87,7 +87,20 @@ from .solvers.linear import (
 from .solvers.newton import NewtonOptions
 from .solvers.positivity import PositiveBounds, PositivityError, positive_bounds
 from .solvers.radial import ModeFamilies
+from .stepping.actuators import (
+    ECCD,
+    PID,
+    Actuators,
+    ActuatorStep,
+    Gas,
+    Pellet,
+    Valve,
+    Waveform,
+    advance_actuators,
+    prepare_actuators,
+)
 from .stepping.distributed import DistributedStepper, prepare_distributed_stepper
+from .stepping.eccd import CurrentState
 from .stepping.loops import while_loop_bounded, whilei_loop
 from .stepping.neutrals import (
     advance_kinetic_neutrals,
@@ -105,8 +118,12 @@ from .stepping.stepper import (
 from .stepping.timestep import advance, advance_adaptive
 
 __all__ = [
+    "ECCD",
     "GEQDSK",
+    "PID",
     "RMP",
+    "ActuatorStep",
+    "Actuators",
     "AdaptiveTime",
     "BackgroundImpurity",
     "Bootstrap",
@@ -119,6 +136,7 @@ __all__ = [
     "CircularProfile",
     "CoronalRadiation",
     "CubicMesh",
+    "CurrentState",
     "DeviceStepper",
     "Diffusivity",
     "DistributedStepper",
@@ -133,6 +151,7 @@ __all__ = [
     "FluxSurfaces",
     "FullMHD",
     "FullTransport",
+    "Gas",
     "GridSpacing",
     "HeatCutoffs",
     "Impurity600",
@@ -148,6 +167,7 @@ __all__ = [
     "NewtonOptions",
     "NumericalProfile",
     "ParallelFlow",
+    "Pellet",
     "PositiveBounds",
     "PositivityError",
     "ProfileUnits",
@@ -169,7 +189,10 @@ __all__ = [
     "TrajectoryComparison",
     "TransportCutoffs",
     "TwoTemperature",
+    "Valve",
+    "Waveform",
     "advance",
+    "advance_actuators",
     "advance_adaptive",
     "advance_kinetic_neutrals",
     "bootstrap_surfaces",
@@ -196,6 +219,7 @@ __all__ = [
     "plasma_profiles_ids",
     "polar_mesh",
     "positive_bounds",
+    "prepare_actuators",
     "prepare_distributed_stepper",
     "prepare_equilibrium",
     "prepare_stepper",
