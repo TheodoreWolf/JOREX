@@ -302,7 +302,7 @@ def _krylov_mv(
             status=jnp.where(better & ok, jnp.int32(0), best.status),
             corrections=jnp.where(first, unused, best.corrections.at[n - 1].set(iters)),
         )
-        again = usable & better & ~ok & jnp.isfinite(relative)
+        again = usable & better & ~ok & jnp.isfinite(relative) & (noise < 1.0)
         again &= n < _CORRECTION_PASSES
         # Keep tiny corrections clear of the absolute tolerance. The next pass
         # also normalizes M^-1 load so large matrices and tiny loads both work.

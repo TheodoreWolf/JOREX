@@ -255,7 +255,12 @@ def test_adaptive_retries_midpoint_assembly_error(monkeypatch):
         newton=NewtonOptions(max_iterations=3, max_backtracks=3),
         control=AdaptiveTime(max_retries=2),
     )
-    assert tripped and newton_attempts >= 1 and newton_info.newton is not None
+    assert (
+        tripped
+        and newton_attempts == 1
+        and newton_info.newton is not None
+        and newton_info.newton.damping[0] < 1.0
+    )
     assert updated_newton.index_now == tear.index_now + 1
 
 
