@@ -1,4 +1,4 @@
-"""Single- and double-null Solov'ev equilibria on connected cubic flux patches.
+"""Single- and double-null Grad–Shafranov equilibria on connected cubic flux patches.
 
 In coordinates q = (R²-R₀²)/(2 R₀ a), y = (Z-Z₀)/b the poloidal flux is
 
@@ -13,13 +13,17 @@ The axis is at (u,y)=(0,0) and the selected saddles are at (0,±1).
 import warnings
 from dataclasses import dataclass
 
+import jax
 import numpy as np
 
 from ..core.mesh import BoundaryRegion, CellRegion, CubicMesh, _count
 from ..core.ordered_inputs import _basis
+from ..models.model199 import ReducedMHD, _reduced_current_source
 from ..physics.profiles import EquilibriumProfiles, FluxProfile
 from ..solvers.assembly import _fixed_blocks
-from .initialization import Equilibrium, _Elements
+from .initialization import Equilibrium, _check_convergence, _Elements, _factor
+
+_current_source = jax.jit(_reduced_current_source)
 
 
 @dataclass(frozen=True)
@@ -315,6 +319,99 @@ def _profiles(solution, f0):
     return EquilibriumProfiles(f0, constant(1.0), temperature, constant(ff))
 
 
+def _mix_picard(fe, history, psi, correction, relaxation):
+    """Anderson mixing of the last four differences of damped Picard iterates."""
+    # Compare flux corrections at Gauss points. A norm of the coefficients
+    # would mix values and derivatives in differently scaled local frames.
+    change = fe.value @ correction
+    trial = psi - relaxation * correction
+    if len(history) == 5:
+        history.pop(0)
+    history.append((change, trial))
+    if len(history) == 1:
+        return trial
+    differences = np.column_stack([old - change for old, _ in history[:-1]])
+    factors = np.linalg.lstsq(differences, -change, rcond=1e-10)[0]
+    # Differences vanish identically on prescribed boundary degrees.
+    return trial + sum(
+        factor * (old - trial) for factor, (_, old) in zip(factors, history[:-1], strict=True)
+    )
+
+
+def solve_diverted_equilibrium(
+    equilibrium: Equilibrium,
+    profiles: EquilibriumProfiles | None = None,
+    *,
+    tolerance: float = 1.0e-10,
+    max_iterations: int = 200,
+    relaxation: float = 0.5,
+    taper_private: bool = True,
+) -> Equilibrium:
+    """Balance prescribed profiles on an existing single- or double-null grid.
+
+    Keep the initial cubic flux trace on walls, domes and target plates.
+    Each Picard iteration locates the magnetic axis and active separatrix
+    anew. By default the current drive and initial thermodynamic fields use
+    the reduced-MHD private-flux tapers. Set taper_private=False to continue
+    the flux functions unmodified into the private legs.
+    """
+    mesh = equilibrium.mesh
+    if mesh.regions is None:
+        raise ValueError("Expected a diverted mesh with X-point regions")
+    _check_convergence(tolerance, max_iterations, relaxation)
+    if profiles is None:
+        profiles = equilibrium.profiles
+    fe = _Elements(mesh)
+    weight = fe.area / fe.r
+    stiffness = fe.stiffness(weight)
+    solve, free = _factor(stiffness, _fixed_blocks(mesh))
+    # Start at the supplied field so that the critical-point search has
+    # its original topology. Only free coefficients receive corrections.
+    psi = np.empty(fe.n)
+    psi[mesh.index] = equilibrium.psi
+    physics = ReducedMHD(equilibrium=profiles)
+    history = []
+    for i in range(1, max_iterations + 1):
+        nodal = psi[mesh.index]
+        locations, saddles = fe.diverted_locations(nodal)
+        axis, xpoint = float(locations[0]), float(locations[3])
+        if not (np.isfinite(axis) and np.isfinite(xpoint) and axis < xpoint):
+            raise ValueError("Expected a finite magnetic axis below the separatrix flux")
+        flux = fe.value @ psi
+        if taper_private:
+            source = np.asarray(
+                _current_source(fe.r, flux, axis, xpoint, physics, z=fe.z, saddles=saddles)
+            )
+        else:
+            width = xpoint - axis
+            source = profiles.current(fe.r, (flux - axis) / width, width, xp=np)
+        load = fe.value.T @ (weight * source)
+        residual = stiffness @ psi + load
+        scale = np.linalg.norm(load[free])
+        if not (np.isfinite(scale) and scale > 0):
+            raise ValueError("The equilibrium needs a finite, nonzero current drive")
+        error = np.linalg.norm(residual[free]) / scale
+        if error < tolerance:
+            # The reduced current constraint and induction equation both
+            # test j with dR dZ / R, unlike the volume-weighted scalar fields.
+            current = fe.project(source, weight=weight)[mesh.index]
+            return Equilibrium(
+                mesh,
+                profiles,
+                nodal,
+                current,
+                axis,
+                i,
+                float(error),
+                boundary_flux=xpoint,
+                taper_private=taper_private,
+            )
+        psi = _mix_picard(fe, history, psi, solve(residual), relaxation)
+    raise RuntimeError(
+        f"Diverted Grad-Shafranov failed after {max_iterations} iterations, residual {error:.3e}"
+    )
+
+
 def diverted_equilibrium(
     n_flux,
     n_tht,
@@ -336,6 +433,10 @@ def diverted_equilibrium(
     fix_axis_nodes=False,
     f0=10.0,
     profiles=None,
+    solve_balance: bool = False,
+    tolerance: float = 1.0e-10,
+    max_iterations: int = 200,
+    relaxation: float = 0.5,
 ):
     """Construct an analytic lower (1), upper (2) or balanced double null (3).
 
@@ -347,7 +448,8 @@ def diverted_equilibrium(
 
     By default the scalar profiles balance the analytic ψ. Supplying other
     profiles gives a prescribed, generally unbalanced initial condition.
-    The toroidal current is always Δ*ψ of the specified magnetic field.
+    With solve_balance=True, solve the discrete Grad–Shafranov equation
+    for the chosen profiles using the analytic field as boundary data.
     """
     for value, name, minimum in (
         (n_flux, "n_flux", 3),
@@ -377,15 +479,22 @@ def diverted_equilibrium(
     patches = _patches(solution, closed, private, opened, n_tht, n_leg, n_open, 1 + leg_length)
     mesh, psi = _geometry(solution, *patches, fix_axis_nodes)
     _check_null_sectors(mesh)
-    fe = _Elements(mesh)
     ff, minus_dp = solution.source()
     r, rs, rt, rst = mesh.x[..., 0].T
     current = minus_dp * np.column_stack((r**2, 2 * r * rs, 2 * r * rt, 2 * (rs * rt + r * rst)))
     current[:, 0] += ff
     if profiles is None:
         profiles = _profiles(solution, f0)
+    if solve_balance:
+        return solve_diverted_equilibrium(
+            Equilibrium(mesh, profiles, psi, current, -flux_width, 0, np.nan),
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            relaxation=relaxation,
+        )
     # Report the discretization residual of the sampled polynomial, as
     # distinct from convergence of an iterative equilibrium calculation.
+    fe = _Elements(mesh)
     global_psi = np.empty(fe.n)
     global_psi[mesh.index] = psi
     weight = fe.area / fe.r

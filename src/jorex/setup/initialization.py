@@ -6,7 +6,7 @@ units and signs, with the magnetic axis at a minimum of poloidal flux.
 """
 
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 
 import jax
@@ -16,7 +16,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import splu
 
 from ..core.elements import gauss4
-from ..core.flux import _axis_location
+from ..core.flux import _axis_location, _diverted_locations, flux_search
 from ..core.fourier import resolve_spectrum
 from ..core.layout import SUPPORTED_MODELS, FieldLayout
 from ..core.mesh import (
@@ -34,6 +34,7 @@ from ..core.restart import Restart
 from ..models.reference.kink import _table
 from ..physics.profiles import EquilibriumProfiles
 from ..physics.rmp import boundary_nodes
+from ..physics.transport import vertical_taper
 from ..solvers.assembly import _fixed_blocks
 from .device_equilibrium import build_solver
 from .eqdsk import GEQDSK, read_eqdsk
@@ -41,6 +42,7 @@ from .namelist import _array, _group, _integer, _logical, _real, _spectrum, load
 from .poloidal import polar_flux_table, wall_coefficients
 
 _locate_axis = jax.jit(_axis_location)
+_locate_diverted = jax.jit(partial(_diverted_locations, include_saddles=True))
 
 
 def _weighted(a, weight, b):
@@ -76,7 +78,7 @@ class _Elements:
         # Several angular sectors meet at a single axis value on polar
         # meshes. Its distinct radial derivatives can admit nearby extrema.
         self.collapsed = np.count_nonzero(mesh.index[:, 0] == mesh.index[0, 0]) >= 4
-        if self.collapsed:
+        if self.collapsed or mesh.regions is not None:
             self.rz = mesh.x[mesh.vertex] * mesh.size[..., None]
         self.nodes = mesh.index[mesh.vertex].reshape(-1, 16)
         self.n = int(mesh.index.max()) + 1
@@ -87,6 +89,7 @@ class _Elements:
         rt, zt = np.moveaxis(ht @ x, -1, 0)
         det = rs * zt - rt * zs
         self.r = (h @ x[..., 0, None]).ravel()
+        self.z = (h @ x[..., 1, None]).ravel()
         if not (np.all(det > 0) and np.all(self.r > 0)):
             raise ValueError("Expected positive Jacobian and major radius at every Gauss point")
         w = np.asarray(gauss4()[1])
@@ -106,8 +109,17 @@ class _Elements:
     def stiffness(self, weight):
         return _weighted(self.dr, weight, self.dr) + _weighted(self.dz, weight, self.dz)
 
-    def project(self, field):
-        weight = self.r * self.area
+    @cached_property
+    def _diverted_search(self):
+        return jnp.asarray(self.rz), jnp.asarray(flux_search(self.mesh))
+
+    def diverted_locations(self, nodal):
+        psi = nodal[self.mesh.vertex] * self.mesh.size
+        return _locate_diverted(psi, *self._diverted_search)
+
+    def project(self, field, *, weight=None):
+        if weight is None:
+            weight = self.r * self.area
         solve, _ = _factor(_weighted(self.value, weight, self.value))
         # Project deviations from a constant. A large constant background
         # (notably F0) otherwise pollutes small mixed derivatives through
@@ -170,6 +182,7 @@ class Equilibrium:
     iterations: int
     relative_residual: float
     boundary_flux: float = 0.0
+    taper_private: bool = False
 
     @property
     def width(self):
@@ -211,6 +224,10 @@ def _check_iteration(mesh, method, tolerance, max_iterations, relaxation):
         raise ValueError("This solver requires an isoflux wall. Use diverted_equilibrium")
     if method not in ("picard", "newton"):
         raise ValueError("Expected picard or newton equilibrium method")
+    _check_convergence(tolerance, max_iterations, relaxation)
+
+
+def _check_convergence(tolerance, max_iterations, relaxation):
     if not 0 < tolerance < 1 or not 0 < relaxation <= 1:
         raise ValueError("Expected a positive tolerance below one and relaxation in (0,1]")
     if (
@@ -355,7 +372,22 @@ def _nodal_current(mesh, profiles, psi, axis, boundary=0.0):
     return result
 
 
-def _profile_field(equilibrium, profile):
+@jax.jit
+def _taper_field(field, edge, z, saddles, width):
+    """Apply the height taper to cubic data, including both mixed cross terms."""
+
+    def taper(value, height):
+        return edge + (value - edge) * vertical_taper(height, saddles, width)
+
+    def along_s(values, ds):
+        return jax.jvp(taper, values, ds)
+
+    values, ds, dt, dst = zip(field.T, z.T, strict=True)
+    (value, s), (t, st) = jax.jvp(along_s, (values, ds), (dt, dst))
+    return jnp.column_stack((value, s, t, st))
+
+
+def _profile_field(equilibrium, profile, saddles=None, taper_width=0.05):
     psi = equilibrium.psi
     width = equilibrium.width
     s = (psi[:, 0] - equilibrium.axis_flux) / width
@@ -363,6 +395,9 @@ def _profile_field(equilibrium, profile):
     result = slope[:, None] * psi
     result[:, 0] = value
     result[:, 3] += curvature * psi[:, 1] * psi[:, 2]
+    if saddles is not None:
+        z = equilibrium.mesh.x[..., 1]
+        return np.asarray(_taper_field(result, profile.edge, z, saddles, taper_width))
     return result
 
 
@@ -490,14 +525,21 @@ def initial_state(
         slots[name] = a
     mesh = equilibrium.mesh
     fe = _Elements(mesh)
+    saddles = None
+    if equilibrium.taper_private:
+        _, saddles = fe.diverted_locations(equilibrium.psi)
     values = np.zeros((len(mesh.x), n_tor, 4, layout.n_fields))
     values[:, 0, :, 0] = equilibrium.psi
     if electron is not None:
-        values[:, 0, :, layout.te] = _profile_field(equilibrium, electron)
+        values[:, 0, :, layout.te] = _profile_field(equilibrium, electron, saddles)
     if layout.vpar is not None and equilibrium.profiles.rotation is not None:
         values[:, 0, :, layout.vpar] = _rotation_field(equilibrium, normalized_velocity_profile)
-    values[:, 0, :, layout.rho] = _profile_field(equilibrium, equilibrium.profiles.density)
-    values[:, 0, :, layout.ti] = _profile_field(equilibrium, equilibrium.profiles.temperature)
+    values[:, 0, :, layout.rho] = _profile_field(
+        equilibrium, equilibrium.profiles.density, saddles, taper_width=0.1
+    )
+    values[:, 0, :, layout.ti] = _profile_field(
+        equilibrium, equilibrium.profiles.temperature, saddles
+    )
     if equilibrium.profiles.neutral_density is not None:
         if layout.rhon is None:
             raise ValueError("A neutral density profile requires a fluid neutral field")
