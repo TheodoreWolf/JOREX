@@ -1220,7 +1220,7 @@ class DeviceStepper:
                 stale = stats
             else:
                 v, d, w, candidate, info = self._solve_step(*args, cache, iter_precon)
-                stale = stats | ((i == 0) & ~info["refreshed"] & (info["status"] != 0))
+                stale = stats | (~info["refreshed"] & (info["status"] != 0))
             ok = (length > 0) & jnp.isfinite(length) & (start + length > start) & admissible(v, d)
             ratio = jnp.float64(0.0)
             if control.error_rtol is not None:

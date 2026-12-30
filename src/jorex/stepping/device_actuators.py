@@ -55,11 +55,44 @@ class DeviceActuatorContext:
     mass_ratio: float = 1.0
     # Optional log10(Te) grid and electrons per unit impurity mass density.
     impurity_charge: tuple[jax.Array, jax.Array] | None = None
+    search_k: int = field(default=12, metadata={"static": True})
 
     @property
     def elem_centers(self) -> jax.Array:
         """Physical (R, Z) coordinates of element midpoints (s=0.5, t=0.5)."""
         return self.elem_probes[:, 4]
+
+
+def _max_box_overlap(bounds: np.ndarray, tol: float = 2e-6) -> int:
+    """Exact maximum number of padded element bounding boxes containing any point."""
+    lo = bounds[0] - tol
+    hi = bounds[1] + tol
+    n = len(lo)
+    if n == 0:
+        return 0
+    events = [(float(lo[i, 0]), 0, i) for i in range(n)] + [
+        (float(hi[i, 0]), 1, i) for i in range(n)
+    ]
+    events.sort()
+    active: set[int] = set()
+    best = 0
+    grew = False
+    for _, kind, idx in events:
+        if kind == 0:
+            active.add(idx)
+            grew = True
+        else:
+            if grew and len(active) > best:
+                ids = np.fromiter(active, dtype=np.intp, count=len(active))
+                y0 = np.sort(lo[ids, 1])
+                y1 = np.sort(hi[ids, 1])
+                depth = int(
+                    np.max(np.arange(1, len(ids) + 1) - np.searchsorted(y1, y0, side="left"))
+                )
+                best = max(best, depth)
+            grew = False
+            active.remove(idx)
+    return best
 
 
 def prepare_device_actuators(
@@ -140,12 +173,13 @@ def prepare_device_actuators(
         species=species,
         mass_ratio=float(mass_ratio),
         impurity_charge=charge,
+        search_k=max(1, _max_box_overlap(bounds)),
     )
 
 
 def _locate(ctx, point):
     """Invert the cubic geometry at one point, trying nearby cells in parallel."""
-    k = min(12, len(ctx.elem_probes))
+    k = min(ctx.search_k, len(ctx.elem_probes))
     # Rank bounding-box hits by closest 3x3 interior probe so elongated wedges
     # meeting at a collapsed polar axis always place the containing sector first.
     probe_dist2 = jnp.sum((ctx.elem_probes - point[None, None, :]) ** 2, axis=-1)
@@ -365,9 +399,7 @@ def _resolve_species_and_ratio(ctx, species, mass_ratio):
         resolved_ratio = ctx.mass_ratio
     else:
         resolved_ratio = (
-            1.0
-            if resolved_species == "D2"
-            else float(mass_factors(resolved_species, ctx.central_mass)[1])
+            1.0 if resolved_species == "D2" else mass_factors(resolved_species, ctx.central_mass)[1]
         )
     return resolved_species, resolved_ratio
 

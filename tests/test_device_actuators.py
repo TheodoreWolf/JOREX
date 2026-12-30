@@ -453,16 +453,78 @@ def test_axisymmetric_and_toroidal_loads(circular):
     np.testing.assert_allclose(valid_p3.toroidal.mean(axis=1), 1.0, rtol=5e-14)
 
 
+def test_jitted_closed_over_buffer_and_traced_species_override(circular):
+    state, _, ctx = circular
+    buf = PelletBuffer.from_pellets([SHARD])
+    # Closing over a concrete pure-D2 PelletBuffer inside jax.jit must not raise
+    # TracerBoolConversionError for any SPI model.
+    for model in (1, 2, 3):
+        _, _, atoms_closed = jax.jit(lambda v, m=model: step_pellets(ctx, v, buf, DT, model=m))(
+            state.values
+        )
+        _, _, atoms_arg = _step(ctx, state.values, buf, DT, model=model)
+        np.testing.assert_allclose(atoms_closed, atoms_arg, rtol=1e-14)
+    # A closed-over concrete D2 buffer with a nonzero impurity fraction still raises.
+    bad_buf = buf._replace(fraction=jnp.array([0.3]))
+    with pytest.raises(ValueError, match="Unsupported shard mixture"):
+        jax.jit(lambda v: step_pellets(ctx, v, bad_buf, DT, model=3))(state.values)
+    # Explicit species override must work when ctx itself is a traced jit argument.
+    ne_buf = buf._replace(fraction=jnp.array([0.3]))
+    pos = jnp.array([SHARD.position])
+    for sp, frac in (("Ne", 0.3), ("Ar", 1.0)):
+        override_buf = ne_buf._replace(fraction=jnp.array([frac]))
+        _, c_pellet, a_pellet = jax.jit(
+            lambda c, v, b, s=sp: step_pellets(c, v, b, DT, model=3, species=s)
+        )(ctx, state.values, override_buf)
+        ratio = mass_factors(sp, ctx.central_mass)[1]
+        _, c_ref, a_ref = _step(
+            ctx, state.values, override_buf, DT, model=3, species=sp, mass_ratio=ratio
+        )
+        np.testing.assert_allclose(a_pellet, a_ref, rtol=1e-14)
+        np.testing.assert_allclose(c_pellet.impurity, c_ref.impurity, rtol=1e-14)
+        g_override = jax.jit(
+            lambda c, s=sp: gas_clouds(
+                c,
+                pos,
+                jnp.array([0.2]),
+                jnp.array([1.0]),
+                jnp.array([1e22]),
+                DT,
+                fractions=jnp.array([1.0]),
+                species=s,
+            )
+        )(ctx)
+        g_ref = gas_clouds(
+            ctx,
+            pos,
+            jnp.array([0.2]),
+            jnp.array([1.0]),
+            jnp.array([1e22]),
+            DT,
+            fractions=jnp.array([1.0]),
+            species=sp,
+            mass_ratio=ratio,
+        )
+        np.testing.assert_allclose(g_override.impurity, g_ref.impurity, rtol=1e-14)
+
+
 def test_near_axis_diverted_lookup_hits_collapsed_polar_cells():
-    eq = diverted_equilibrium(6, 16, 2, 2, 4, xcase=3)
-    state = initial_state(eq, model=303, tstep=1e-4, n_tor=1, n_plane=1, seeds={})
-    ctx = prepare_device_actuators(state)
     rng = np.random.default_rng(42)
-    angles = rng.uniform(0.0, 2 * np.pi, 64)
-    radii = rng.uniform(1e-5, 1e-3, 64)
-    pts = np.column_stack((10.0 + radii * np.cos(angles), radii * np.sin(angles), np.zeros(64)))
-    _, _, inside = jax.jit(sample_plasma_device)(ctx, jnp.asarray(state.values), jnp.asarray(pts))
-    assert np.all(np.asarray(inside))
+    for grid, xcase, min_k in [((6, 16, 2, 2, 4), 3, 16), ((12, 64, 2, 2, 6), 1, 64)]:
+        eq = diverted_equilibrium(*grid, xcase=xcase)
+        state = initial_state(eq, model=303, tstep=1e-4, n_tor=1, n_plane=1, seeds={})
+        ctx = prepare_device_actuators(state)
+        assert ctx.search_k >= min_k
+        r_axis, z_axis = state.x[0, 0]
+        angles = rng.uniform(0.0, 2 * np.pi, 128)
+        radii = np.concatenate((np.zeros(4), np.full(62, 1e-4), np.full(62, 1e-3)))
+        pts = np.column_stack(
+            (r_axis + radii * np.cos(angles), z_axis + radii * np.sin(angles), np.zeros(128))
+        )
+        _, _, inside = jax.jit(sample_plasma_device)(
+            ctx, jnp.asarray(state.values), jnp.asarray(pts)
+        )
+        assert np.all(np.asarray(inside))
 
 
 def test_normalization_validation(circular):

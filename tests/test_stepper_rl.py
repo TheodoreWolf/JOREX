@@ -14,7 +14,7 @@ from jorex.models.model710 import FullMHD
 from jorex.solvers.linear import SolverSession
 from jorex.solvers.newton import NewtonOptions
 from jorex.solvers.radial import ModeFamilies
-from jorex.stepping.stepper import FactorCache, prepare_stepper
+from jorex.stepping.stepper import AdaptiveTime, FactorCache, prepare_stepper
 from jorex.stepping.timestep import advance
 
 DATA = Path(__file__).parent / "data"
@@ -285,6 +285,50 @@ def test_adaptive_cache_rollback_backoff_and_derivatives(reduced, warm):
     plus = _temperature(adaptive(2 * DT + eps, *warm, cooling)[0])
     minus = _temperature(adaptive(2 * DT - eps, *warm, cooling)[0])
     np.testing.assert_allclose(grad, (plus - minus) / (2 * eps), rtol=1e-5)
+
+
+def test_adaptive_backoff_to_stale_factors_invalidates_cache(reduced, warm):
+    _, stepper, _ = reduced
+    v, d, h, cache = warm
+    stiff = replace(
+        stepper.physics,
+        eta=stepper.physics.eta * 300.0,
+        zk_perp=stepper.physics.zk_perp * 300.0,
+        visco=stepper.physics.visco * 300.0,
+    )
+    limited = replace(stepper, max_iter=100)
+
+    @jax.jit
+    def adaptive(c):
+        return limited.adaptive_step(
+            v,
+            d,
+            8 * DT,
+            physics=stiff,
+            history=h,
+            factor_cache=c,
+            control=AdaptiveTime(
+                max_retries=1,
+                backoff=0.125,
+                error_rtol=2.9,
+                error_atol=2.9e-7,
+                require_positive=False,
+            ),
+            return_factor_cache=True,
+            return_info=True,
+        )
+
+    # Trial 0 (8*DT) refreshes and is rejected by error control; trial 1 backs
+    # off to DT == cache.last_dt, reuses stale factors and fails with status != 0.
+    _, _, used, attempts, ok, invalidated, info = adaptive(cache)
+    assert not ok and attempts == 2 and used == 0
+    assert info["status"] != 0 and not info["refreshed"]
+    assert not invalidated.has_factors
+    # Repeating the exact same call now refreshes on trial 1 and succeeds.
+    nv, nd, used2, attempts2, ok2, recovered, info2 = adaptive(invalidated)
+    assert ok2 and attempts2 == 2 and used2 == DT
+    assert info2["status"] == 0 and info2["refreshed"] and recovered.has_factors
+    assert np.isfinite(nv).all() and np.isfinite(nd).all()
 
 
 def test_newton_step_info_and_predictor_cache(reduced):

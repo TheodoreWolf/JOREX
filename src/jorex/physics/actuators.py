@@ -57,7 +57,7 @@ def spi_rate(radius, density, te_ev, *, model=1, species="D2", fraction=0.0, fie
         species == "D2"
         and isinstance(fraction, jax.Array)
         and not isinstance(fraction, jax.core.Tracer)
-        and bool(jnp.any(fraction != 0))
+        and bool(np.any(np.asarray(fraction) != 0))
     ):
         raise ValueError("Unsupported shard mixture for this ablation law")
     device = any(map(is_jax_value, (radius, density, te_ev, fraction, field)))
