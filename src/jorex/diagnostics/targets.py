@@ -1,19 +1,24 @@
 """Outward boundary traces and divertor heat loads on cubic reduced-MHD meshes."""
 
 from dataclasses import dataclass, fields
+from typing import NamedTuple
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
+from ..core.compensated import determinant, rounded
 from ..core.elements import gauss4
 from ..core.flux import fixed_boundary_fluxes, limiter_edges
+from ..core.fourier import validate_spectrum
 from ..core.mesh import BoundaryRegion
-from ..core.ordered_inputs import _basis
 from ..core.sampling import _angles
 from ..physics.two_temperature import _AMU, _MU_ZERO
+from .synthetic import _point_fields, _point_geometry
 
 
 def _units(state, physics, central_density, central_mass):
-    if physics.layout != state.layout:
+    if physics is None or physics.layout != state.layout:
         raise ValueError("Supply matching MHD physics")
     settings = physics.two_temperature or physics.modular
     if central_density is None:
@@ -43,8 +48,20 @@ class _Trace:
         )
 
 
-def _trace(state, cell, side, u, phi):
+def _trace_geometry(state, cell, side, u, phi):
     """u increases counterclockwise around a positive element. dl is ds/du."""
+    s = np.choose(side, (u, 1.0, 1 - u, 0.0))
+    t = np.choose(side, (0.0, u, 1.0, 1 - u))
+    nodes, basis, rz, ds, dt, jac = _point_geometry(state, cell, s, t)
+    if np.any(jac <= 0) or np.any(rz[:, 0] <= 0):
+        raise ValueError("Invalid boundary Jacobian or radius")
+    tangent = np.where((side % 2)[:, None] == 0, ds, dt) * np.where(side < 2, 1.0, -1.0)[:, None]
+    dl = np.linalg.norm(tangent, axis=1)
+    normal = np.column_stack((tangent[:, 1], -tangent[:, 0])) / dl[:, None]
+    return nodes, basis, rz, (*ds.T, *dt.T, jac), normal, dl, _angles(phi, state)[0]
+
+
+def _trace(state, cell, side, u, phi):
     # Bound temporary storage when gathering many harmonics at every plane.
     chunk = max(1, 65536 // state.n_tor)
     if len(cell) > chunk:
@@ -67,20 +84,8 @@ def _trace(state, cell, side, u, phi):
                 for f in fields(_Trace)
             )
         )
-    s = np.choose(side, (u, 1.0, 1 - u, 0.0))
-    t = np.choose(side, (0.0, u, 1.0, 1 - u))
-    basis = _basis(s, t)[:3] * state.size[cell].reshape(1, len(cell), 16)
-    nodes = state.vertex[cell]
-    rz, ds, dt = np.einsum("dqi,qij->dqj", basis, state.x[nodes].reshape(len(cell), 16, 2))
-    rs, zs = ds.T
-    rt, zt = dt.T
-    jac = rs * zt - rt * zs
-    if np.any(jac <= 0) or np.any(rz[:, 0] <= 0):
-        raise ValueError("Invalid boundary Jacobian or radius")
-    tangent = np.where((side % 2)[:, None] == 0, ds, dt) * np.where(side < 2, 1.0, -1.0)[:, None]
-    dl = np.linalg.norm(tangent, axis=1)
-    normal = np.column_stack((tangent[:, 1], -tangent[:, 0])) / dl[:, None]
-    hz = _angles(phi, state)[0]
+    nodes, basis, rz, metric, normal, dl, hz = _trace_geometry(state, cell, side, u, phi)
+    rs, zs, rt, zt, jac = metric
     coeff = np.einsum("qvhif,qh->qvif", state.values[nodes], hz)
     v, fs, ft = np.einsum("dqi,qif->dfq", basis, coeff.reshape(len(cell), 16, len(state.fields)))
     delta = np.einsum("qvi,qvhi,qh->q", basis[0].reshape(-1, 4, 4), state.deltas[nodes, ..., 0], hz)
@@ -105,23 +110,21 @@ def _edges(state, targets_only):
     return np.where(exterior)
 
 
-def _boundary_rule(state, targets_only=False):
+def _boundary_grid(state, targets_only):
     cell, side = _edges(state, targets_only)
     q, w = map(np.asarray, gauss4())
     phi = np.arange(state.n_plane) * (2 * np.pi / (state.n_plane * state.n_period))
     count = len(q) * len(phi)
     u = np.tile(np.repeat(q, len(phi)), len(cell))
     angles = np.tile(phi, len(cell) * len(q))
-    cell, side = np.repeat(cell, count), np.repeat(side, count)
+    weights = 2 * np.pi / len(phi) * np.tile(np.repeat(w, len(phi)), len(cell))
+    return np.repeat(cell, count), np.repeat(side, count), u, angles, weights
+
+
+def _boundary_rule(state, targets_only=False):
+    cell, side, u, angles, weights = _boundary_grid(state, targets_only)
     trace = _trace(state, cell, side, u, angles)
-    area = (
-        2
-        * np.pi
-        / len(phi)
-        * np.tile(np.repeat(w, len(phi)), len(cell) // count)
-        * trace.dl
-        * trace.points[:, 0]
-    )
+    area = weights * trace.dl * trace.points[:, 0]
     return trace, area, cell, side
 
 
@@ -136,6 +139,15 @@ class TargetHeatFlux:
     parallel_heat_flux: np.ndarray
     surface_heat_flux: np.ndarray
     area: np.ndarray | None = None  # m², available for Gauss samples only
+
+
+def _target_options(state, physics, central_density, central_mass, targets_only):
+    _, time = _units(state, physics, central_density, central_mass)
+    if state.layout.vpar is None or state.impurities:
+        raise ValueError("Sheath heat flux requires parallel flow without evolving impurities")
+    if targets_only is None:
+        targets_only = state.boundary_regions is not None
+    return time, targets_only
 
 
 def strike_points(
@@ -153,9 +165,9 @@ def strike_points(
     Use the mean separatrix by default. Tagged meshes select only targets by
     default. A positive surface flux carries heat out of the plasma.
     """
-    _, time = _units(state, physics, central_density, central_mass)
-    if state.layout.vpar is None or state.impurities:
-        raise ValueError("Sheath heat flux requires parallel flow without evolving impurities")
+    time, targets_only = _target_options(
+        state, physics, central_density, central_mass, targets_only
+    )
     angles = np.atleast_1d(np.asarray(phi, float))
     if angles.ndim != 1 or not len(angles) or not np.isfinite(angles).all():
         raise ValueError("Expected finite toroidal angles")
@@ -163,8 +175,6 @@ def strike_points(
         psi_sep = fixed_boundary_fluxes(state)[1]
     if not np.isfinite(psi_sep):
         raise ValueError("Expected finite separatrix flux")
-    if targets_only is None:
-        targets_only = state.boundary_regions is not None
     cells, sides = _edges(state, targets_only)
     # Hermite polynomial in directed edge parameter. Count a vertex shared
     # between two patches once, including the duplicated frames at a seam.
@@ -215,13 +225,25 @@ def target_heat_flux(state, physics, *, targets_only=None, central_density=None,
     Tagged meshes select divertor targets by default. Set targets_only=False
     to include the rest of the wall.
     """
-    _, time = _units(state, physics, central_density, central_mass)
-    if state.layout.vpar is None or state.impurities:
-        raise ValueError("Sheath heat flux requires parallel flow without evolving impurities")
-    if targets_only is None:
-        targets_only = state.boundary_regions is not None
+    time, targets_only = _target_options(
+        state, physics, central_density, central_mass, targets_only
+    )
     trace, area, c, s = _boundary_rule(state, targets_only)
     return _heat_flux(state, physics, time, trace, c, s, area)
+
+
+def _sheath_heat(layout, physics, time, v):
+    bc = physics.sheath
+
+    def gamma(name, default):
+        x = getattr(bc, name, None)
+        return default if x is None else x
+
+    if layout.two_temperature:
+        temp = gamma("gamma_sheath_i", -0.111) * v[5] + gamma("gamma_sheath_e", 3.0) * v[7]
+    else:
+        temp = gamma("gamma_sheath", 4.5) * v[5]
+    return v[4] * temp / (_MU_ZERO * time)
 
 
 def _heat_flux(state, physics, time, trace, c, s, area):
@@ -229,17 +251,7 @@ def _heat_flux(state, physics, time, trace, c, s, area):
     magnitude = np.linalg.norm(b, axis=1)
     bn = np.sum(b[:, :2] * trace.normal, axis=1)
     v = trace.value
-    bc = physics.sheath
-
-    def gamma(name, default):
-        x = getattr(bc, name, None)
-        return default if x is None else x
-
-    if state.layout.two_temperature:
-        temp = gamma("gamma_sheath_i", -0.111) * v[5] + gamma("gamma_sheath_e", 3.0) * v[7]
-    else:
-        temp = gamma("gamma_sheath", 4.5) * v[5]
-    heat = v[4] * temp / (_MU_ZERO * time)
+    heat = _sheath_heat(state.layout, physics, time, v)
     regions = np.zeros_like(c) if state.boundary_regions is None else state.boundary_regions[c, s]
     return TargetHeatFlux(
         trace.points,
@@ -250,3 +262,68 @@ def _heat_flux(state, physics, time, trace, c, s, area):
         1.5 * heat * v[6] * bn,
         area,
     )
+
+
+class DeviceTargetHeatFlux(NamedTuple):
+    """Signed incidence, sheath fluxes and peaks in W/m², area in m² and power in W."""
+
+    incidence: jax.Array
+    parallel_heat_flux: jax.Array
+    surface_heat_flux: jax.Array
+    area: jax.Array
+    region: jax.Array
+    peak_parallel: jax.Array
+    peak_surface: jax.Array
+    total_power: jax.Array
+
+
+def prepare_target_heat_flux(
+    state, physics, *, targets_only=None, central_density=None, central_mass=None
+):
+    """Prepare boundary Gauss samples for repeated sheath heat-load observations.
+
+    The returned measure(values, physics=None) accepts updated F0 and sheath
+    coefficients. The mesh, field layout and density/mass normalization stay
+    fixed. Positive surface flux carries heat out of the plasma.
+    """
+    time, targets_only = _target_options(
+        state, physics, central_density, central_mass, targets_only
+    )
+    validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
+    c, s, u, angles, weights = _boundary_grid(state, targets_only)
+    nodes, basis, rz, metric, normal, dl, hz = _trace_geometry(state, c, s, u, angles)
+    area = weights * dl * rz[:, 0]
+    regions = np.zeros_like(c) if state.boundary_regions is None else state.boundary_regions[c, s]
+    nodes, basis, r, metric, normal, hz, area, region, time = jax.device_put(
+        (nodes, basis, rz[:, 0], metric, normal, hz, area, regions.astype(np.int32), time)
+    )
+    rs, zs, rt, zt, jac = metric
+    layout, default_physics = state.layout, physics
+
+    def measure(values: jax.Array, physics=None) -> DeviceTargetHeatFlux:
+        if physics is None:
+            physics = default_physics
+        v, fs, ft = _point_fields(jnp.asarray(values)[nodes], basis, hz)
+        dr = determinant(zt, zs, ft[:, 0], fs[:, 0]) / rounded(jac)
+        dz = determinant(rs, rt, fs[:, 0], ft[:, 0]) / rounded(jac)
+        b = jnp.stack((dz, -dr, jnp.full_like(r, physics.f0)), axis=1) / rounded(r)[:, None]
+        magnitude = jnp.linalg.norm(b, axis=1)
+        bn = jnp.sum(rounded(b[:, :2] * normal), axis=1)
+        heat = _sheath_heat(layout, physics, time, v.T)
+        flow = v[:, layout.vpar]
+        # Select a zero subgradient at stagnation, leaving signed power linear in flow.
+        speed = jnp.where(flow == 0.0, 0.0, jnp.abs(flow))
+        parallel = heat * speed * magnitude
+        surface = 1.5 * heat * flow * bn
+        return DeviceTargetHeatFlux(
+            bn / magnitude,
+            parallel,
+            surface,
+            area,
+            region,
+            jnp.max(parallel) if parallel.size else jnp.array(0.0),
+            jnp.max(surface) if surface.size else jnp.array(0.0),
+            jnp.sum(surface * area),
+        )
+
+    return measure

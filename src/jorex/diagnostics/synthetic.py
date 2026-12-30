@@ -2,14 +2,20 @@
 
 from dataclasses import dataclass
 from numbers import Integral
+from typing import NamedTuple
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from numpy.polynomial import Polynomial
 
-from ..core.layout import check_real
-from ..core.sampling import _geometry, _locate, _sample, _validate
+from ..core.compensated import rounded
+from ..core.flux import _jit_circular_fluxes, flux_search
+from ..core.layout import check_bool, check_real
+from ..core.ordered_inputs import _basis
+from ..core.sampling import _angles, _geometry, _locate, _sample, _validate
 from ..physics.two_temperature import _CHARGE, _ELECTRON_MASS, _MU_ZERO
-from .field_lines import sample_fields
+from .field_lines import _points, sample_fields
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,122 @@ def thomson_profiles(state, points, *, central_density, f0=None, electron_densit
     density = _electron_density(state, sample, n0, electron_density)
     te = sample.fields["Te"] if state.layout.two_temperature else 0.5 * sample.fields["T"]
     return density, _physical(te / (_CHARGE * _MU_ZERO * n0), density.shape, "temperature")
+
+
+class DevicePointSample(NamedTuple):
+    """Fields in restart order, (R, Z, phi) vectors and optional Thomson signals."""
+
+    values: jax.Array
+    magnetic: jax.Array
+    velocity: jax.Array
+    psi_n: jax.Array
+    ne: jax.Array | None
+    te_ev: jax.Array | None
+
+
+def _point_geometry(state, cells, s, t):
+    """Scaled cubic basis and coordinate derivatives for probes and edge traces."""
+    nodes = state.vertex[cells]
+    basis = _basis(s, t)[:3] * state.size[cells].reshape(1, len(cells), 16)
+    rz, ds, dt = np.einsum("dqi,qij->dqj", basis, state.x[nodes].reshape(len(cells), 16, 2))
+    rs, zs = ds.T
+    rt, zt = dt.T
+    return nodes, basis, rz, ds, dt, rs * zt - rt * zs
+
+
+def _point_fields(coeff, basis, modes):
+    """Evaluate each point at its own toroidal angle, then interpolate in (s, t)."""
+    n, fields = len(coeff), coeff.shape[-1]
+    on_plane = jnp.einsum("qvhif,qh->qvif", coeff, modes).reshape(n, 16, fields)
+
+    # Match the host's nodal accumulation. Reassociating these terms can
+    # swamp the small normal field on a nearly tangential wall.
+    def add(i, total):
+        return total + rounded(basis[:, :, i, None] * on_plane[None, :, i, :])
+
+    return jax.lax.fori_loop(0, 16, add, jnp.zeros((3, n, fields), dtype=on_plane.dtype))
+
+
+def prepare_point_probes(state, points, *, f0=None, central_density=None, compute_psi_n=True):
+    """Locate fixed (R, Z) or (R, Z, phi) probes once, defaulting phi to zero.
+
+    The returned probe(values, *, f0=None) uses the supplied reduced-MHD
+    field strength unless overridden. Full MHD uses the equilibrium F profile.
+    Normalized flux is NaN when disabled or no closed core is found. Supplying
+    central_density in 10²⁰ m⁻³ enables Te in eV and, except for impurity
+    mixtures, electron density in m⁻³.
+    """
+    _validate(state, f0)
+    check_bool(compute_psi_n, "compute_psi_n")
+    if central_density is not None:
+        check_real(central_density, "central_density", positive=True)
+    rz, phi = _points(points, None)
+    cells, uv = _locate(_geometry(state), rz)
+    nodes, basis, p, ds, dt, jac = _point_geometry(state, cells, *uv.T)
+    radius = p[:, 0]
+    if np.any(radius <= 0) or np.any(jac < -1.0e-13):
+        raise ValueError("Nonpositive radius or inverted element")
+    # On collapsed polar edges only the inverse-independent terms survive.
+    inv = np.divide(1.0, jac, out=np.zeros_like(jac), where=jac > 1.0e-14)
+    modes, derivative = _angles(phi, state)
+    layout = state.layout
+    fprof = None
+    if layout.full_mhd:
+        fprof = np.sum(basis[0] * state.fprof_eq[nodes].reshape(len(nodes), 16), axis=1)
+    nodes, basis, radius, metric, inv, modes, derivative, fprof = jax.device_put(
+        (nodes, basis, radius, (*ds.T, *dt.T), inv[:, None], modes, derivative, fprof)
+    )
+    rs, zs, rt, zt = metric
+    flux_mesh = None
+    if compute_psi_n:
+        flux_mesh = jax.device_put((state.x, state.vertex, state.size, flux_search(state)))
+    default_f0 = f0
+
+    def probe(values: jax.Array, *, f0=None) -> DevicePointSample:
+        values = jnp.asarray(values)
+        coeff = values[nodes]
+        v, fs, ft = _point_fields(coeff, basis, modes)
+        fr = (zt[:, None] * fs - zs[:, None] * ft) * inv
+        fz = (rs[:, None] * ft - rt[:, None] * fs) * inv
+        if layout.full_mhd:
+            if f0 is not None:
+                raise ValueError("Model 710 requires Fprof_eq instead of f0")
+            fp = jnp.einsum("qvi,qvhif,qh->qf", basis[0].reshape(-1, 4, 4), coeff, derivative)
+            magnetic = jnp.stack(
+                (
+                    (fz[:, 0] - fp[:, 2]) / radius,
+                    (fp[:, 1] - fr[:, 0]) / radius,
+                    fprof / radius + fr[:, 2] - fz[:, 1],
+                ),
+                axis=1,
+            )
+            velocity = v[:, 3:6]
+        else:
+            field = default_f0 if f0 is None else f0
+            magnetic = jnp.stack((fz[:, 0] / radius, -fr[:, 0] / radius, field / radius), axis=1)
+            velocity = jnp.stack(
+                (-radius * fz[:, 1], radius * fr[:, 1], jnp.zeros_like(radius)), axis=1
+            )
+            if layout.vpar is not None:
+                velocity += v[:, layout.vpar, None] * magnetic
+
+        psi_n = jnp.full_like(v[:, 0], jnp.nan)
+        if flux_mesh is not None:
+            axis, bound, outer, _ = _jit_circular_fluxes(values, *flux_mesh)
+            valid = outer & jnp.isfinite(axis) & jnp.isfinite(bound) & (axis < bound)
+            span = jnp.where(valid, bound - axis, 1.0)
+            psi_n = jnp.where(valid, (v[:, 0] - axis) / span, psi_n)
+
+        ne = te_ev = None
+        if central_density is not None:
+            n0 = 1e20 * central_density
+            if not layout.impurities:
+                ne = n0 * v[:, layout.rho]
+            te = v[:, layout.te] if layout.two_temperature else 0.5 * v[:, layout.te]
+            te_ev = te / (_CHARGE * _MU_ZERO * n0)
+        return DevicePointSample(v, magnetic, velocity, psi_n, ne, te_ev)
+
+    return probe
 
 
 def _xyz(point):
