@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass
 from functools import partial
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -33,11 +33,7 @@ from ..solvers.device_assembly import (
     assemble_chunked,
 )
 from ..solvers.krylov import _work_predicates, validate_krylov
-from ..solvers.linear import (
-    should_reuse_factors,
-    solve_linear_device,
-    solve_linear_device_with_info,
-)
+from ..solvers.linear import should_reuse_factors, solve_linear_device_with_info
 from ..solvers.newton import NewtonOptions, solve_newton_device
 from ..solvers.radial import ModeFamilies, _build_families, partition
 from .loops import while_loop_bounded, whilei_loop
@@ -390,6 +386,45 @@ class StepperHistory(NamedTuple):
     has_previous: bool | jax.Array
     initial_flux_width: float | jax.Array
     time: float | jax.Array
+
+
+class FactorCache(NamedTuple):
+    """Detached preconditioner and refresh history for one DeviceStepper trajectory.
+
+    Start with ``stepper.initial_factor_cache()`` and carry the returned cache
+    alongside the fields and StepperHistory. The factors belong to the
+    prepared mesh, mode families and solver settings.
+    """
+
+    has_factors: jax.Array
+    factors: Any
+    last_iters: jax.Array
+    prev_iters: jax.Array
+    steps_since: jax.Array
+    last_dt: jax.Array
+
+
+def _validate_iter_precon(limit):
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or limit < 0
+    ):
+        raise ValueError("iter_precon must be a nonnegative integer or None")
+
+
+def _commit_cache(ok, candidate, previous):
+    """Roll back the factors and counters together, including across a change of dt."""
+    return jax.lax.stop_gradient(jax.lax.cond(ok, lambda: candidate, lambda: previous))
+
+
+def _resolve_factor_cache(stepper, factor_cache, iter_precon, return_factor_cache):
+    _validate_iter_precon(iter_precon)
+    if factor_cache is not None:
+        if not isinstance(factor_cache, FactorCache):
+            raise TypeError("Expected a FactorCache")
+        return jax.lax.stop_gradient(factor_cache)
+    if return_factor_cache:
+        return stepper.initial_factor_cache(iter_precon=iter_precon)
+    return None
 
 
 def _validate_positive_scalar(value, name: str) -> None:
@@ -775,24 +810,84 @@ class DeviceStepper:
             delta = delta.at[:, 0].set(deltas[:, 0])
         return next_values, delta
 
-    def _step_with_width(self, values, deltas, dt, previous_dt, init_width, phys=None, time=None):
-        phys = self._resolve_physics(phys)
-        dt_arr = jnp.asarray(dt, dtype=jnp.float64)
-        valid_dt = _valid_step_dt(dt_arr, previous_dt if self._uses_gear(phys) else None)
+    def _reuse_limit(self, iter_precon):
+        limit = self.iter_precon if iter_precon is None else iter_precon
+        _validate_iter_precon(limit)
+        if self.mode_families is not None and self.mode_families.direct:
+            return None
+        return limit
+
+    def _step_factors(self, blocks, dt, valid_step, cache, reuse_limit):
+        if cache is None:
+            # Let the solver build fresh factors without allocating an empty cache.
+            return None, jnp.bool_(False)
+        can_reuse = jnp.bool_(False)
+        if reuse_limit is not None:
+            can_reuse = (
+                valid_step
+                & (dt == cache.last_dt)
+                & should_reuse_factors(
+                    cache.has_factors,
+                    cache.last_iters,
+                    cache.prev_iters,
+                    reuse_limit,
+                    cache.steps_since,
+                    self.max_steps_no_update,
+                )
+            )
+        blocks_c = jax.lax.stop_gradient(blocks)
+        # Skip the entire factorization for a batch with no refreshes. In a
+        # mixed batch, keep each reusing member's factors ring by ring.
+        any_refresh, refresh = _work_predicates(~can_reuse)
+        factors = jax.lax.cond(
+            any_refresh,
+            lambda: _build_families(
+                blocks_c,
+                self.slots,
+                rings=self.rings,
+                pad=self.pad,
+                ring_blocks=self.ring_blocks,
+                block_width=self.block_width,
+                mode_families=self.mode_families,
+                previous=cache.factors,
+                refresh=refresh,
+            ),
+            lambda: cache.factors,
+        )
+        return factors, can_reuse
+
+    def _solve_step(
+        self,
+        values,
+        deltas,
+        dt,
+        previous_dt,
+        init_width,
+        phys,
+        time,
+        factor_cache=None,
+        iter_precon=None,
+    ):
+        """Assemble and solve one step with an optional detached preconditioner carry."""
+        reuse_limit = self._reuse_limit(iter_precon)
+        valid_step = _valid_step_dt(dt, previous_dt)
         blocks, rhs, init_out = self._assemble_step(
-            values, deltas, dt_arr, previous_dt, init_width, phys
+            values, deltas, dt, previous_dt, init_width, phys
         )
         if self.boundary_load is not None:
-            rhs = self.boundary_load.apply(
-                rhs, values, self.initial_time if time is None else time, dt_arr
-            )
-            rhs = jnp.where(valid_dt, rhs, jnp.nan)
+            rhs = self.boundary_load.apply(rhs, values, time, dt)
+            rhs = jnp.where(valid_step, rhs, jnp.nan)
+        cur_factors, can_reuse = self._step_factors(
+            blocks, dt, valid_step, factor_cache, reuse_limit
+        )
         if self.newton is not None:
-            increment, _ = solve_newton_device(
-                self, values, deltas, dt_arr, previous_dt, init_out, phys, blocks, rhs
+            increment, outer = solve_newton_device(
+                self, values, deltas, dt, previous_dt, init_out, phys, blocks, rhs, cur_factors
             )
+            iters, predictor_iters, status = outer[:3].astype(jnp.int32)
+            corrections = outer[5].astype(jnp.int32)
         else:
-            increment = solve_linear_device(
+            increment, iters, status, corrections = solve_linear_device_with_info(
                 blocks,
                 self.cols,
                 self.gather,
@@ -808,13 +903,44 @@ class DeviceStepper:
                 rtol=self.gmres_rtol,
                 krylov=self.krylov,
                 transpose_rtol=self.transpose_rtol,
+                factors=cur_factors,
+                return_corrections=True,
             )
+            predictor_iters = iters
+        status = jnp.where(~valid_step & (status == 0), jnp.int32(1), status)
+        ok = status == 0
         next_values, delta = self._apply_increment(values, deltas, increment)
+        next_cache = None
+        if factor_cache is not None:
+            candidate = FactorCache(
+                jnp.bool_(True),
+                cur_factors,
+                predictor_iters,
+                factor_cache.last_iters,
+                jnp.where(can_reuse, factor_cache.steps_since + jnp.int32(1), jnp.int32(0)),
+                dt,
+            )
+            next_cache = _commit_cache(ok, candidate, factor_cache)
+        info = {
+            "status": status,
+            "iterations": iters,
+            "correction_iterations": corrections,
+            "refreshed": ~can_reuse,
+        }
+        if self.newton is not None:
+            info["newton_iterations"] = outer[3].astype(jnp.int32)
+            info["newton_relative_residual"] = outer[4]
         return (
-            jnp.where(valid_dt, next_values, jnp.nan),
-            jnp.where(valid_dt, delta, jnp.nan),
-            jnp.where(valid_dt, init_out, jnp.nan),
+            jnp.where(ok, next_values, jnp.nan),
+            jnp.where(ok, delta, jnp.nan),
+            jnp.where(ok, init_out, jnp.nan),
+            next_cache,
+            info,
         )
+
+    def _step_with_width(self, values, deltas, dt, previous_dt, init_width, phys, time):
+        """Fresh solve for bounded rollouts, retries and step-doubling probes."""
+        return self._solve_step(values, deltas, dt, previous_dt, init_width, phys, time)[:3]
 
     def _empty_factors(self):
         dummy = jax.ShapeDtypeStruct(
@@ -841,6 +967,23 @@ class DeviceStepper:
         """Initial Gear, flux-width, and time carry matching the prepared restart."""
         return _resolve_history(self, restart_history=restart_history)
 
+    def initial_factor_cache(self, *, iter_precon: int | None = None) -> FactorCache:
+        """Create an empty cache suitable for carrying through a JAX scan.
+
+        Set ``iter_precon`` on the prepared stepper or pass the same limit
+        here and on subsequent calls. Without a limit, or for a coupled
+        direct solve, every step refreshes the factors.
+        """
+        limit = self._reuse_limit(iter_precon)
+        return FactorCache(
+            has_factors=jnp.bool_(False),
+            factors=self._empty_factors(),
+            last_iters=jnp.int32(0 if limit is None else limit),
+            prev_iters=jnp.int32(0),
+            steps_since=jnp.int32(0),
+            last_dt=jnp.float64(self.default_dt),
+        )
+
     def step(
         self,
         values: jax.Array,
@@ -854,6 +997,10 @@ class DeviceStepper:
         restart_history: bool = False,
         history: StepperHistory | None = None,
         return_history: bool = False,
+        factor_cache: FactorCache | None = None,
+        iter_precon: int | None = None,
+        return_factor_cache: bool = False,
+        return_info: bool = False,
     ):
         """Advance one implicit timestep.
 
@@ -864,6 +1011,18 @@ class DeviceStepper:
         ``return_history=True`` and feed the returned :class:`StepperHistory`
         into subsequent calls to chain steps without losing Gear history, the
         frozen full-MHD initial flux width, or simulation time.
+
+        Returns ``(next_values, next_deltas)`` followed in order by the
+        requested history, factor cache and solve diagnostics. Pass the
+        returned cache as ``factor_cache`` and set ``iter_precon`` here or in
+        :func:`prepare_stepper` to enable reuse. Otherwise factors refresh
+        every step. A failed solve returns NaN fields, a nonzero
+        ``info["status"]`` and the unchanged cache.
+
+        With ``return_info=True``, diagnostics include ``status`` (zero on
+        success), ``iterations``, ``correction_iterations`` and ``refreshed``.
+        Newton solves add ``newton_iterations`` and ``newton_relative_residual``.
+        Only the predictor iterations determine reuse for a Newton step.
         """
         phys = self._resolve_physics(physics)
         dt_raw = self.default_dt if dt is None else dt
@@ -878,12 +1037,26 @@ class DeviceStepper:
             restart_history=restart_history,
         )
         use_prev = _gear_previous_dt(self, dt_val, hist.previous_dt, hist.has_previous, phys)
-        next_values, next_deltas, init_out = self._step_with_width(
-            values, deltas, dt_val, use_prev, hist.initial_flux_width, phys, hist.time
+        cache = _resolve_factor_cache(self, factor_cache, iter_precon, return_factor_cache)
+        next_values, next_deltas, init_out, next_cache, info = self._solve_step(
+            values,
+            deltas,
+            dt_val,
+            use_prev,
+            hist.initial_flux_width,
+            phys,
+            hist.time,
+            cache,
+            iter_precon,
         )
+        result = (next_values, next_deltas)
         if return_history:
-            return next_values, next_deltas, _next_history(hist, dt_val, use_prev, init_out)
-        return next_values, next_deltas
+            result += (_next_history(hist, dt_val, use_prev, init_out, valid=info["status"] == 0),)
+        if return_factor_cache:
+            result += (next_cache,)
+        if return_info:
+            result += (info,)
+        return result
 
     def adaptive_step(
         self,
@@ -902,6 +1075,10 @@ class DeviceStepper:
         restart_history: bool = False,
         history: StepperHistory | None = None,
         return_history: bool = False,
+        factor_cache: FactorCache | None = None,
+        iter_precon: int | None = None,
+        return_factor_cache: bool = False,
+        return_info: bool = False,
     ):
         """Advance by one step with differentiable dt backoff via ``whilei_loop``.
 
@@ -915,7 +1092,11 @@ class DeviceStepper:
         Pass ``control`` to select the entire policy in place of the separate
         retry and positivity keywords, including optional local error control.
         Returns ``(next_values, next_deltas, dt_used, attempts, converged)``,
-        plus the updated :class:`StepperHistory` when ``return_history=True``.
+        followed by the requested history, factor cache and solve diagnostics
+        in the same order as :meth:`step`. Each attempt uses the original
+        cache. Only the accepted full step updates it. Diagnostics describe
+        the last attempted full solve, so check ``converged`` for acceptance
+        after positivity and error checks.
         """
         if control is None:
             control = AdaptiveTime(max_retries, backoff, require_positive=require_positive)
@@ -933,7 +1114,8 @@ class DeviceStepper:
             time=time,
             restart_history=restart_history,
         )
-        v, d, w, used, ok, attempts, _ = self._retry(
+        cache = _resolve_factor_cache(self, factor_cache, iter_precon, return_factor_cache)
+        v, d, w, used, ok, attempts, _, next_cache, info = self._retry(
             values,
             deltas,
             length,
@@ -943,7 +1125,11 @@ class DeviceStepper:
             phys,
             control,
             hist.time,
+            factor_cache=cache,
+            iter_precon=iter_precon,
+            return_info=return_info,
         )
+        result = (v, d, used, attempts, ok)
         if return_history:
             next_history = StepperHistory(
                 previous_dt=jnp.where(ok, used, hist.previous_dt),
@@ -951,10 +1137,29 @@ class DeviceStepper:
                 initial_flux_width=w,
                 time=jnp.where(ok, hist.time + used, hist.time),
             )
-            return v, d, used, attempts, ok, next_history
-        return v, d, used, attempts, ok
+            result += (next_history,)
+        if return_factor_cache:
+            result += (next_cache,)
+        if return_info:
+            result += (info,)
+        return result
 
-    def _retry(self, values, deltas, dt, previous, has_previous, width, phys, control, time):
+    def _retry(
+        self,
+        values,
+        deltas,
+        dt,
+        previous,
+        has_previous,
+        width,
+        phys,
+        control,
+        time,
+        *,
+        factor_cache=None,
+        iter_precon=None,
+        return_info=False,
+    ):
         """Evaluate each trial from the same accepted state, including the Gear history."""
 
         def admissible(v, d):
@@ -973,15 +1178,20 @@ class DeviceStepper:
             return valid
 
         def cond(state, *_):
-            *_, ok, count, _ = state
+            _, _, _, _, ok, count, *_ = state
             return ~ok & (count <= control.max_retries)
 
-        def trial(i, stats, vals, dlts, requested, prev, has_prev, init_width, parameters, start):
+        def trial(
+            i, stats, vals, dlts, requested, prev, has_prev, init_width, parameters, start, cache
+        ):
             length = requested * jnp.asarray(control.backoff, dtype=jnp.float64) ** i
             use_prev = _gear_previous_dt(self, length, prev, has_prev, parameters)
-            v, d, w = self._step_with_width(
-                vals, dlts, length, use_prev, init_width, parameters, start
-            )
+            args = (vals, dlts, length, use_prev, init_width, parameters, start)
+            if cache is None and not return_info:
+                v, d, w = self._step_with_width(*args)
+                candidate = info = None
+            else:
+                v, d, w, candidate, info = self._solve_step(*args, cache, iter_precon)
             ok = (length > 0) & jnp.isfinite(length) & (start + length > start) & admissible(v, d)
             ratio = jnp.float64(0.0)
             if control.error_rtol is not None:
@@ -1013,9 +1223,43 @@ class DeviceStepper:
                     None,
                 )
                 ok = ratio <= 1
-            return (v, d, w, length, ok, i + jnp.int32(1), jax.lax.stop_gradient(ratio)), stats
+            return (
+                v,
+                d,
+                w,
+                length,
+                ok,
+                i + jnp.int32(1),
+                jax.lax.stop_gradient(ratio),
+                candidate,
+                info if return_info else None,
+            ), stats
 
-        initial = (values, deltas, width, dt, jnp.bool_(False), jnp.int32(0), jnp.float64(0.0))
+        # whilei_loop assigns float0 tangents to loop_statistics. Keep all
+        # floating leaves in state and pass the accepted cache separately
+        # so the winning trial and its JVP see exactly the same inputs.
+        initial_info = None
+        if return_info:
+            initial_info = {
+                "status": jnp.int32(0),
+                "iterations": jnp.int32(0),
+                "correction_iterations": jnp.int32(0),
+                "refreshed": jnp.bool_(False),
+            }
+            if self.newton is not None:
+                initial_info["newton_iterations"] = jnp.int32(0)
+                initial_info["newton_relative_residual"] = jnp.float64(0.0)
+        initial = (
+            values,
+            deltas,
+            width,
+            dt,
+            jnp.bool_(False),
+            jnp.int32(0),
+            jnp.float64(0.0),
+            factor_cache,
+            initial_info,
+        )
         out = whilei_loop(
             cond,
             trial,
@@ -1028,8 +1272,12 @@ class DeviceStepper:
             width,
             phys,
             jnp.asarray(time, dtype=jnp.float64),
+            factor_cache,
         )
-        v, d, w, used, ok, attempts, ratio = out.state
+        v, d, w, used, ok, attempts, ratio, candidate, info = out.state
+        next_cache = None
+        if factor_cache is not None:
+            next_cache = _commit_cache(ok, candidate, factor_cache)
         # Never pass a rejected state or a failed trial's width to the next step.
         return (
             jnp.where(ok, v, values),
@@ -1039,7 +1287,24 @@ class DeviceStepper:
             ok,
             attempts,
             ratio,
+            next_cache,
+            info,
         )
+
+    def _prepare_rollout_physics(self, physics, steps, scan_physics):
+        """Separate constant parameters from the optional scan input."""
+        if not isinstance(scan_physics, bool):
+            raise TypeError("scan_physics must be a boolean")
+        if not scan_physics:
+            return self._resolve_physics(physics), None
+        if physics is None:
+            raise ValueError("scan_physics=True requires an explicit physics sequence")
+        if any(np.shape(leaf)[:1] != (steps,) for leaf in jax.tree.leaves(physics)):
+            raise ValueError("Every dynamic physics leaf must have a leading axis of length steps")
+        # Static metadata is shared by the whole pytree. Validate projected
+        # fields and other mesh-dependent shapes with the scan axis removed.
+        self._resolve_physics(jax.tree.map(lambda leaf: leaf[0], physics))
+        return None, physics
 
     def rollout(
         self,
@@ -1055,6 +1320,7 @@ class DeviceStepper:
         history: StepperHistory | None = None,
         checkpoint: bool = False,
         physics: FullMHD | ReducedMHD | None = None,
+        scan_physics: bool = False,
         iter_precon: int | None = None,
         return_stats: bool = False,
         return_history: bool = False,
@@ -1071,15 +1337,18 @@ class DeviceStepper:
         iteration rule while keeping reverse-mode AD exact. With
         ``return_stats=True``, a nonzero ``correction_iterations`` counts extra
         work on steps whose first solution missed the original equations.
+
+        By default one physics pytree applies to every step. With
+        ``scan_physics=True``, supply a physics pytree whose every dynamic
+        leaf has a leading axis of length ``steps``, including coefficients
+        held constant. For example, stack compatible pytrees with
+        ``jax.tree.map(lambda *xs: jnp.stack(xs), *parameters)`` or construct
+        the sequence with ``jax.vmap``. Static settings must be shared.
         """
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
             raise ValueError("steps must be a positive integer")
-        phys = self._resolve_physics(physics)
-        reuse_limit = self.iter_precon if iter_precon is None else iter_precon
-        if self.mode_families is not None and self.mode_families.direct:
-            reuse_limit = None
-        if reuse_limit is not None and reuse_limit < 0:
-            raise ValueError("iter_precon must be nonnegative")
+        phys, sequence = self._prepare_rollout_physics(physics, steps, scan_physics)
+        reuse_limit = self._reuse_limit(iter_precon)
         dt_raw = self.default_dt if dt is None else dt
         dt_val = jnp.asarray(dt_raw, dtype=jnp.float64)
         if dt_val.ndim == 0:
@@ -1102,193 +1371,49 @@ class DeviceStepper:
             t = hist.time
             times = t + jnp.concatenate((jnp.zeros(1, dtype=t.dtype), jnp.cumsum(schedule[:-1])))
 
-        if reuse_limit is None and not return_stats:
+        cache = None if reuse_limit is None else self.initial_factor_cache(iter_precon=iter_precon)
 
-            def body(carry, timing):
-                step_dt, time = timing
-                vals, dlts, prev_dt, has_prev, width = carry
-                use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, phys)
-                nxt_v, nxt_d, nxt_w = self._step_with_width(
-                    vals, dlts, step_dt, use_prev, width, phys, time
-                )
-                valid_step = jnp.isfinite(step_dt) & (step_dt > 0.0)
-                if use_prev is not None:
-                    valid_step = valid_step & jnp.isfinite(use_prev) & (use_prev > 0.0)
-                return (
-                    nxt_v,
-                    nxt_d,
-                    jnp.where(valid_step, step_dt, jnp.nan),
-                    has_prev | valid_step,
-                    nxt_w,
-                ), nxt_v
-
-            step_fn = jax.checkpoint(body) if checkpoint else body
-            (final_v, final_d, final_prev, final_has_prev, final_w), traj = jax.lax.scan(
-                step_fn,
-                (values, deltas, hist.previous_dt, hist.has_previous, hist.initial_flux_width),
-                (schedule, times),
+        def body(carry, inputs):
+            vals, dlts, prev_dt, has_prev, width, factors = carry
+            step_dt, time, parameters = inputs
+            if not scan_physics:
+                parameters = phys
+            use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, parameters)
+            v, d, w, next_cache, info = self._solve_step(
+                vals, dlts, step_dt, use_prev, width, parameters, time, factors, iter_precon
             )
-            if return_history:
-                all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0))
-                final_history = StepperHistory(
-                    previous_dt=final_prev,
-                    has_previous=final_has_prev,
-                    initial_flux_width=final_w,
-                    time=jnp.where(all_valid, hist.time + jnp.sum(schedule), jnp.nan),
-                )
-                return final_v, final_d, traj, final_history
-            return final_v, final_d, traj
+            ok = info["status"] == 0
+            next_carry = (v, d, jnp.where(ok, step_dt, jnp.nan), has_prev | ok, w, next_cache)
+            return next_carry, (v, info if return_stats else None)
 
-        init_factors = self._empty_factors()
-        init_last = jnp.int32(0 if reuse_limit is None else reuse_limit)
-
-        def body_reuse(carry, timing):
-            step_dt, time = timing
-            (
-                vals,
-                dlts,
-                prev_dt,
-                has_prev,
-                width,
-                has_factors,
-                factors,
-                last_iters,
-                prev_iters,
-                steps_since,
-                last_dt,
-            ) = carry
-            use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, phys)
-            valid_step = jnp.isfinite(step_dt) & (step_dt > 0.0)
-            if use_prev is not None:
-                valid_step = valid_step & jnp.isfinite(use_prev) & (use_prev > 0.0)
-            blocks, rhs, nxt_w = self._assemble_step(vals, dlts, step_dt, use_prev, width, phys)
-            if self.boundary_load is not None:
-                rhs = self.boundary_load.apply(rhs, vals, time, step_dt)
-                rhs = jnp.where(valid_step, rhs, jnp.nan)
-            if reuse_limit is None:
-                can_reuse = jnp.bool_(False)
-            else:
-                can_reuse = (
-                    valid_step
-                    & (step_dt == last_dt)
-                    & should_reuse_factors(
-                        has_factors,
-                        last_iters,
-                        prev_iters,
-                        reuse_limit,
-                        steps_since,
-                        self.max_steps_no_update,
-                    )
-                )
-            blocks_c = jax.lax.stop_gradient(blocks)
-            # Skip the refresh unless some trajectory needs one. It then
-            # overwrites the stored factors ring by ring, and members of a
-            # vmapped batch that can reuse theirs keep them.
-            any_refresh, refresh = _work_predicates(~can_reuse)
-            cur_factors = jax.lax.cond(
-                any_refresh,
-                lambda: _build_families(
-                    blocks_c,
-                    self.slots,
-                    rings=self.rings,
-                    pad=self.pad,
-                    ring_blocks=self.ring_blocks,
-                    block_width=self.block_width,
-                    mode_families=self.mode_families,
-                    previous=factors,
-                    refresh=refresh,
-                ),
-                lambda: factors,
-            )
-            if self.newton is not None:
-                increment, outer = solve_newton_device(
-                    self, vals, dlts, step_dt, use_prev, nxt_w, phys, blocks, rhs, cur_factors
-                )
-                iters, predictor_iters, status = outer[:3].astype(jnp.int32)
-                corrections = outer[5].astype(jnp.int32)
-            else:
-                increment, iters, status, corrections = solve_linear_device_with_info(
-                    blocks,
-                    self.cols,
-                    self.gather,
-                    rhs,
-                    self.slots,
-                    rings=self.rings,
-                    pad=self.pad,
-                    ring_blocks=self.ring_blocks,
-                    block_width=self.block_width,
-                    mode_families=self.mode_families,
-                    restart=self.gmres_restart,
-                    max_iter=self.max_iter,
-                    rtol=self.gmres_rtol,
-                    krylov=self.krylov,
-                    transpose_rtol=self.transpose_rtol,
-                    factors=cur_factors,
-                    return_corrections=True,
-                )
-                predictor_iters = iters
-                outer = None
-            status = jnp.where(valid_step, status, jnp.where(status == 0, jnp.int32(1), status))
-            nxt_v, nxt_d = self._apply_increment(vals, dlts, increment)
-            nxt_v = jnp.where(valid_step, nxt_v, jnp.nan)
-            nxt_d = jnp.where(valid_step, nxt_d, jnp.nan)
-            nxt_w = jnp.where(valid_step, nxt_w, jnp.nan)
-            nxt_steps_since = jnp.where(can_reuse, steps_since + jnp.int32(1), jnp.int32(0))
-            next_carry = (
-                nxt_v,
-                nxt_d,
-                jnp.where(valid_step, step_dt, jnp.nan),
-                has_prev | valid_step,
-                nxt_w,
-                valid_step,
-                cur_factors,
-                predictor_iters,
-                last_iters,
-                nxt_steps_since,
-                step_dt,
-            )
-            return next_carry, (nxt_v, iters, corrections, ~can_reuse, status, outer)
-
-        step_fn = jax.checkpoint(body_reuse) if checkpoint else body_reuse
-        init_carry = (
+        step_fn = jax.checkpoint(body) if checkpoint else body
+        initial = (
             values,
             deltas,
             hist.previous_dt,
             hist.has_previous,
             hist.initial_flux_width,
-            jnp.bool_(False),
-            init_factors,
-            init_last,
-            jnp.int32(0),
-            jnp.int32(0),
-            schedule[0],
+            cache,
         )
-        final_carry, outputs = jax.lax.scan(step_fn, init_carry, (schedule, times))
-        traj, iters_hist, corrections_hist, refreshed_hist, status_hist, outer_hist = outputs
-        final_v, final_d, final_prev, final_has_prev, final_w = final_carry[:5]
-        all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0))
-        final_history = StepperHistory(
-            previous_dt=final_prev,
-            has_previous=final_has_prev,
-            initial_flux_width=final_w,
-            time=jnp.where(all_valid, hist.time + jnp.sum(schedule), jnp.nan),
-        )
+        final, (traj, stats) = jax.lax.scan(step_fn, initial, (schedule, times, sequence))
+        final_v, final_d, final_prev, final_has_prev, final_w, _ = final
         result = (final_v, final_d, traj)
+        if return_stats or return_history:
+            all_valid = jnp.all(jnp.isfinite(schedule) & (schedule > 0.0)) & jnp.isfinite(
+                final_prev
+            )
+            final_history = StepperHistory(
+                previous_dt=final_prev,
+                has_previous=final_has_prev,
+                initial_flux_width=final_w,
+                time=jnp.where(all_valid, hist.time + jnp.sum(schedule), jnp.nan),
+            )
         if return_stats:
-            stats = {
-                "iterations": iters_hist,
-                "correction_iterations": corrections_hist,
-                "refreshed": refreshed_hist,
-                "factorizations": jnp.sum(refreshed_hist.astype(jnp.int32)),
-                "status": status_hist,
-                "history": final_history,
-            }
-            if outer_hist is not None:
-                stats["newton_iterations"] = outer_hist[:, 3].astype(jnp.int32)
-                stats["newton_relative_residual"] = outer_hist[:, 4]
-            result = (*result, stats)
+            stats["factorizations"] = jnp.sum(stats["refreshed"].astype(jnp.int32))
+            stats["history"] = final_history
+            result += (stats,)
         if return_history:
-            result = (*result, final_history)
+            result += (final_history,)
         return result
 
     def rollout_until(
@@ -1370,7 +1495,7 @@ class DeviceStepper:
                 next_length = ceiling
                 ratio = jnp.float64(0)
             else:
-                v, d, w, used, ok, attempts, ratio = self._retry(
+                v, d, w, used, ok, attempts, ratio, _, _ = self._retry(
                     vals, dlts, length, previous, has_prev, width, phys, adaptive, t
                 )
                 ok = ok & valid_proposal
@@ -1454,8 +1579,7 @@ def prepare_stepper(
     validate_krylov(krylov, mode_families)
     if batch_size < 1 or gmres_restart < 1 or max_iter < 1 or not (0 < gmres_rtol < 1):
         raise ValueError("Invalid stepper batch size or GMRES limits")
-    if iter_precon is not None and iter_precon < 0:
-        raise ValueError("iter_precon must be nonnegative")
+    _validate_iter_precon(iter_precon)
     if max_steps_no_update < 0:
         raise ValueError("max_steps_no_update must be nonnegative")
     physics, mode_families, edges, ring_blocks, driven_slots = _resolve_step_setup(
