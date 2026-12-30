@@ -1,0 +1,127 @@
+name: Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target (dry-run builds and verifies distributions without uploading)"
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Verify release tag matches pyproject.toml version
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os
+          import pathlib
+          import tomllib
+
+          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          tag = os.environ["RELEASE_TAG"]
+          if tag not in (version, f"v{version}"):
+              raise SystemExit(
+                  f"Release tag {tag!r} does not match pyproject.toml version {version!r}"
+              )
+          print(f"Verified tag {tag} matches package version {version}")
+          EOF
+
+      - name: Install build and check tools
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Check distributions with twine
+        run: python -m twine check dist/*
+
+      - name: Verify clean install from wheel and sdist
+        run: |
+          python -m venv /tmp/jorex-wheel-smoke
+          /tmp/jorex-wheel-smoke/bin/python -m pip install --upgrade pip
+          /tmp/jorex-wheel-smoke/bin/python -m pip install dist/*.whl
+          /tmp/jorex-wheel-smoke/bin/python -m pip check
+          JAX_PLATFORMS=cpu /tmp/jorex-wheel-smoke/bin/python -c "import jorex; assert jorex.__all__; print(jorex.__file__)"
+
+          python -m venv /tmp/jorex-sdist-smoke
+          /tmp/jorex-sdist-smoke/bin/python -m pip install --upgrade pip
+          /tmp/jorex-sdist-smoke/bin/python -m pip install dist/*.tar.gz
+          /tmp/jorex-sdist-smoke/bin/python -m pip check
+          JAX_PLATFORMS=cpu /tmp/jorex-sdist-smoke/bin/python -c "import jorex; assert jorex.__all__; print(jorex.__file__)"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 7
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/jorex
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/jorex
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
