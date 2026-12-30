@@ -53,6 +53,13 @@ def spi_rate(radius, density, te_ev, *, model=1, species="D2", fraction=0.0, fie
         (species == "D2" and fraction) or (0 < fraction < 1 and (species == "Ar" or model == 2))
     ):
         raise ValueError("Unsupported shard mixture for this ablation law")
+    if (
+        species == "D2"
+        and isinstance(fraction, jax.Array)
+        and not isinstance(fraction, jax.core.Tracer)
+        and bool(jnp.any(fraction != 0))
+    ):
+        raise ValueError("Unsupported shard mixture for this ablation law")
     device = any(map(is_jax_value, (radius, density, te_ev, fraction, field)))
     if device:
         radius, density, te_ev, fraction, field = jnp.broadcast_arrays(
@@ -92,6 +99,8 @@ def spi_rate(radius, density, te_ev, *, model=1, species="D2", fraction=0.0, fie
         factor = (27.0837 + tan(1.48709 * (1 - fraction) / (1 + fraction))) / (
             20.183 * fraction + 2.0141 * (1 - fraction)
         )
+    elif species == "D2":
+        factor = 39.0023 * 2 / 4.0282
     else:
         factor = 39.0023 * 2 / 4.0282
         if device:

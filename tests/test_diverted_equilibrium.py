@@ -162,12 +162,20 @@ def test_direct_f_and_nonzero_separatrix_in_full_mhd():
 
 def test_untapered_continuation():
     initial = diverted_equilibrium(*GRID, dpsi_private=0.1)
-    eq = solve_diverted_equilibrium(initial, _pedestal(), taper_private=False)
+    eq = diverted_equilibrium(
+        *GRID, dpsi_private=0.1, profiles=_pedestal(), solve_balance=True, taper_private=False
+    )
     assert not eq.taper_private
     state, _ = _check_balance(initial, eq)
     s = (eq.psi[:, 0] - eq.axis_flux) / eq.width
     for slot, profile in ((4, eq.profiles.density), (5, eq.profiles.temperature)):
         np.testing.assert_allclose(state.values[:, 0, 0, slot], profile.evaluate(s, eq.width)[0])
+    # Full MHD works with untapered diverted equilibria and rejects tapered ones without fprofile.
+    full_untapered = initial_state(eq, model=710, tstep=1e-5, n_tor=1, n_plane=1, seeds={})
+    assert np.isfinite(full_untapered.fprof_eq).all()
+    tapered = solve_diverted_equilibrium(initial, _pedestal(), taper_private=True)
+    with pytest.raises(ValueError, match="tapered diverted equilibrium"):
+        initial_state(tapered, model=710, tstep=1e-5, n_tor=1, n_plane=1, seeds={})
 
 
 @pytest.mark.parametrize("xcase", [1, 3])

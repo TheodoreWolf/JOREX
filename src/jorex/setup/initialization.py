@@ -575,6 +575,11 @@ def initial_state(
     else:
         if equilibrium.profiles.potential is not None:
             raise ValueError("Phi profiles require a reduced model with a stream function")
+        if equilibrium.taper_private and equilibrium.profiles.fprofile is None:
+            raise ValueError(
+                "Full-MHD startup with a tapered diverted equilibrium requires an explicit "
+                "fprofile or solve_diverted_equilibrium(..., taper_private=False)"
+            )
         fprof = _magnetic_profile(equilibrium, fe)
     return Restart(
         values=values,

@@ -371,6 +371,7 @@ def solve_diverted_equilibrium(
     psi[mesh.index] = equilibrium.psi
     physics = ReducedMHD(equilibrium=profiles)
     history = []
+    best_error = np.inf
     for i in range(1, max_iterations + 1):
         nodal = psi[mesh.index]
         locations, saddles = fe.diverted_locations(nodal)
@@ -406,6 +407,10 @@ def solve_diverted_equilibrium(
                 boundary_flux=xpoint,
                 taper_private=taper_private,
             )
+        if error > 2.0 * best_error:
+            # Restart Anderson mixing on a residual spike.
+            history.clear()
+        best_error = min(best_error, error)
         psi = _mix_picard(fe, history, psi, solve(residual), relaxation)
     raise RuntimeError(
         f"Diverted Grad-Shafranov failed after {max_iterations} iterations, residual {error:.3e}"
@@ -437,6 +442,7 @@ def diverted_equilibrium(
     tolerance: float = 1.0e-10,
     max_iterations: int = 200,
     relaxation: float = 0.5,
+    taper_private: bool = True,
 ):
     """Construct an analytic lower (1), upper (2) or balanced double null (3).
 
@@ -491,6 +497,7 @@ def diverted_equilibrium(
             tolerance=tolerance,
             max_iterations=max_iterations,
             relaxation=relaxation,
+            taper_private=taper_private,
         )
     # Report the discretization residual of the sampled polynomial, as
     # distinct from convergence of an iterative equilibrium calculation.

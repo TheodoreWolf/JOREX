@@ -421,6 +421,22 @@ def _resolve_factor_cache(stepper, factor_cache, iter_precon, return_factor_cach
     if factor_cache is not None:
         if not isinstance(factor_cache, FactorCache):
             raise TypeError("Expected a FactorCache")
+        spec = stepper._factor_spec()
+        if jax.tree.structure(factor_cache.factors) != jax.tree.structure(spec):
+            raise ValueError(
+                "FactorCache does not match this DeviceStepper instance; "
+                "create one with stepper.initial_factor_cache()"
+            )
+        actual_leaves = jax.tree.leaves(factor_cache.factors)
+        expected_leaves = jax.tree.leaves(spec)
+        if any(
+            (a.shape, a.dtype) != (e.shape, e.dtype)
+            for a, e in zip(actual_leaves, expected_leaves, strict=True)
+        ):
+            raise ValueError(
+                "FactorCache shapes or dtypes do not match this DeviceStepper; "
+                "create one with stepper.initial_factor_cache()"
+            )
         return jax.lax.stop_gradient(factor_cache)
     if return_factor_cache:
         return stepper.initial_factor_cache(iter_precon=iter_precon)
@@ -920,7 +936,14 @@ class DeviceStepper:
                 jnp.where(can_reuse, factor_cache.steps_since + jnp.int32(1), jnp.int32(0)),
                 dt,
             )
-            next_cache = _commit_cache(ok, candidate, factor_cache)
+            # Invalidate stale reused factors after a real solve failure so a retry
+            # at the same dt refreshes instead of repeating the failed solve.
+            fallback = factor_cache._replace(
+                has_factors=jnp.where(
+                    valid_step & can_reuse, jnp.bool_(False), factor_cache.has_factors
+                )
+            )
+            next_cache = _commit_cache(ok, candidate, fallback)
         info = {
             "status": status,
             "iterations": iters,
@@ -942,11 +965,11 @@ class DeviceStepper:
         """Fresh solve for bounded rollouts, retries and step-doubling probes."""
         return self._solve_step(values, deltas, dt, previous_dt, init_width, phys, time)[:3]
 
-    def _empty_factors(self):
+    def _factor_spec(self):
         dummy = jax.ShapeDtypeStruct(
             (self.n_blocks, self.block_width, self.block_width), jnp.float64
         )
-        spec = jax.eval_shape(
+        return jax.eval_shape(
             lambda d: _build_families(
                 d,
                 self.slots,
@@ -958,7 +981,9 @@ class DeviceStepper:
             ),
             dummy,
         )
-        return jax.tree.map(lambda s: jnp.zeros(s.shape, dtype=s.dtype), spec)
+
+    def _empty_factors(self):
+        return jax.tree.map(lambda s: jnp.zeros(s.shape, dtype=s.dtype), self._factor_spec())
 
     def _uses_gear(self, phys) -> bool:
         return phys is not None and _is_active(phys.zeta)
@@ -1016,8 +1041,10 @@ class DeviceStepper:
         requested history, factor cache and solve diagnostics. Pass the
         returned cache as ``factor_cache`` and set ``iter_precon`` here or in
         :func:`prepare_stepper` to enable reuse. Otherwise factors refresh
-        every step. A failed solve returns NaN fields, a nonzero
-        ``info["status"]`` and the unchanged cache.
+        every step. A failed solve returns NaN fields and a nonzero
+        ``info["status"]``. Invalid timesteps and failed fresh factorizations
+        preserve the previous cache; a failed solve that reused cached factors
+        clears ``has_factors`` so a retry at the same ``dt`` refreshes.
 
         With ``return_info=True``, diagnostics include ``status`` (zero on
         success), ``iterations``, ``correction_iterations`` and ``refreshed``.
@@ -1190,8 +1217,10 @@ class DeviceStepper:
             if cache is None and not return_info:
                 v, d, w = self._step_with_width(*args)
                 candidate = info = None
+                stale = stats
             else:
                 v, d, w, candidate, info = self._solve_step(*args, cache, iter_precon)
+                stale = stats | ((i == 0) & ~info["refreshed"] & (info["status"] != 0))
             ok = (length > 0) & jnp.isfinite(length) & (start + length > start) & admissible(v, d)
             ratio = jnp.float64(0.0)
             if control.error_rtol is not None:
@@ -1233,7 +1262,7 @@ class DeviceStepper:
                 jax.lax.stop_gradient(ratio),
                 candidate,
                 info if return_info else None,
-            ), stats
+            ), stale
 
         # whilei_loop assigns float0 tangents to loop_statistics. Keep all
         # floating leaves in state and pass the accepted cache separately
@@ -1263,7 +1292,7 @@ class DeviceStepper:
         out = whilei_loop(
             cond,
             trial,
-            (initial, jnp.int32(0)),
+            (initial, jnp.bool_(False)),
             values,
             deltas,
             dt,
@@ -1277,7 +1306,12 @@ class DeviceStepper:
         v, d, w, used, ok, attempts, ratio, candidate, info = out.state
         next_cache = None
         if factor_cache is not None:
-            next_cache = _commit_cache(ok, candidate, factor_cache)
+            fallback = factor_cache._replace(
+                has_factors=jnp.where(
+                    out.loop_statistics, jnp.bool_(False), factor_cache.has_factors
+                )
+            )
+            next_cache = _commit_cache(ok, candidate, fallback)
         # Never pass a rejected state or a failed trial's width to the next step.
         return (
             jnp.where(ok, v, values),

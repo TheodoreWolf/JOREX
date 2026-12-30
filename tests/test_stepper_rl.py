@@ -164,6 +164,46 @@ def test_failed_step_preserves_accepted_factors(reduced, warm):
     *_, retry = step(v, d, h, unchanged, DT, stepper.physics)
     assert retry["status"] == 0 and not retry["refreshed"]
 
+    # A reused-factor solve failure must clear has_factors so retrying at the
+    # same dt refreshes and recovers instead of staying stuck on stale factors.
+    stiff = replace(
+        stepper.physics,
+        eta=stepper.physics.eta * 1000.0,
+        zk_perp=stepper.physics.zk_perp * 1000.0,
+        visco=stepper.physics.visco * 1000.0,
+    )
+    limited = replace(stepper, max_iter=100)
+    run_limited = jax.jit(
+        lambda v_, d_, h_, c_, p_: limited.step(
+            v_,
+            d_,
+            DT,
+            physics=p_,
+            history=h_,
+            factor_cache=c_,
+            return_factor_cache=True,
+            return_info=True,
+        )
+    )
+    stale_v, stale_d, invalidated, stale_info = run_limited(v, d, h, cache, stiff)
+    assert stale_info["status"] != 0 and not stale_info["refreshed"]
+    assert np.isnan(stale_v).all() and np.isnan(stale_d).all()
+    assert not invalidated.has_factors
+    rec_v, rec_d, recovered_cache, rec_info = run_limited(v, d, h, invalidated, stiff)
+    assert rec_info["status"] == 0 and rec_info["refreshed"] and recovered_cache.has_factors
+    assert np.isfinite(rec_v).all() and np.isfinite(rec_d).all()
+
+    # Passing a cache created for another stepper instance gives a clear error.
+    other = prepare_stepper(
+        reduced[0],
+        physics=stepper.physics,
+        batch_size=stepper.batch_size,
+        gmres_rtol=stepper.gmres_rtol,
+        iter_precon=LIMIT,
+    )
+    with pytest.raises(ValueError, match="FactorCache does not match"):
+        other.step(v, d, DT, factor_cache=cache)
+
 
 def test_vmap_mixed_refresh_keeps_reused_factors(reduced, warm):
     state, stepper, step = reduced

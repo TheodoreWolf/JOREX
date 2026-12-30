@@ -161,20 +161,53 @@ def test_two_temperature_neon_shard(tmp_path):
     _, sources, lost, _ = prepare_actuators(
         state, Actuators(pellets=(pellet,)), physics=cfg.physics, tstep=DT
     )
-    ratio = mass_factors("Ne", ctx.central_mass)[1]
+    assert ctx.species == "Ne"
+    assert ctx.mass_ratio == pytest.approx(mass_factors("Ne", ctx.central_mass)[1])
+    # Omitting species and mass_ratio inherits both from the prepared context.
     _, clouds, atoms = _step(
         ctx,
         state.values,
         PelletBuffer.from_pellets([pellet]),
         DT,
         model=3,
-        species="Ne",
         field=pellet.field,
-        mass_ratio=ratio,
     )
     np.testing.assert_allclose(atoms, lost, rtol=5e-14)
     np.testing.assert_allclose(clouds.background, sources.clouds.background, rtol=5e-14)
     np.testing.assert_allclose(clouds.impurity, sources.clouds.impurity, rtol=5e-14)
+    # Impure gas inherits mass_ratio from the context too.
+    port_pos = jnp.array([SHARD.position])
+    ne_gas = gas_clouds(
+        ctx,
+        port_pos,
+        jnp.array([0.2]),
+        jnp.array([1.0]),
+        jnp.array([1e22]),
+        DT,
+        fractions=jnp.array([1.0]),
+    )
+    _, host_gas, _, _ = prepare_actuators(
+        state,
+        Actuators(gas=(Gas(SHARD.position, 0.2, 1.0, 1e22, species="Ne"),)),
+        physics=cfg.physics,
+        tstep=DT,
+    )
+    np.testing.assert_allclose(ne_gas.impurity, host_gas.clouds.impurity, rtol=5e-14)
+    # Concrete nonzero fraction with species="D2" raises; traced D2 never falls through to Ar.
+    with pytest.raises(ValueError, match="Unsupported shard mixture"):
+        spi_rate(
+            jnp.float64(1e-3),
+            jnp.float64(1e20),
+            jnp.float64(500.0),
+            model=3,
+            species="D2",
+            fraction=jnp.float64(0.3),
+        )
+    traced_d2 = jax.jit(lambda f: spi_rate(1e-3, 1e20, 500.0, model=3, species="D2", fraction=f))(
+        jnp.float64(0.3)
+    )
+    pure_d2 = spi_rate(1e-3, 1e20, 500.0, model=3, species="D2", fraction=0.0)
+    np.testing.assert_allclose(traced_d2, pure_d2, rtol=1e-14)
 
 
 def test_stepper_pellet_radius_gradient(circular, stepper):
@@ -343,12 +376,20 @@ def test_batched_cloud_gradients_and_impurity_balance(circular):
     ((loss, atoms), (dr, dg, ddt)) = run(r, strength, dt)
     np.testing.assert_allclose(atoms, strength * 1e22 * ctx.time_unit * dt, rtol=5e-14)
     assert np.isfinite([dr, dg, ddt]).all()
-    assert dr[0] != 0 and dg[0] == 0 and dg[1] > 0
+    # Closed valve (rate == 0) preserves the exact positive right-hand rate derivative.
+    assert dr[0] != 0 and dg[0] > 0 and dg[1] > 0
     eps = 1e-6
     plus = run(r + eps, strength, dt)[0][0]
     minus = run(r - eps, strength, dt)[0][0]
     np.testing.assert_allclose(dr, (plus - minus) / (2 * eps), rtol=2e-7)
     np.testing.assert_allclose(dg[1], (loss[1] - run(r, strength * 0, dt)[0][0][1]) / 2, rtol=5e-14)
+    np.testing.assert_allclose(
+        dg[0], (run(r, jnp.array([1.0, 2.0]), dt)[0][0][0] - loss[0]), rtol=5e-14
+    )
+    # Negative gas rates still clamp to zero load and zero derivative.
+    (_, neg_atoms), (_, dg_neg, _) = run(r, jnp.array([-1.0, -2.0]), dt)
+    np.testing.assert_array_equal(neg_atoms, 0.0)
+    np.testing.assert_array_equal(dg_neg, 0.0)
 
 
 def test_unresolved_cloud_conserves_inventory_and_vacuum_is_differentiable(circular):
@@ -393,6 +434,35 @@ def test_axisymmetric_and_toroidal_loads(circular):
         ActuatorSources(None, gaussian).apply(Profiles(), ctx.r_q, ctx.z_q, ctx.n_plane + 1)
     with pytest.raises(ValueError, match="Gaussian ECCD"):
         eccd_annuli(ctx, *params, phi0=angles, delta_phi=0.8, harmonic=1)
+    # Invalid, non-periodic or Nyquist-aliased ECCD harmonics must be rejected.
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            eccd_annuli(ctx, *params, harmonic=bad)
+    with pytest.raises(ValueError, match="Nyquist|resolve"):
+        eccd_annuli(ctx, *params, harmonic=2)
+    eq_p3 = diverted_equilibrium(4, 12, 1, 1, 3, xcase=1)
+    st_p3 = initial_state(
+        eq_p3, model=303, tstep=1e-4, n_tor=3, n_plane=4, n_period=3, modes=(0, 3)
+    )
+    ctx_p3 = prepare_device_actuators(st_p3)
+    with pytest.raises(ValueError, match="multiple of n_period"):
+        eccd_annuli(ctx_p3, *params, harmonic=1)
+    with pytest.raises(ValueError, match="resolve"):
+        eccd_annuli(ctx_p3, *params, harmonic=6)
+    valid_p3 = eccd_annuli(ctx_p3, *params, harmonic=3, phase=angles)
+    np.testing.assert_allclose(valid_p3.toroidal.mean(axis=1), 1.0, rtol=5e-14)
+
+
+def test_near_axis_diverted_lookup_hits_collapsed_polar_cells():
+    eq = diverted_equilibrium(6, 16, 2, 2, 4, xcase=3)
+    state = initial_state(eq, model=303, tstep=1e-4, n_tor=1, n_plane=1, seeds={})
+    ctx = prepare_device_actuators(state)
+    rng = np.random.default_rng(42)
+    angles = rng.uniform(0.0, 2 * np.pi, 64)
+    radii = rng.uniform(1e-5, 1e-3, 64)
+    pts = np.column_stack((10.0 + radii * np.cos(angles), radii * np.sin(angles), np.zeros(64)))
+    _, _, inside = jax.jit(sample_plasma_device)(ctx, jnp.asarray(state.values), jnp.asarray(pts))
+    assert np.all(np.asarray(inside))
 
 
 def test_normalization_validation(circular):

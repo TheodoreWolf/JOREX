@@ -8,6 +8,7 @@ Keep the new pellet buffer only when accepting the corresponding plasma step.
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import NamedTuple
 
 import jax
@@ -37,7 +38,7 @@ class DeviceActuatorContext:
     vol_q: jax.Array
     phi: jax.Array
     period: float
-    elem_centers: jax.Array
+    elem_probes: jax.Array
     elem_geom: jax.Array
     elem_bounds: jax.Array
     vertex: jax.Array
@@ -50,8 +51,15 @@ class DeviceActuatorContext:
     central_density: float
     central_mass: float
     time_unit: float
+    species: str = field(default="D2", metadata={"static": True})
+    mass_ratio: float = 1.0
     # Optional log10(Te) grid and electrons per unit impurity mass density.
     impurity_charge: tuple[jax.Array, jax.Array] | None = None
+
+    @property
+    def elem_centers(self) -> jax.Array:
+        """Physical (R, Z) coordinates of element midpoints (s=0.5, t=0.5)."""
+        return self.elem_probes[:, 4]
 
 
 def prepare_device_actuators(
@@ -96,19 +104,27 @@ def prepare_device_actuators(
     # 16 absolute Bézier control points. Their box encloses the entire patch.
     controls = mesh.reshape(-1, 4, 2, 2, 2).cumsum(axis=2).cumsum(axis=3).reshape(-1, 16, 2)
     bounds = np.stack((controls.min(axis=1), controls.max(axis=1)))
+    species = "D2"
+    mass_ratio = 1.0
     charge = None
     if physics is not None and physics.impurity is not None:
         table = physics.impurity.table
-        atom_mass, _ = mass_factors(table.species, mass)
+        species = table.species
+        if species not in ("D2", "Ne", "Ar"):
+            raise ValueError("Injection requires D2, Ne or Ar")
+        atom_mass, mass_ratio = mass_factors(species, mass)
         mean = table.charge_moments(10.0**_LOG_T)[0]
         charge = (jax.device_put(_LOG_T), mass / atom_mass * mean)
+    probe_1d = np.array([0.1, 0.5, 0.9])
+    probe_basis = _basis(np.repeat(probe_1d, 3), np.tile(probe_1d, 3))[0]
+    elem_probes = np.einsum("pi,eij->epj", probe_basis, mesh)
     return DeviceActuatorContext(
         r_q=jax.device_put(r),
         z_q=jax.device_put(z),
         vol_q=jax.device_put(volume),
         phi=jax.device_put(phi),
         period=period,
-        elem_centers=jax.device_put(_basis(0.5, 0.5)[0] @ mesh),
+        elem_probes=jax.device_put(elem_probes),
         elem_geom=jax.device_put(mesh),
         elem_bounds=jax.device_put(bounds),
         vertex=jax.device_put(state.vertex),
@@ -121,20 +137,34 @@ def prepare_device_actuators(
         central_density=density,
         central_mass=mass,
         time_unit=math.sqrt(_MU_ZERO * n0 * mass * _AMU),
+        species=species,
+        mass_ratio=float(mass_ratio),
         impurity_charge=charge,
     )
 
 
 def _locate(ctx, point):
     """Invert the cubic geometry at one point, trying nearby cells in parallel."""
-    k = min(12, len(ctx.elem_centers))
-    distance2 = jnp.sum((ctx.elem_centers - point) ** 2, axis=1)
-    # Near an X-point the containing cell can be long and thin, with many
-    # closer cell centers across the separatrix. Rank only possible hits.
+    k = min(12, len(ctx.elem_probes))
+    # Rank bounding-box hits by closest 3x3 interior probe so elongated wedges
+    # meeting at a collapsed polar axis always place the containing sector first.
+    probe_dist2 = jnp.sum((ctx.elem_probes - point[None, None, :]) ** 2, axis=-1)
+    best_probe = jnp.argmin(probe_dist2, axis=1)
+    distance2 = jnp.min(probe_dist2, axis=1)
     lo, hi = ctx.elem_bounds
     possible = jnp.all((lo - 1e-6 <= point) & (point <= hi + 1e-6), axis=1)
     cells = jax.lax.top_k(jnp.where(possible, -distance2, -jnp.inf), k)[1]
     patches = ctx.elem_geom[cells]
+    grid = jnp.array([0.1, 0.5, 0.9], dtype=jnp.float64)
+    probe_uv = jnp.stack((jnp.repeat(grid, 3), jnp.tile(grid, 3)), axis=-1)
+    primary = probe_uv[best_probe[cells]]
+    # Pair the best interior probe with a near-axis seed (s=0.02) and midpoint
+    # so collapsed polar edges converge reliably within sub-millimetre radii.
+    near_axis = jnp.stack((jnp.full(k, 0.02, dtype=jnp.float64), primary[:, 1]), axis=-1)
+    center = jnp.full((k, 2), 0.5, dtype=jnp.float64)
+    init_uv = jnp.concatenate((primary, near_axis, center), axis=0)
+    cand_cells = jnp.tile(cells, 3)
+    cand_patches = jnp.tile(patches, (3, 1, 1))
 
     def correction(uv, patch):
         value, (rs, zs), (rt, zt) = cubic_basis(*uv)[:3].reshape(3, 16) @ patch
@@ -147,18 +177,18 @@ def _locate(ctx, point):
         return change, jnp.hypot(dr, dz)
 
     def update(_, uv):
-        change, _ = jax.vmap(correction)(uv, patches)
+        change, _ = jax.vmap(correction)(uv, cand_patches)
         return jnp.clip(uv + jnp.clip(change, -0.5, 0.5), 0.0, 1.0)
 
-    uv = jax.lax.fori_loop(0, 16, update, jnp.full((k, 2), 0.5, dtype=jnp.float64))
-    _, error = jax.vmap(correction)(uv, patches)
+    uv = jax.lax.fori_loop(0, 18, update, init_uv)
+    _, error = jax.vmap(correction)(uv, cand_patches)
     best = jnp.argmin(error)
     inside = (error[best] <= 1e-6) & (point[0] > 0)
     # One unconstrained Newton correction at the root gives the derivative
     # of the inverse map, independent of the discrete search and clipping.
     seed = jax.lax.stop_gradient(uv[best])
-    change, _ = correction(seed, patches[best])
-    return cells[best], seed + jnp.where(inside, change, 0.0), inside
+    change, _ = correction(seed, cand_patches[best])
+    return cand_cells[best], seed + jnp.where(inside, change, 0.0), inside
 
 
 def sample_plasma_device(
@@ -325,10 +355,29 @@ def _angular(ctx, phi0, delta_phi):
     return angular / jnp.mean(angular, axis=1, keepdims=True)
 
 
+def _resolve_species_and_ratio(ctx, species, mass_ratio):
+    resolved_species = ctx.species if species is None else species
+    if resolved_species not in ("D2", "Ne", "Ar"):
+        raise ValueError("Injection requires D2, Ne or Ar")
+    if mass_ratio is not None:
+        resolved_ratio = mass_ratio
+    elif resolved_species == ctx.species:
+        resolved_ratio = ctx.mass_ratio
+    else:
+        resolved_ratio = (
+            1.0
+            if resolved_species == "D2"
+            else float(mass_factors(resolved_species, ctx.central_mass)[1])
+        )
+    return resolved_species, resolved_ratio
+
+
 def _clouds(ctx, positions, widths, delta_phis, atoms, dt, fractions, mass_ratio):
     r, z, phi0 = positions.T
     # Use finite denominators even for zero-filled padding or off-mesh slots.
-    enabled = (atoms > 0) & (widths > 0) & (delta_phis > 0)
+    # Keep zero-atom resolved slots active so closed gas valves retain their
+    # exact linear rate derivative.
+    enabled = (widths > 0) & (delta_phis > 0)
     widths = jnp.where(widths > 0, widths, 1.0)
     delta_phis = jnp.where(delta_phis > 0, delta_phis, 1.0)
     distance2 = (ctx.r_q[:, None] - r) ** 2 + (ctx.z_q[:, None] - z) ** 2
@@ -352,16 +401,18 @@ def step_pellets(
     dt: float | jax.Array,
     *,
     model: int | str = "parks",
-    species: str = "D2",
+    species: str | None = None,
     field: float | jax.Array = 0.0,
-    mass_ratio: float = 1.0,
+    mass_ratio: float | None = None,
 ) -> tuple[PelletBuffer, Clouds, jax.Array]:
     """Fly, sample and ablate over normalized dt, returning state, loads and atoms lost.
 
     Use static model and species, with one field value or a value per pellet.
-    Choose mass_ratio as in impurity600.mass_factors for transported impurities.
-    A cloud that misses mesh quadrature deposits nothing and retains its inventory.
+    When omitted, species and mass_ratio default to the context prepared from
+    physics (or pure D2 with ratio 1.0). A cloud that misses mesh quadrature
+    deposits nothing and retains its inventory.
     """
+    resolved_species, resolved_ratio = _resolve_species_and_ratio(ctx, species, mass_ratio)
     active = pellets.active & (pellets.radius > 0)
     h = ctx.time_unit * dt
     midpoint, _ = fly_pellets(pellets.position, pellets.velocity, h / 2)
@@ -378,7 +429,7 @@ def step_pellets(
             rho * ctx.n0,
             te_ev,
             model=model,
-            species=species,
+            species=resolved_species,
             field=field,
             fraction=pellets.fraction,
         )
@@ -386,7 +437,7 @@ def step_pellets(
     atoms = jnp.where(active & inside, jnp.minimum(inventory, rate * h), 0.0)
     width = jnp.maximum(pellets.width, pellets.width_ratio * pellets.radius)
     clouds, atoms = _clouds(
-        ctx, midpoint, width, pellets.delta_phi, atoms, dt, pellets.fraction, mass_ratio
+        ctx, midpoint, width, pellets.delta_phi, atoms, dt, pellets.fraction, resolved_ratio
     )
     remaining = jnp.maximum(inventory - atoms, 0.0)
     radius = pellets.radius * _safe_pow(remaining / jnp.where(inventory > 0, inventory, 1.0), 1 / 3)
@@ -409,20 +460,25 @@ def gas_clouds(
     dt: float | jax.Array,
     *,
     fractions: jax.Array | None = None,
-    mass_ratio: float = 1.0,
+    species: str | None = None,
+    mass_ratio: float | None = None,
 ) -> Clouds:
     """Normalize gas ports at (R, Z, phi) with rates in atoms/s over JOREK dt.
 
-    Nonpositive rates and clouds missing the mesh quadrature give zero loads.
+    Negative rates and clouds missing the mesh quadrature give zero loads.
+    Zero rates give zero load while preserving the exact right-hand rate
+    derivative for gradient-based valve control. When omitted, species and
+    mass_ratio default to the context prepared from physics.
     """
+    _, resolved_ratio = _resolve_species_and_ratio(ctx, species, mass_ratio)
     positions = jnp.asarray(positions)
     if fractions is None:
         fractions = 0.0
     widths, delta_phis, rates, fractions, _ = jnp.broadcast_arrays(
         widths, delta_phis, rates, fractions, positions[:, 0]
     )
-    atoms = jnp.maximum(rates, 0.0) * (ctx.time_unit * dt)
-    return _clouds(ctx, positions, widths, delta_phis, atoms, dt, fractions, mass_ratio)[0]
+    atoms = jnp.where(rates >= 0.0, rates, 0.0) * (ctx.time_unit * dt)
+    return _clouds(ctx, positions, widths, delta_phis, atoms, dt, fractions, resolved_ratio)[0]
 
 
 def eccd_annuli(
@@ -443,6 +499,8 @@ def eccd_annuli(
     By default the drive is axisymmetric. Supply phi0 and delta_phi for a
     periodic Gaussian of unit plane mean, or a physical harmonic and optional
     phase in radians for O-point modulation 1 + cos(harmonic * phi - phase).
+    The harmonic must be a positive multiple of n_period resolved below
+    Nyquist by n_plane so the discrete plane mean stays exactly unity.
     """
     r_geo, radius, width, current, heat = jnp.broadcast_arrays(
         r_geo, radius, width, jnp.atleast_1d(current), 0.0 if heat is None else heat
@@ -455,6 +513,12 @@ def eccd_annuli(
             ctx, jnp.broadcast_to(phi0, current.shape), jnp.broadcast_to(delta_phi, current.shape)
         )
     elif harmonic is not None:
+        if isinstance(harmonic, bool) or not isinstance(harmonic, Integral) or harmonic <= 0:
+            raise ValueError("ECCD harmonic must be a positive integer")
+        if harmonic % ctx.n_period != 0:
+            raise ValueError("ECCD harmonic must be a multiple of n_period")
+        if 2 * (harmonic // ctx.n_period) >= ctx.n_plane:
+            raise ValueError("n_plane must resolve both components of the ECCD harmonic")
         phase = jnp.broadcast_to(0.0 if phase is None else phase, current.shape)
         toroidal = 1.0 + jnp.cos(harmonic * ctx.phi - phase[:, None])
     elif phase is not None:
