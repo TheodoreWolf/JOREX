@@ -304,6 +304,32 @@ def test_untapered_balanced_grids_tilts_and_stage2_derivative():
     )
     assert all(np.isfinite(field).all() for field in tab_dn) and tab_dn.minor_radius > 0
 
+    # Mixed vmap batch (clean + Stage-2-firing member): exact serial parity for
+    # values and reverse-mode gradients, and Stage 2 only loops over failing rays.
+    psi_dn = jnp.asarray(st_dn.values[st_dn.vertex, 0, :, 0] * st_dn.size)
+    rz_dn = jnp.asarray(st_dn.x[st_dn.vertex] * st_dn.size[..., None])
+    ed_dn = flux_search(st_dn)
+    x0_dn = rz_dn[..., 0] - 10.0 * jnp.array([1.0, 0.0, 0.0, 0.0])
+    opts_dn = Bootstrap(cutoff=0.96, n_theta=64)
+
+    def dn_quantity(shift):
+        p = psi_dn + eq_dn.width * (shift[0] * x0_dn + shift[1] * rz_dn[..., 1])
+        table = _bootstrap_surfaces(p, rz_dn, ed_dn, 10.0, opts_dn)
+        q, ft, field = table.sample(jnp.float64(0.5), jorek=False)
+        return q + ft + field + table.minor_radius
+
+    shifts = jnp.array([[0.0, 1.0e-3], [0.0196, 0.0231]], dtype=jnp.float64)
+    vmap_vg = jax.jit(jax.vmap(jax.value_and_grad(dn_quantity)))
+    serial_vg = jax.jit(jax.value_and_grad(dn_quantity))
+    batch_vals, batch_grads = vmap_vg(shifts)
+    for idx in range(2):
+        sv, sg = serial_vg(shifts[idx])
+        np.testing.assert_allclose(batch_vals[idx], sv, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(batch_grads[idx], sg, rtol=1e-10, atol=1e-10)
+    # Verify Stage 2 lowers to a dynamic while_loop (not an unconditional 1984-ray scan).
+    jaxpr = jax.make_jaxpr(jax.vmap(dn_quantity))(shifts)
+    assert any(eqn.primitive.name == "while" for eqn in jaxpr.jaxpr.eqns)
+
 
 def test_jorek_segments_reject_open_wall_limited_contours():
     eq = diverted_equilibrium(

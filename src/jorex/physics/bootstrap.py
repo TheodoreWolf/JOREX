@@ -229,20 +229,23 @@ def _radial_points(patches, origin, axis, width, levels, angles, saddles=None, *
             best = jnp.argmin(e_valid)
             return c_rep[best], uv_f[best], e_valid[best]
 
-        def run_stage2():
-            def body(i, carry):
-                c_arr, s_arr, e_arr = carry
+        def more(carry):
+            return ~jnp.all(carry[3])
 
-                def fix():
-                    bc, bs, be = refine_one(i)
-                    return c_arr.at[i].set(bc), s_arr.at[i].set(bs), e_arr.at[i].set(be)
+        def refine_body(carry):
+            c_arr, s_arr, e_arr, done = carry
+            i = jnp.argmin(done)
+            needs = ~done[i]
+            bc, bs, be = refine_one(i)
+            return (
+                c_arr.at[i].set(jnp.where(needs, bc, c_arr[i])),
+                s_arr.at[i].set(jnp.where(needs, bs, s_arr[i])),
+                e_arr.at[i].set(jnp.where(needs, be, e_arr[i])),
+                done.at[i].set(True),
+            )
 
-                return jax.lax.cond(stage1_ok[i], lambda: carry, fix)
-
-            return jax.lax.fori_loop(0, len(rays), body, (cells, seed, err_min))
-
-        cells, seed, err_min = jax.lax.cond(
-            jnp.all(stage1_ok), lambda: (cells, seed, err_min), run_stage2
+        cells, seed, err_min, _ = jax.lax.while_loop(
+            more, refine_body, (cells, seed, err_min, stage1_ok)
         )
 
     change = correction(seed, cells, direction, target, patches, origin)[0]
