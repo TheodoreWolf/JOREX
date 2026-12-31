@@ -1,4 +1,4 @@
-"""Time-dependent resonant magnetic perturbations on a fixed limiter."""
+"""Time-dependent resonant magnetic perturbations on a fixed boundary."""
 
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -7,6 +7,15 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from ..core.mesh import BoundaryRegion
+
+_TARGETS = (
+    BoundaryRegion.LOWER_INNER_TARGET,
+    BoundaryRegion.LOWER_OUTER_TARGET,
+    BoundaryRegion.UPPER_INNER_TARGET,
+    BoundaryRegion.UPPER_OUTER_TARGET,
+)
 
 
 def boundary_nodes(state):
@@ -55,6 +64,8 @@ class RMP:
     The default sigmoid runs from zero to exactly one over ramp_up_time.
     The 'linear' ramp has constant slope. The 'jorek' option reproduces
     the reference's explicit time integration and first-node cutoff.
+    With exclude_targets=True, supply the same full tables. The drive
+    skips all target traces and monitors the first remaining wall value.
     """
 
     cosine: np.ndarray
@@ -64,8 +75,11 @@ class RMP:
     ramp_up_time: float = 1000.0
     start_time: float = 0.0
     ramp: str = "sigmoid"
+    exclude_targets: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.exclude_targets, bool):
+            raise TypeError("exclude_targets must be a boolean")
         for key in ("cosine", "sine"):
             table = np.array(getattr(self, key), dtype=np.float64, copy=True)
             if table.ndim == 2:
@@ -117,13 +131,18 @@ class RMP:
     def first_slot(self):
         return 2 * int(self.first_mode) - 1
 
+    @property
+    def n_channels(self) -> int:
+        """One increment per real Fourier slot, in cosine/sine pair order."""
+        return 2 * len(self.cosine)
+
     def _slots(self, n_tor):
-        end = self.first_slot + 2 * len(self.cosine)
+        end = self.first_slot + self.n_channels
         if n_tor is not None and end > n_tor:
             raise ValueError("RMP spectrum exceeds the available Fourier pairs")
         return np.arange(self.first_slot, end, dtype=np.int32)
 
-    def increment(self, time, dt, *, wall_flux=0.0):
+    def increment(self, time, dt, *, wall_flux=0.0, node_index=0):
         """Fraction of the specified perturbation to add on this step."""
         t = jnp.asarray(time, dtype=jnp.float64) - self.start_time
         dt = jnp.asarray(dt, dtype=jnp.float64)
@@ -134,7 +153,7 @@ class RMP:
                 -0.5 * rate * length
             )
             change = dt * (rate * signal * (1.0 - signal) + 1.0e-6)
-            return jnp.where(jnp.abs(wall_flux) <= abs(self.cosine[0, 0, 0]), change, 0.0)
+            return jnp.where(jnp.abs(wall_flux) <= abs(self.cosine[0, node_index, 0]), change, 0.0)
 
         def target(elapsed):
             fraction = jnp.clip(elapsed / length, 0.0, 1.0)
@@ -149,9 +168,8 @@ class RMP:
 
         return target(t + dt) - target(t)
 
-    def prepare(self, state):
-        """Project physical profile slopes onto the limiter's cubic tangents."""
-        nodes = boundary_nodes(state)
+    def _project(self, state, nodes):
+        """Project physical profile slopes onto the boundary's cubic tangents."""
         if self.cosine.shape[1] != len(nodes):
             raise ValueError(f"Expected {len(nodes)} boundary nodes per RMP harmonic")
         slots = self._slots(state.n_tor)
@@ -162,25 +180,130 @@ class RMP:
         directions = state.x[nodes[which], dof]
         derivatives = np.einsum("mni,ni->mn", tables[:, which, 1:], directions)
         flux = np.where(dof[None] == 0, tables[:, which, 0], derivatives)
+        rows = state.index[nodes[which], dof]
+        monitor_pos = 0
+        if self.exclude_targets:
+            if state.boundary_regions is None:
+                raise ValueError("exclude_targets requires labeled diverted boundary regions")
+            cells, sides = np.nonzero(np.isin(state.boundary_regions, _TARGETS))
+            ends = state.vertex[cells[:, None], np.stack((sides, (sides + 1) % 4), axis=1)]
+            tangents = 1 + sides[:, None] % 2
+            # A junction shares its value with the target, but its other
+            # tangent still controls the adjacent wall segment.
+            target_dofs = np.stack((state.index[ends, 0], state.index[ends, tangents]))
+            keep = ~np.isin(rows, target_dofs)
+            if not np.any(keep):
+                raise ValueError("exclude_targets leaves no driven boundary degrees of freedom")
+            rows, flux = rows[keep], flux[:, keep]
+            wall = which[keep & (dof == 0)]
+            if len(wall):
+                monitor_pos = int(wall[0])
+            elif self.ramp == "jorek":
+                raise ValueError("The jorek ramp needs a non-target boundary value")
         width = state.n_tor * len(state.fields)
-        indices = width * state.index[nodes[which], dof] + slots[:, None]
+        indices = width * rows + slots[:, None]
+        return indices, flux, (int(nodes[monitor_pos]), monitor_pos)
+
+    def prepare(self, state) -> "_BoundaryLoad":
+        """Prepare independent cosine and sine increments for each mode."""
+        indices, flux, monitor = self._project(state, boundary_nodes(state))
+        # Each control acts on one contiguous block in the flattened load.
+        basis = np.zeros((self.n_channels, *flux.shape), dtype=np.float64)
+        channels = np.arange(self.n_channels)
+        basis[channels, channels] = flux
         return _BoundaryLoad(
-            self, int(nodes[0]), jax.device_put(indices.ravel()), jax.device_put(flux.ravel())
+            self,
+            jax.device_put(indices.ravel()),
+            jax.device_put(basis.reshape(self.n_channels, -1)),
+            (monitor,),
+            jax.device_put(flux.ravel()),
         )
+
+
+@dataclass(frozen=True, eq=False)
+class RMPBasis:
+    """Independently weighted coil profiles, possibly driving overlapping modes.
+
+    Each channel drives its complete RMP table with a single increment.
+    Without explicit increments each profile follows its own ramp.
+    """
+
+    channels: tuple[RMP, ...]
+
+    def __post_init__(self):
+        channels = tuple(self.channels)
+        if not channels:
+            raise ValueError("RMPBasis requires at least one channel")
+        if not all(isinstance(ch, RMP) for ch in channels):
+            raise TypeError("RMPBasis channels must be RMP profiles")
+        object.__setattr__(self, "channels", channels)
+
+    @property
+    def n_channels(self) -> int:
+        return len(self.channels)
+
+    def _slots(self, n_tor) -> np.ndarray:
+        return np.unique(np.concatenate([ch._slots(n_tor) for ch in self.channels]))
+
+    def prepare(self, state) -> "_BoundaryLoad":
+        """Combine projected coil profiles in a shared boundary index space."""
+        nodes = boundary_nodes(state)
+        profiles = [ch._project(state, nodes) for ch in self.channels]
+        indices = np.unique(np.concatenate([idx.ravel() for idx, _, _ in profiles]))
+        basis = np.zeros((self.n_channels, len(indices)), dtype=np.float64)
+        for row, (idx, flux, _) in zip(basis, profiles, strict=True):
+            np.add.at(row, np.searchsorted(indices, idx), flux)
+        monitors = tuple(monitor for _, _, monitor in profiles)
+        return _BoundaryLoad(self, jax.device_put(indices), jax.device_put(basis), monitors)
 
 
 @dataclass(frozen=True)
 class _BoundaryLoad:
-    rmp: RMP
-    node: int
+    rmp: RMP | RMPBasis
     indices: jax.Array
-    flux: jax.Array
+    flux_basis: jax.Array
+    monitors: tuple[tuple[int, int], ...]
+    flux: jax.Array | None = None
 
-    def apply(self, rhs, values, time, dt):
-        amplitude = self.rmp.increment(
-            time, dt, wall_flux=values[self.node, self.rmp.first_slot, 0, 0]
-        )
+    @property
+    def node(self):
+        return self.monitors[0][0]
+
+    @property
+    def n_channels(self) -> int:
+        return self.rmp.n_channels
+
+    @property
+    def allow_scalar(self) -> bool:
+        return isinstance(self.rmp, RMP) or self.n_channels == 1
+
+    def resolve_delta(self, rmp_delta):
+        delta = jnp.asarray(rmp_delta, dtype=jnp.float64)
+        if delta.ndim == 0 and self.allow_scalar:
+            return jnp.broadcast_to(delta, (self.n_channels,))
+        if delta.shape != (self.n_channels,):
+            raise ValueError(f"Expected rmp_delta shape ({self.n_channels},), got {delta.shape}")
+        return delta
+
+    def apply(self, rhs, values, time, dt, *, rmp_delta=None):
+        def amplitude(ch, monitor):
+            node, pos = monitor
+            return ch.increment(
+                time, dt, wall_flux=values[node, ch.first_slot, 0, 0], node_index=pos
+            )
+
         # The matrix already has the 1e12 diagonal boundary penalty on
-        # nonzero harmonics. This is a prescribed increment, not a source
-        # integrated over the element volume.
-        return jnp.asarray(rhs).at[self.indices].add(1.0e12 * amplitude * self.flux)
+        # nonzero harmonics. Preserve the scalar ramp's multiplication order.
+        if rmp_delta is not None:
+            delta = self.resolve_delta(rmp_delta)
+        elif isinstance(self.rmp, RMP):
+            load = 1.0e12 * amplitude(self.rmp, self.monitors[0]) * self.flux
+            return jnp.asarray(rhs).at[self.indices].add(load)
+        else:
+            delta = jnp.stack(
+                [
+                    amplitude(ch, monitor)
+                    for ch, monitor in zip(self.rmp.channels, self.monitors, strict=True)
+                ]
+            )
+        return jnp.asarray(rhs).at[self.indices].add(1.0e12 * (delta @ self.flux_basis))

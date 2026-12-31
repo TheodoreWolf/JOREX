@@ -9,6 +9,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from ..physics.rmp import RMP, RMPBasis
 from ..solvers.device_assembly import _get_plan
 from ..solvers.distributed import AXIS, Exchange, SpatialShard, gather_rows, partition, solve
 from .stepper import (
@@ -17,6 +18,7 @@ from .stepper import (
     _gear_previous_dt,
     _next_history,
     _resolve_history,
+    _resolve_rmp_delta,
     _valid_step_dt,
     _validate_dt,
     prepare_stepper,
@@ -65,6 +67,7 @@ class DistributedStepper:
         restart_history=False,
         return_history=False,
         return_info=False,
+        rmp_delta=None,
     ):
         """Return fields and increments, optionally followed by history and solve diagnostics.
 
@@ -72,6 +75,7 @@ class DistributedStepper:
         continuing. Compiling this method with jax.jit is recommended.
         """
         stepper = self.base
+        rmp_delta = _resolve_rmp_delta(stepper, rmp_delta)
         dt = stepper.default_dt if dt is None else dt
         _validate_dt(dt)
         dt = jnp.asarray(dt, jnp.float64)
@@ -81,13 +85,13 @@ class DistributedStepper:
         @partial(
             jax.shard_map,
             mesh=self.mesh,
-            in_specs=(P(AXIS), P(), P(), P(), P(), P(), P()),
+            in_specs=(P(AXIS), P(), P(), P(), P(), P(), P(), P()),
             out_specs=P(),
             # The element kernels use scans with invariant zero initializers.
             # Every path to replicated outputs passes through an all-gather.
             check_vma=False,
         )
-        def run(shard, values, deltas, dt, prev, init_width, time):
+        def run(shard, values, deltas, dt, prev, init_width, time, drive):
             local = replace(
                 stepper,
                 n_blocks=len(shard.cols),
@@ -101,7 +105,7 @@ class DistributedStepper:
             )
             rhs = gather_rows(rhs.reshape(local.n_rows, -1), self.rows).ravel()
             if stepper.boundary_load is not None:
-                rhs = stepper.boundary_load.apply(rhs, values, time, dt)
+                rhs = stepper.boundary_load.apply(rhs, values, time, dt, rmp_delta=drive)
                 rhs = jnp.where(_valid_step_dt(dt, prev), rhs, jnp.nan)
             result = solve(
                 data,
@@ -128,7 +132,7 @@ class DistributedStepper:
             return *updated, width, info
 
         v, d, width, info = run(
-            self.shard, values, deltas, dt, prev, hist.initial_flux_width, hist.time
+            self.shard, values, deltas, dt, prev, hist.initial_flux_width, hist.time, rmp_delta
         )
         result = (v, d)
         if return_history:
@@ -149,7 +153,7 @@ def prepare_distributed_stepper(
     max_iter=200,
     gmres_rtol=1e-8,
     krylov="gmres",
-    rmp=None,
+    rmp: RMP | RMPBasis | None = None,
 ):
     """Prepare row shards and a Fourier family exchange on local JAX devices.
 

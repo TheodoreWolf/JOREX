@@ -20,7 +20,7 @@ from ..models.reference.kink import _table_device, kink_inputs_device
 from ..models.reference.planes import _ORDERED_KEYS, ordered_element
 from ..physics.bootstrap import _bootstrap_surfaces
 from ..physics.profiles import EquilibriumProfiles
-from ..physics.rmp import RMP, _BoundaryLoad
+from ..physics.rmp import RMP, RMPBasis, _BoundaryLoad
 from ..physics.sheath import _target_system, _Targets
 from ..solvers.assembly import _target_options
 from ..solvers.device_assembly import (
@@ -463,6 +463,31 @@ def _validate_dt(value, *, allow_vector: bool = False) -> None:
         raise ValueError("Expected a finite positive timestep")
 
 
+def _resolve_rmp_delta(stepper, rmp_delta):
+    if rmp_delta is None:
+        return None
+    if stepper.boundary_load is None:
+        raise ValueError("rmp_delta requires a stepper prepared with rmp")
+    return stepper.boundary_load.resolve_delta(rmp_delta)
+
+
+def _prepare_rollout_rmp(stepper, rmp_delta, steps):
+    if rmp_delta is None:
+        return None
+    shape = (steps, stepper.n_rmp_channels)
+    if stepper.boundary_load is not None and jnp.ndim(rmp_delta) == 2:
+        delta = jnp.asarray(rmp_delta, dtype=jnp.float64)
+        if delta.shape != shape:
+            raise ValueError(f"Expected rmp_delta sequence shape {shape}, got {delta.shape}")
+        return delta
+    return jnp.broadcast_to(_resolve_rmp_delta(stepper, rmp_delta), shape)
+
+
+def _drive_kwargs(delta):
+    # Keep the undriven step callback independent of boundary controls.
+    return {} if delta is None else {"rmp_delta": delta}
+
+
 def _resolve_history(
     stepper: "DeviceStepper",
     *,
@@ -549,11 +574,11 @@ def _mesh_structure(state: Restart):
     return edges, None
 
 
-def _driven_slots(state: Restart, rmp: RMP | None) -> tuple[int, ...]:
+def _driven_slots(state: Restart, rmp: RMP | RMPBasis | None) -> tuple[int, ...]:
     if rmp is None:
         return ()
-    if not isinstance(rmp, RMP):
-        raise TypeError("Expected RMP boundary profiles")
+    if not isinstance(rmp, (RMP, RMPBasis)):
+        raise TypeError("Expected RMP or RMPBasis boundary profiles")
     return tuple(rmp._slots(state.n_tor)) if state.full_mhd else ()
 
 
@@ -562,7 +587,7 @@ def _resolve_step_setup(
     physics: FullMHD | ReducedMHD | None,
     mode_families: ModeFamilies | None,
     newton: NewtonOptions | None,
-    rmp: RMP | None,
+    rmp: RMP | RMPBasis | None,
 ):
     """Validate restart, spectrum, physics, mesh structure, and boundary drive once."""
     validate_spectrum(state.n_tor, state.n_plane, state.n_period, state.modes)
@@ -599,11 +624,8 @@ def _resolve_step_setup(
             raise ValueError("Model 710 requires explicit FullMHD parameters")
     elif physics is not None and not isinstance(physics, ReducedMHD):
         raise ValueError(f"Incompatible physics for model {state.model}")
-    if isinstance(physics, ReducedMHD) and physics.sheath is not None:
-        if newton is not None:
-            raise ValueError("Sheath constraints do not support Newton corrections")
-        if rmp is not None:
-            raise ValueError("Sheath constraints require fixed target flux without RMP drive")
+    if isinstance(physics, ReducedMHD) and physics.sheath is not None and newton is not None:
+        raise ValueError("Sheath constraints do not support Newton corrections")
     driven_slots = _driven_slots(state, rmp)
     return physics, mode_families, edges, ring_blocks, driven_slots
 
@@ -676,6 +698,11 @@ class DeviceStepper:
     @property
     def n_fields(self) -> int:
         return self.layout.n_fields
+
+    @property
+    def n_rmp_channels(self) -> int:
+        """Number of independent boundary increments accepted per step."""
+        return 0 if self.boundary_load is None else self.boundary_load.n_channels
 
     def _unpack_increment(self, increment: jax.Array) -> jax.Array:
         shape = (self.n_rows, self.n_fields, self.n_tor)
@@ -883,6 +910,7 @@ class DeviceStepper:
         time,
         factor_cache=None,
         iter_precon=None,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Assemble and solve one step with an optional detached preconditioner carry."""
         reuse_limit = self._reuse_limit(iter_precon)
@@ -891,7 +919,7 @@ class DeviceStepper:
             values, deltas, dt, previous_dt, init_width, phys
         )
         if self.boundary_load is not None:
-            rhs = self.boundary_load.apply(rhs, values, time, dt)
+            rhs = self.boundary_load.apply(rhs, values, time, dt, rmp_delta=rmp_delta)
             rhs = jnp.where(valid_step, rhs, jnp.nan)
         cur_factors, can_reuse = self._step_factors(
             blocks, dt, valid_step, factor_cache, reuse_limit
@@ -961,9 +989,22 @@ class DeviceStepper:
             info,
         )
 
-    def _step_with_width(self, values, deltas, dt, previous_dt, init_width, phys, time):
+    def _step_with_width(
+        self,
+        values,
+        deltas,
+        dt,
+        previous_dt,
+        init_width,
+        phys,
+        time,
+        *,
+        rmp_delta: float | jax.Array | None = None,
+    ):
         """Fresh solve for bounded rollouts, retries and step-doubling probes."""
-        return self._solve_step(values, deltas, dt, previous_dt, init_width, phys, time)[:3]
+        return self._solve_step(
+            values, deltas, dt, previous_dt, init_width, phys, time, rmp_delta=rmp_delta
+        )[:3]
 
     def _factor_spec(self):
         dummy = jax.ShapeDtypeStruct(
@@ -1026,8 +1067,13 @@ class DeviceStepper:
         iter_precon: int | None = None,
         return_factor_cache: bool = False,
         return_info: bool = False,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Advance one implicit timestep.
+
+        Pass ``rmp_delta`` to override the prepared ramps with per-channel
+        increments. A scalar drives every real slot of a single RMP, or
+        the sole channel of a one-channel RMPBasis.
 
         When ``previous_dt`` and ``history`` are omitted, Gear history matches
         :func:`jorex.stepping.timestep.advance`: nonzero restarts use
@@ -1075,6 +1121,7 @@ class DeviceStepper:
             hist.time,
             cache,
             iter_precon,
+            rmp_delta=_resolve_rmp_delta(self, rmp_delta),
         )
         result = (next_values, next_deltas)
         if return_history:
@@ -1106,6 +1153,7 @@ class DeviceStepper:
         iter_precon: int | None = None,
         return_factor_cache: bool = False,
         return_info: bool = False,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Advance by one step with differentiable dt backoff via ``whilei_loop``.
 
@@ -1116,6 +1164,8 @@ class DeviceStepper:
         Gear rescaling from the same accepted ``previous_dt`` (resolved from
         ``history``, ``previous_dt``, or the prepared restart).
 
+        An explicit ``rmp_delta`` is for the requested dt. Shorter trials
+        and half-step probes scale it to maintain the same ramp rate.
         Pass ``control`` to select the entire policy in place of the separate
         retry and positivity keywords, including optional local error control.
         Returns ``(next_values, next_deltas, dt_used, attempts, converged)``,
@@ -1155,6 +1205,7 @@ class DeviceStepper:
             factor_cache=cache,
             iter_precon=iter_precon,
             return_info=return_info,
+            rmp_delta=_resolve_rmp_delta(self, rmp_delta),
         )
         result = (v, d, used, attempts, ok)
         if return_history:
@@ -1186,6 +1237,7 @@ class DeviceStepper:
         factor_cache=None,
         iter_precon=None,
         return_info=False,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Evaluate each trial from the same accepted state, including the Gear history."""
 
@@ -1209,17 +1261,31 @@ class DeviceStepper:
             return ~ok & (count <= control.max_retries)
 
         def trial(
-            i, stats, vals, dlts, requested, prev, has_prev, init_width, parameters, start, cache
+            i,
+            stats,
+            vals,
+            dlts,
+            requested,
+            prev,
+            has_prev,
+            init_width,
+            parameters,
+            start,
+            cache,
+            drive,
         ):
             length = requested * jnp.asarray(control.backoff, dtype=jnp.float64) ** i
+            trial_delta = None if drive is None else drive * (length / requested)
             use_prev = _gear_previous_dt(self, length, prev, has_prev, parameters)
             args = (vals, dlts, length, use_prev, init_width, parameters, start)
             if cache is None and not return_info:
-                v, d, w = self._step_with_width(*args)
+                v, d, w = self._step_with_width(*args, **_drive_kwargs(trial_delta))
                 candidate = info = None
                 stale = stats
             else:
-                v, d, w, candidate, info = self._solve_step(*args, cache, iter_precon)
+                v, d, w, candidate, info = self._solve_step(
+                    *args, cache, iter_precon, rmp_delta=trial_delta
+                )
                 stale = stats | (~info["refreshed"] & (info["status"] != 0))
             ok = (length > 0) & jnp.isfinite(length) & (start + length > start) & admissible(v, d)
             ratio = jnp.float64(0.0)
@@ -1227,9 +1293,17 @@ class DeviceStepper:
                 half = length / 2
 
                 def compare(_):
+                    half_delta = None if trial_delta is None else 0.5 * trial_delta
                     prior = _gear_previous_dt(self, half, prev, has_prev, parameters)
                     mid, delta, mid_width = self._step_with_width(
-                        vals, dlts, half, prior, init_width, parameters, start
+                        vals,
+                        dlts,
+                        half,
+                        prior,
+                        init_width,
+                        parameters,
+                        start,
+                        **_drive_kwargs(half_delta),
                     )
                     fine, end_delta, _ = self._step_with_width(
                         mid,
@@ -1239,6 +1313,7 @@ class DeviceStepper:
                         mid_width,
                         parameters,
                         start + half,
+                        **_drive_kwargs(half_delta),
                     )
                     ratio = control.error_ratio(vals, v, fine, xp=jnp)
                     return jnp.where(
@@ -1302,6 +1377,7 @@ class DeviceStepper:
             phys,
             jnp.asarray(time, dtype=jnp.float64),
             factor_cache,
+            rmp_delta,
         )
         v, d, w, used, ok, attempts, ratio, candidate, info = out.state
         next_cache = None
@@ -1358,6 +1434,7 @@ class DeviceStepper:
         iter_precon: int | None = None,
         return_stats: bool = False,
         return_history: bool = False,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Advance a fixed number of timesteps via ``jax.lax.scan``.
 
@@ -1372,6 +1449,10 @@ class DeviceStepper:
         ``return_stats=True``, a nonzero ``correction_iterations`` counts extra
         work on steps whose first solution missed the original equations.
 
+        A vector of shape (n_rmp_channels,) repeats at every step. Supply
+        (steps, n_rmp_channels) for a sequence of boundary increments.
+        Scalar ``rmp_delta`` follows the same rules as :meth:`step`.
+
         By default one physics pytree applies to every step. With
         ``scan_physics=True``, supply a physics pytree whose every dynamic
         leaf has a leading axis of length ``steps``, including coefficients
@@ -1381,6 +1462,7 @@ class DeviceStepper:
         """
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
             raise ValueError("steps must be a positive integer")
+        drives = _prepare_rollout_rmp(self, rmp_delta, steps)
         phys, sequence = self._prepare_rollout_physics(physics, steps, scan_physics)
         reuse_limit = self._reuse_limit(iter_precon)
         dt_raw = self.default_dt if dt is None else dt
@@ -1409,12 +1491,21 @@ class DeviceStepper:
 
         def body(carry, inputs):
             vals, dlts, prev_dt, has_prev, width, factors = carry
-            step_dt, time, parameters = inputs
+            step_dt, time, parameters, drive = inputs
             if not scan_physics:
                 parameters = phys
             use_prev = _gear_previous_dt(self, step_dt, prev_dt, has_prev, parameters)
             v, d, w, next_cache, info = self._solve_step(
-                vals, dlts, step_dt, use_prev, width, parameters, time, factors, iter_precon
+                vals,
+                dlts,
+                step_dt,
+                use_prev,
+                width,
+                parameters,
+                time,
+                factors,
+                iter_precon,
+                rmp_delta=drive,
             )
             ok = info["status"] == 0
             next_carry = (v, d, jnp.where(ok, step_dt, jnp.nan), has_prev | ok, w, next_cache)
@@ -1429,7 +1520,7 @@ class DeviceStepper:
             hist.initial_flux_width,
             cache,
         )
-        final, (traj, stats) = jax.lax.scan(step_fn, initial, (schedule, times, sequence))
+        final, (traj, stats) = jax.lax.scan(step_fn, initial, (schedule, times, sequence, drives))
         final_v, final_d, final_prev, final_has_prev, final_w, _ = final
         result = (final_v, final_d, traj)
         if return_stats or return_history:
@@ -1469,13 +1560,16 @@ class DeviceStepper:
         history: StepperHistory | None = None,
         return_stats: bool = False,
         return_history: bool = False,
+        rmp_delta: float | jax.Array | None = None,
     ):
         """Advance to t_end or an earlier stopping condition with bounded AD.
 
         ``t0`` defaults to ``history.time`` when ``history`` is given and
         otherwise to ``self.initial_time``. The requested ``dt`` is an upper
-        bound. With an :class:`AdaptiveTime` policy each accepted step can grow
-        back toward that bound. A failed attempt never advances time or Gear
+        bound. Explicit ``rmp_delta`` increments are defined for this bound
+        and scale with the actual accepted length. With an :class:`AdaptiveTime`
+        policy each accepted step can grow back toward that bound.
+        A failed attempt never advances time or Gear
         history. On exhausted retries the last accepted state and time are
         returned. Set ``return_stats`` for the attempts, accepted lengths,
         success flags, and final :class:`StepperHistory`. Set
@@ -1487,6 +1581,7 @@ class DeviceStepper:
             raise TypeError("Expected an AdaptiveTime policy")
         phys = self._resolve_physics(physics)
         dt_raw = self.default_dt if dt is None else dt
+        rmp_delta = _resolve_rmp_delta(self, rmp_delta)
         ceiling = jnp.asarray(dt_raw, dtype=jnp.float64)
         if ceiling.ndim:
             raise ValueError("rollout_until requires a scalar dt")
@@ -1515,9 +1610,12 @@ class DeviceStepper:
             remaining = end - t
             is_last = valid_proposal & (remaining <= proposal * (1.0 + 1e-12))
             length = jnp.where(is_last, remaining, proposal)
+            step_delta = None if rmp_delta is None else rmp_delta * (length / ceiling)
             if adaptive is None:
                 use_prev = _gear_previous_dt(self, length, previous, has_prev, phys)
-                v, d, w = self._step_with_width(vals, dlts, length, use_prev, width, phys, t)
+                v, d, w = self._step_with_width(
+                    vals, dlts, length, use_prev, width, phys, t, **_drive_kwargs(step_delta)
+                )
                 used, attempts = length, jnp.int32(1)
                 ok = (
                     valid_proposal
@@ -1530,7 +1628,16 @@ class DeviceStepper:
                 ratio = jnp.float64(0)
             else:
                 v, d, w, used, ok, attempts, ratio, _, _ = self._retry(
-                    vals, dlts, length, previous, has_prev, width, phys, adaptive, t
+                    vals,
+                    dlts,
+                    length,
+                    previous,
+                    has_prev,
+                    width,
+                    phys,
+                    adaptive,
+                    t,
+                    rmp_delta=step_delta,
                 )
                 ok = ok & valid_proposal
                 next_length = jnp.minimum(ceiling, adaptive.growth * used)
@@ -1603,7 +1710,7 @@ def prepare_stepper(
     krylov: str = "gmres",
     transpose_rtol: float | None = None,
     newton: NewtonOptions | None = None,
-    rmp: RMP | None = None,
+    rmp: RMP | RMPBasis | None = None,
     iter_precon: int | None = None,
     max_steps_no_update: int = 10_000_000,
 ) -> DeviceStepper:

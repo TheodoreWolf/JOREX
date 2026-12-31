@@ -17,7 +17,7 @@ from ..models.model710 import FullMHD, GearStep, batches
 from ..models.reference.kink import CircularProfile, _table_device, kink_inputs
 from ..models.reference.planes import ordered_batches
 from ..physics.bootstrap import bootstrap_surfaces
-from ..physics.rmp import RMP
+from ..physics.rmp import RMP, RMPBasis
 from ..solvers import positivity
 from ..solvers.assembly import _target_options, assemble, unpack_increment
 from ..solvers.device_assembly import DeviceBSR, _get_chunk_schedules, _get_device_mesh, _get_plan
@@ -343,7 +343,8 @@ def advance(
     gmres_rtol: float = 1e-8,
     krylov: str = "gmres",
     newton: NewtonOptions | None = None,
-    rmp: RMP | None = None,
+    rmp: RMP | RMPBasis | None = None,
+    rmp_delta: float | np.ndarray | jax.Array | None = None,
     refinement_steps: int = 0,
     correction_restart: int | None = None,
     correction_max_iter: int | None = None,
@@ -361,9 +362,13 @@ def advance(
     SolverSession across calls to reuse the radial block-tridiagonal
     preconditioner using JOREK's iteration-count policy. Pass NewtonOptions
     to control nonlinear corrections and residual-based step rejection.
+    Pass rmp_delta to override the prepared RMP ramps with explicit
+    per-channel increments for this step.
     Refined restarts condense each tangent on the host. The returned solve
     has a native increment and residuals in the independent equations.
     """
+    if rmp_delta is not None and rmp is None:
+        raise ValueError("rmp_delta requires rmp")
     validate_krylov(krylov, mode_families)
     _validate_correction_limits(correction_restart, correction_max_iter, refinement_steps)
     previous_dt = state.tstep
@@ -405,7 +410,7 @@ def advance(
         )
         if predictor and rmp is not None:
             rhs = rmp.prepare(candidate).apply(
-                rhs, candidate.values, candidate.t_now, candidate.tstep
+                rhs, candidate.values, candidate.t_now, candidate.tstep, rmp_delta=rmp_delta
             )
         if constraint is not None:
             if isinstance(matrix, DeviceBSR):
@@ -512,8 +517,12 @@ def advance_adaptive(
     tstep holds the actual length. Reuse the same SolverSession across calls.
     With error_rtol set, two independent half steps estimate local error.
     The full step is retained when Solve.local_error_ratio is at most one.
+    Explicit RMP increments scale with each trial and probe length.
     """
     length = state.tstep if tstep is None else tstep
+    drive = options.get("rmp_delta")
+    if drive is not None:
+        drive = np.asarray(drive, dtype=np.float64)
     if not isinstance(control, AdaptiveTime):
         raise TypeError("Expected an AdaptiveTime policy")
     options.setdefault("require_positive", control.require_positive)
@@ -538,6 +547,8 @@ def advance_adaptive(
                 else nullcontext()
             )
             with pending:
+                if drive is not None:
+                    options["rmp_delta"] = drive * control.backoff**attempt
                 updated, result = advance(state, tstep=length, **options)
                 if raised_floors:
                     positivity.positive_bounds(updated, **floors)
@@ -547,6 +558,8 @@ def advance_adaptive(
                         raise LinearSolveError("Half step does not advance the simulation clock")
                     # A probe must never mutate the caller's preconditioner.
                     probe = dict(options, solver_session=None, check_linear_residual=False)
+                    if drive is not None:
+                        probe["rmp_delta"] = 0.5 * options["rmp_delta"]
                     mid, _ = advance(state, tstep=half, **probe)
                     if raised_floors:
                         positivity.positive_bounds(mid, **floors)

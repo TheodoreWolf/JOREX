@@ -1341,8 +1341,8 @@ def load_namelist(
         physics = replace(physics, stabilization=stabilization)
     if sheath is not None:
         physics = replace(physics, sheath=sheath)
-        if rmp is not None or nml.get("use_newton", False):
-            raise ValueError("Sheath targets do not support RMP drive or Newton corrections")
+        if nml.get("use_newton", False):
+            raise ValueError("Sheath targets do not support Newton corrections")
     rtol = _real(nml.pop("gmres_tol", 1.0e-8), "gmres_tol")
     if not 0 < rtol < 1:
         raise ValueError("gmres_tol must be between 0 and 1")
