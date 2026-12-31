@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jorex"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tokamak equilibria, differentiable MHD timesteps and reduced stellarator models in JAX"
 license = "LGPL-3.0-or-later AND Apache-2.0"
 license-files = ["COPYING", "COPYING.LESSER", "LICENSES/*"]
