@@ -115,6 +115,7 @@ def test_public_exports_and_sampling_reexports():
     expected = (
         "StepperHistory",
         "FactorCache",
+        "RMPBasis",
         "Stabilization",
         "prepare_distributed_stepper",
         "ParticleTracker",

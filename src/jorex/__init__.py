@@ -78,7 +78,7 @@ from .physics.profiles import (
     NumericalProfile,
     read_profile,
 )
-from .physics.rmp import RMP, boundary_nodes
+from .physics.rmp import RMP, RMPBasis, boundary_nodes
 from .physics.runaways import RunawayMoments
 from .physics.sheath import Sheath
 from .physics.stabilization import Stabilization
@@ -218,6 +218,7 @@ __all__ = [
     "PositiveBounds",
     "PositivityError",
     "ProfileUnits",
+    "RMPBasis",
     "ReducedMHD",
     "Restart",
     "RunConfiguration",
