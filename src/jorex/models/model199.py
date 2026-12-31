@@ -406,8 +406,6 @@ class ReducedMHD:
             self.sheath.validate(self.layout)
             if self.linear_run:
                 raise ValueError("Mach-one targets require an evolving axisymmetric background")
-            if self.bootstrap is not None:
-                raise ValueError("Sheath targets are incompatible with nested-surface bootstrap")
         if self.actuation is not None and not isinstance(self.actuation, ActuatorSources):
             raise TypeError("Expected ActuatorSources")
         validate_gaussians(self.particle_gaussians, self.heat_gaussians)
@@ -1486,7 +1484,7 @@ def _reduced_from_quad(
     current = current[:, None]
     if physics.bootstrap is not None:
         current = current + _bootstrap_delta(
-            state, rz, norm, psi_bnd - psi_axis, bootstrap_table, physics
+            state, rz, coordinates.diffusion, psi_bnd - psi_axis, bootstrap_table, physics
         )
     runaways = None
     if physics.runaways is not None:

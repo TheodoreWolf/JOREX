@@ -1,4 +1,4 @@
-"""Sauter bootstrap current on nested, fixed-boundary magnetic surfaces."""
+"""Sauter bootstrap current on closed surfaces in limiter and diverted plasmas."""
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..core.elements import cubic_basis, gauss4
-from ..core.flux import _flux_locations, flux_search
+from ..core.flux import _diverted_locations, _flux_locations, flux_search, profile_flux
 from ..core.layout import StateGeometryError
 from .transport import corr_neg_temp
 
@@ -54,7 +54,7 @@ class Bootstrap:
         return self.central_density * (1.0e20 if self.central_density < 1.0e17 else 1.0)
 
 
-def _radial_points(patches, origin, axis, width, levels, angles):
+def _radial_points(patches, origin, axis, width, levels, angles, saddles=None):
     """Intersect geometric rays with bicubic contours on device.
 
     Rank nearby cells by the distance in the sqrt(psi_N) polar chart. Try
@@ -66,15 +66,33 @@ def _radial_points(patches, origin, axis, width, levels, angles):
     rays = jnp.tile(unit, (len(levels), 1))
     goals = jnp.repeat(levels, len(angles))
     direction = jnp.stack([-rays[:, 1], rays[:, 0]], axis=1)
-    middle = jnp.einsum("vd,evdi->ei", cubic_basis(0.5, 0.5)[0], patches)
-    dr = middle[:, :2] - origin
-    rho = jnp.sqrt(jnp.maximum(0.0, (middle[:, 2] - axis) / width))
+    if saddles is None:
+        rep = jnp.einsum("vd,evdi->ei", cubic_basis(0.5, 0.5)[0], patches)
+        normalized = (rep[:, 2] - axis) / width
+    else:
+        # A moving saddle can put both branches in one cell. Seed Newton
+        # towards the core-side corners, even across the original mesh seam.
+        (_, zl, lower), (_, zu, upper) = saddles
+        cz = patches[:, :, 0, 1]
+        c_ok = ((lower == 0) | (cz >= zl - 1.0e-6)) & ((upper == 0) | (cz <= zu + 1.0e-6))
+        in_zband = jnp.any(c_ok, axis=1)
+        corners_uv = jnp.array([[0.15, 0.15], [0.85, 0.15], [0.85, 0.85], [0.15, 0.85]])
+        centroid = (c_ok @ corners_uv) / jnp.maximum(c_ok.sum(axis=1, keepdims=True), 1)
+        core_uv = jnp.where(in_zband[:, None], centroid, 0.5)
+        basis = jax.vmap(cubic_basis)(*core_uv.T)[:, 0]
+        rep = jnp.einsum("evd,evdi->ei", basis, patches)
+        normalized = profile_flux((rep[:, 2] - axis) / width, rep[:, 1], saddles).diffusion
+    dr = rep[:, :2] - origin
+    rho = jnp.sqrt(jnp.maximum(0.0, normalized))
     chart = dr * (rho / jnp.maximum(jnp.linalg.norm(dr, axis=-1), 1.0e-20))[:, None]
     target = axis + width * goals
     k = min(12, len(patches))
 
     def nearest(point):
-        return jax.lax.top_k(-jnp.sum((chart - point) ** 2, axis=1), k)[1]
+        d2 = jnp.sum((chart - point) ** 2, axis=1)
+        if saddles is not None:
+            d2 = jnp.where(in_zband, d2, jnp.inf)
+        return jax.lax.top_k(-d2, k)[1]
 
     # Limit the distance matrix on large meshes.
     keys = rays * jnp.sqrt(goals)[:, None]
@@ -97,19 +115,33 @@ def _radial_points(patches, origin, axis, width, levels, angles):
         gt = (dt[:, :2] * side).sum(axis=-1)
         det = ds[:, 2] * gt - dt[:, 2] * gs
         step = jnp.stack([dt[:, 2] * g - gt * f, gs * f - ds[:, 2] * g], axis=1)
-        return step / jnp.where(det == 0.0, 1.0, det)[:, None], f, g, delta
+        return step / jnp.where(det == 0.0, 1.0, det)[:, None], f, g, delta, p[:, 1]
 
     flat = candidates.ravel()
     side = jnp.repeat(direction, k, axis=0)
+    ray = jnp.repeat(rays, k, axis=0)
     goal = jnp.repeat(target, k)
+    if saddles is not None:
+        collapsed = jnp.all(patches[:, 0, 0, :2] == patches[:, 3, 0, :2], axis=1)
+        excludes_old_axis = collapsed[flat] & (goal < patches[flat, 0, 0, 2])
 
-    def update(_, uv):
-        change = correction(uv, flat, side, goal)[0]
-        return jnp.clip(uv + jnp.clip(change, -0.5, 0.5), 0.0, 1.0)
+    def update(i, uv):
+        change, _, _, delta, _ = correction(uv, flat, side, goal)
+        trial = jnp.clip(uv + jnp.clip(change, -0.5, 0.5), 0.0, 1.0)
+        if saddles is not None:
+            # A small contour about a displaced axis can miss the collapsed
+            # edge entirely. Retry backward or singular solves from near s=0.
+            backward = (delta * ray).sum(axis=1) <= 0
+            retry = (i == 7) & excludes_old_axis & (backward | (uv[:, 0] == 0))
+            trial = jnp.where(retry[:, None], jnp.array([0.15, 0.5]), trial)
+        return trial
 
-    uv = jax.lax.fori_loop(0, 16, update, jnp.full((len(flat), 2), 0.5, dtype=jnp.float64))
-    _, f, g, delta = correction(uv, flat, side, goal)
-    forward = (delta * jnp.repeat(rays, k, axis=0)).sum(axis=1) > 0
+    start = jnp.full((len(flat), 2), 0.5, dtype=jnp.float64) if saddles is None else core_uv[flat]
+    uv = jax.lax.fori_loop(0, 16, update, start)
+    _, f, g, delta, z = correction(uv, flat, side, goal)
+    forward = (delta * ray).sum(axis=1) > 0
+    if saddles is not None:
+        forward &= ((lower == 0) | (z >= zl)) & ((upper == 0) | (z <= zu))
     error = jnp.where(forward, jnp.hypot(f / width, g), jnp.inf).reshape(-1, k)
     chosen = jnp.argmin(error, axis=1) + k * jnp.arange(len(rays))
     cells = flat[chosen]
@@ -136,7 +168,7 @@ def _radial_points(patches, origin, axis, width, levels, angles):
     )
 
 
-def _segments(patches, targets):
+def _segments(patches, targets, *, axis=None, width=None, saddles=None):
     """Gauss quadrature of cubic isoflux segments through ordinary cells.
 
     JOREK samples the maximum of |B| at its four contour Gauss points in
@@ -146,10 +178,21 @@ def _segments(patches, targets):
     # Locate the two edge crossings. For complicated intersections the
     # caller switches to the direct radial solve.
     corners = patches[:, :, 0, 2]
-    inside = corners[None, :, :] < targets[:, None, None]
+    raw_inside = corners[None, :, :] < targets[:, None, None]
+    if saddles is None:
+        inside = raw_inside
+    else:
+        raw = (corners - axis) / width
+        reflected = profile_flux(raw, patches[:, :, 0, 1], saddles).diffusion
+        levels = (targets - axis) / width
+        inside = reflected[None, :, :] < levels[:, None, None]
     crossings = inside != jnp.roll(inside, -1, axis=2)
     n = crossings.sum(axis=2)
     good = n == 2
+    if saddles is not None:
+        # Edge bisection uses the raw cubic. If reflection changed a
+        # crossing cell's brackets, trace the core branch by angle instead.
+        good &= jnp.all(raw_inside == inside, axis=2)
     capacity = min(len(patches), max(64, int(np.sqrt(len(patches)) * 8)))
     available = jnp.all((n == 0) | good) & jnp.all(
         (good.sum(axis=1) > 0) & (good.sum(axis=1) <= capacity)
@@ -280,10 +323,11 @@ class BootstrapSurfaces(NamedTuple):
 
 def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
     if edges.ndim == 2 and edges.shape[1] == 3:
-        # The local source is a function of psi alone. Below the
-        # separatrix that would also drive current in the private legs.
-        raise ValueError("Bootstrap current requires nested surfaces without private flux")
-    axis, r0, z0, bound, *_ = _flux_locations(psi, rz, edges)
+        locations, saddles = _diverted_locations(psi, rz, edges, include_saddles=True)
+        axis, r0, z0, bound = locations[:4]
+    else:
+        axis, r0, z0, bound, *_ = _flux_locations(psi, rz, edges)
+        saddles = None
     width = bound - axis
     origin = jnp.stack([r0, z0])
     count = 30 if options.jorek else 32
@@ -294,9 +338,10 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
     # The minor radius is the outboard intersection at the axis height.
     minor = options.minor_radius
     if minor is None:
-        minor = (
-            _radial_points(patches, origin, axis, width, jnp.ones(1), jnp.zeros(1))[0][0, 0] - r0
+        outboard, *_ = _radial_points(
+            patches, origin, axis, width, jnp.ones(1), jnp.zeros(1), saddles
         )
+        minor = outboard[0, 0] - r0
     if fprof_eq is not None:
         patches = jnp.concatenate((patches, fprof_eq[..., None]), axis=-1)
 
@@ -314,11 +359,13 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
         return q, average, ft
 
     def by_angle():
-        r, grad, weight, f = _radial_points(patches, origin, axis, width, levels, angles)
+        r, grad, weight, f = _radial_points(patches, origin, axis, width, levels, angles, saddles)
         return moments(r, grad, weight * (2 * jnp.pi / options.n_theta), f)
 
     if options.jorek:
-        ok, r, grad, weight, f = _segments(patches, axis + levels * width)
+        ok, r, grad, weight, f = _segments(
+            patches, axis + levels * width, axis=axis, width=width, saddles=saddles
+        )
         q, average, ft = jax.lax.cond(ok, lambda: moments(r, grad, weight, f), by_angle)
     else:
         q, average, ft = by_angle()
@@ -510,7 +557,7 @@ def _full_delta(data, psi_r, psi_z, axis, width, surfaces, profiles, options):
     if profiles.electron_temperature is not None:
         raise ValueError("Bootstrap is unsupported in two-temperature Model 750")
     q = data["q"][:, :, 0]
-    normalized = data["psi_norm"]
+    normalized = data["profile_flux"].diffusion if "profile_flux" in data else data["psi_norm"]
     norm2 = jnp.maximum(psi_r**2 + psi_z**2, 1.0e-20)
 
     def local(field, scale):
