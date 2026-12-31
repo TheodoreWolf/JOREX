@@ -40,6 +40,10 @@ class DistributedStepper:
     exchange: Exchange
     rows: np.ndarray
 
+    @property
+    def n_rmp_channels(self) -> int:
+        return self.base.n_rmp_channels
+
     def initial_history(self, *, restart_history=False):
         """Start the Gear, flux-width and time carry from the prepared restart."""
         return self.base.initial_history(restart_history=restart_history)

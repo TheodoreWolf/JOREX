@@ -12,7 +12,23 @@ import numpy as np
 from ..core.elements import cubic_basis, gauss4
 from ..core.flux import _diverted_locations, _flux_locations, flux_search, profile_flux
 from ..core.layout import StateGeometryError
-from .transport import corr_neg_temp
+from .transport import corr_neg_temp, vertical_taper
+
+_REFINE_SEEDS = np.array(
+    [
+        [0.05, 0.05],
+        [0.05, 0.5],
+        [0.05, 0.95],
+        [0.5, 0.05],
+        [0.5, 0.5],
+        [0.5, 0.95],
+        [0.95, 0.05],
+        [0.95, 0.5],
+        [0.95, 0.95],
+        [0.005, 0.5],
+    ],
+    dtype=np.float64,
+)
 
 
 @dataclass(frozen=True)
@@ -21,7 +37,9 @@ class Bootstrap:
 
     central_density is in units of 1e20 m^-3 for values below 1e17,
     and m^-3 otherwise. The cutoff is in normalized poloidal flux.
-    jorek=True uses the reference quadrature, taper and inner q convention.
+    jorek=True uses the reference quadrature, taper and inner q convention;
+    on diverted meshes it relies on cutoff and profile_flux reflection rather
+    than upstream's 5% geometric X-point distance mask.
     """
 
     central_density: float = 1.0
@@ -54,11 +72,14 @@ class Bootstrap:
         return self.central_density * (1.0e20 if self.central_density < 1.0e17 else 1.0)
 
 
-def _radial_points(patches, origin, axis, width, levels, angles, saddles=None):
+def _radial_points(patches, origin, axis, width, levels, angles, saddles=None, *, refine_k=48):
     """Intersect geometric rays with bicubic contours on device.
 
     Rank nearby cells by the distance in the sqrt(psi_N) polar chart. Try
     adjacent cells simultaneously to handle a contour crossing an edge.
+    On diverted meshes, fall back per failing ray to damped multi-start Newton
+    with a larger candidate pool so rays near a displaced axis or moving X-point
+    cannot get trapped in clipped limit cycles or private-flux branches.
     Differentiate the selected intersection implicitly via one final Newton
     correction, without retaining the discrete search in the reverse pass.
     """
@@ -66,49 +87,59 @@ def _radial_points(patches, origin, axis, width, levels, angles, saddles=None):
     rays = jnp.tile(unit, (len(levels), 1))
     goals = jnp.repeat(levels, len(angles))
     direction = jnp.stack([-rays[:, 1], rays[:, 0]], axis=1)
-    if saddles is None:
-        rep = jnp.einsum("vd,evdi->ei", cubic_basis(0.5, 0.5)[0], patches)
-        normalized = (rep[:, 2] - axis) / width
+
+    # Keep the entire discrete search detached from AD. Only the final
+    # unconstrained Newton step below differentiates wrt patches/origin/axis/width.
+    patches_c = jax.lax.stop_gradient(patches)
+    origin_c = jax.lax.stop_gradient(origin)
+    axis_c = jax.lax.stop_gradient(axis)
+    width_c = jax.lax.stop_gradient(width)
+    saddles_c = None if saddles is None else jax.lax.stop_gradient(saddles)
+
+    if saddles_c is None:
+        rep = jnp.einsum("vd,evdi->ei", cubic_basis(0.5, 0.5)[0], patches_c)
+        normalized = (rep[:, 2] - axis_c) / width_c
     else:
         # A moving saddle can put both branches in one cell. Seed Newton
         # towards the core-side corners, even across the original mesh seam.
-        (_, zl, lower), (_, zu, upper) = saddles
-        cz = patches[:, :, 0, 1]
+        (_, zl, lower), (_, zu, upper) = saddles_c
+        cz = patches_c[:, :, 0, 1]
         c_ok = ((lower == 0) | (cz >= zl - 1.0e-6)) & ((upper == 0) | (cz <= zu + 1.0e-6))
         in_zband = jnp.any(c_ok, axis=1)
         corners_uv = jnp.array([[0.15, 0.15], [0.85, 0.15], [0.85, 0.85], [0.15, 0.85]])
         centroid = (c_ok @ corners_uv) / jnp.maximum(c_ok.sum(axis=1, keepdims=True), 1)
         core_uv = jnp.where(in_zband[:, None], centroid, 0.5)
         basis = jax.vmap(cubic_basis)(*core_uv.T)[:, 0]
-        rep = jnp.einsum("evd,evdi->ei", basis, patches)
-        normalized = profile_flux((rep[:, 2] - axis) / width, rep[:, 1], saddles).diffusion
-    dr = rep[:, :2] - origin
+        rep = jnp.einsum("evd,evdi->ei", basis, patches_c)
+        normalized = profile_flux((rep[:, 2] - axis_c) / width_c, rep[:, 1], saddles_c).diffusion
+    dr = rep[:, :2] - origin_c
     rho = jnp.sqrt(jnp.maximum(0.0, normalized))
     chart = dr * (rho / jnp.maximum(jnp.linalg.norm(dr, axis=-1), 1.0e-20))[:, None]
+    target_c = axis_c + width_c * goals
     target = axis + width * goals
     k = min(12, len(patches))
 
-    def nearest(point):
+    def nearest(point, k_top):
         d2 = jnp.sum((chart - point) ** 2, axis=1)
-        if saddles is not None:
+        if saddles_c is not None:
             d2 = jnp.where(in_zband, d2, jnp.inf)
-        return jax.lax.top_k(-d2, k)[1]
+        return jax.lax.top_k(-d2, k_top)[1]
 
     # Limit the distance matrix on large meshes.
     keys = rays * jnp.sqrt(goals)[:, None]
     candidates = (
-        jax.vmap(nearest)(keys)
+        jax.vmap(lambda pt: nearest(pt, k))(keys)
         if len(patches) <= 1024
-        else jax.lax.map(nearest, keys, batch_size=64)
+        else jax.lax.map(lambda pt: nearest(pt, k), keys, batch_size=64)
     )
 
-    def interpolate(uv, cells):
+    def interpolate(uv, cells, geom):
         basis = jax.vmap(cubic_basis)(*uv.T)[:, :3]
-        return jnp.einsum("ncij,nijf->cnf", basis, patches[cells])
+        return jnp.einsum("ncij,nijf->cnf", basis, geom[cells])
 
-    def correction(uv, cells, side, goal):
-        p, ds, dt = interpolate(uv, cells)
-        delta = p[:, :2] - origin
+    def correction(uv, cells, side, goal, geom, orig):
+        p, ds, dt = interpolate(uv, cells, geom)
+        delta = p[:, :2] - orig
         f = p[:, 2] - goal
         g = (delta * side).sum(axis=-1)
         gs = (ds[:, :2] * side).sum(axis=-1)
@@ -117,37 +148,105 @@ def _radial_points(patches, origin, axis, width, levels, angles, saddles=None):
         step = jnp.stack([dt[:, 2] * g - gt * f, gs * f - ds[:, 2] * g], axis=1)
         return step / jnp.where(det == 0.0, 1.0, det)[:, None], f, g, delta, p[:, 1]
 
+    def check_geometry(uv_pts, cells_idx, r_vec):
+        p, ds, dt = interpolate(uv_pts, cells_idx, patches_c)
+        rs, zs, ps = ds[:, :3].T
+        rt, zt, pt = dt[:, :3].T
+        jac = rs * zt - rt * zs
+        safe_jac = jnp.where(jac != 0.0, jac, 1.0)
+        pr = (ps * zt - pt * zs) / safe_jac
+        pz = (pt * rs - ps * rt) / safe_jac
+        radial = pr * r_vec[:, 0] + pz * r_vec[:, 1]
+        return (radial > 0) & (jac > 0) & (p[:, 0] > 0)
+
     flat = candidates.ravel()
     side = jnp.repeat(direction, k, axis=0)
     ray = jnp.repeat(rays, k, axis=0)
-    goal = jnp.repeat(target, k)
-    if saddles is not None:
-        collapsed = jnp.all(patches[:, 0, 0, :2] == patches[:, 3, 0, :2], axis=1)
-        excludes_old_axis = collapsed[flat] & (goal < patches[flat, 0, 0, 2])
+    goal = jnp.repeat(target_c, k)
 
-    def update(i, uv):
-        change, _, _, delta, _ = correction(uv, flat, side, goal)
-        trial = jnp.clip(uv + jnp.clip(change, -0.5, 0.5), 0.0, 1.0)
-        if saddles is not None:
-            # A small contour about a displaced axis can miss the collapsed
-            # edge entirely. Retry backward or singular solves from near s=0.
-            backward = (delta * ray).sum(axis=1) <= 0
-            retry = (i == 7) & excludes_old_axis & (backward | (uv[:, 0] == 0))
-            trial = jnp.where(retry[:, None], jnp.array([0.15, 0.5]), trial)
-        return trial
+    def update(_, uv):
+        change = correction(uv, flat, side, goal, patches_c, origin_c)[0]
+        return jnp.clip(uv + jnp.clip(change, -0.5, 0.5), 0.0, 1.0)
 
-    start = jnp.full((len(flat), 2), 0.5, dtype=jnp.float64) if saddles is None else core_uv[flat]
+    start = jnp.full((len(flat), 2), 0.5, dtype=jnp.float64) if saddles_c is None else core_uv[flat]
     uv = jax.lax.fori_loop(0, 16, update, start)
-    _, f, g, delta, z = correction(uv, flat, side, goal)
+    _, f, g, delta, z = correction(uv, flat, side, goal, patches_c, origin_c)
     forward = (delta * ray).sum(axis=1) > 0
-    if saddles is not None:
+    if saddles_c is not None:
         forward &= ((lower == 0) | (z >= zl)) & ((upper == 0) | (z <= zu))
-    error = jnp.where(forward, jnp.hypot(f / width, g), jnp.inf).reshape(-1, k)
+    error = jnp.where(forward, jnp.hypot(f / width_c, g), jnp.inf).reshape(-1, k)
     chosen = jnp.argmin(error, axis=1) + k * jnp.arange(len(rays))
     cells = flat[chosen]
-    seed = jax.lax.stop_gradient(uv[chosen])
-    change = correction(seed, cells, direction, target)[0]
-    p, ds, dt = interpolate(seed + change, cells)
+    seed = uv[chosen]
+    err_min = error.min(axis=1)
+
+    if saddles_c is not None:
+        stage1_ok = (err_min < 1.0e-8) & check_geometry(seed, cells, rays)
+        k2 = min(len(patches), max(refine_k, k))
+        refine_seeds = jnp.asarray(_REFINE_SEEDS)
+        n_seeds = len(_REFINE_SEEDS)
+
+        def refine_one(idx):
+            c_idx = nearest(keys[idx], k2)
+            c_rep = jnp.repeat(c_idx, n_seeds)
+            uv0 = jnp.tile(refine_seeds, (k2, 1))
+            r_vec = jnp.broadcast_to(rays[idx], (k2 * n_seeds, 2))
+            d_vec = jnp.broadcast_to(direction[idx], (k2 * n_seeds, 2))
+            tgt = jnp.broadcast_to(target_c[idx], (k2 * n_seeds,))
+
+            def eval_cand(uv_in):
+                st, fc, gc, delc, zc = correction(uv_in, c_rep, d_vec, tgt, patches_c, origin_c)
+                raw_err = jnp.hypot(fc / width_c, gc)
+                # Penalize backward or private-flux steps so damped Newton
+                # stays on the core branch near X-points and displaced axes.
+                pen = (
+                    jnp.maximum(0.0, -(delc * r_vec).sum(axis=1))
+                    + jnp.where(lower != 0, jnp.maximum(0.0, zl - zc), 0.0)
+                    + jnp.where(upper != 0, jnp.maximum(0.0, zc - zu), 0.0)
+                )
+                return st, raw_err + 10.0 * pen, raw_err, delc, zc
+
+            st0, obj0, _, _, _ = eval_cand(uv0)
+            sc0 = jnp.ones(k2 * n_seeds, dtype=jnp.float64)
+
+            def damp_step(_, carry):
+                u_c, st_c, o_c, sc_c = carry
+                u_tr = jnp.clip(u_c + jnp.clip(sc_c[:, None] * st_c, -0.5, 0.5), 0.0, 1.0)
+                st_n, o_n, _, _, _ = eval_cand(u_tr)
+                imp = jnp.isfinite(o_n) & (o_n < o_c)
+                u_c = jnp.where(imp[:, None], u_tr, u_c)
+                st_c = jnp.where(imp[:, None], st_n, st_c)
+                o_c = jnp.where(imp, o_n, o_c)
+                sc_c = jnp.where(imp, jnp.minimum(1.0, 1.5 * sc_c), 0.5 * sc_c)
+                return u_c, st_c, o_c, sc_c
+
+            uv_f, _, _, _ = jax.lax.fori_loop(0, 32, damp_step, (uv0, st0, obj0, sc0))
+            _, _, raw_e, del_f, z_f = eval_cand(uv_f)
+            fwd = (del_f * r_vec).sum(axis=1) > 0
+            fwd &= ((lower == 0) | (z_f >= zl)) & ((upper == 0) | (z_f <= zu))
+            geom_ok = check_geometry(uv_f, c_rep, r_vec)
+            e_valid = jnp.where(fwd & geom_ok, raw_e, jnp.inf)
+            best = jnp.argmin(e_valid)
+            return c_rep[best], uv_f[best], e_valid[best]
+
+        def run_stage2():
+            def body(i, carry):
+                c_arr, s_arr, e_arr = carry
+
+                def fix():
+                    bc, bs, be = refine_one(i)
+                    return c_arr.at[i].set(bc), s_arr.at[i].set(bs), e_arr.at[i].set(be)
+
+                return jax.lax.cond(stage1_ok[i], lambda: carry, fix)
+
+            return jax.lax.fori_loop(0, len(rays), body, (cells, seed, err_min))
+
+        cells, seed, err_min = jax.lax.cond(
+            jnp.all(stage1_ok), lambda: (cells, seed, err_min), run_stage2
+        )
+
+    change = correction(seed, cells, direction, target, patches, origin)[0]
+    p, ds, dt = interpolate(seed + change, cells, patches)
     rs, zs, ps = ds[:, :3].T
     rt, zt, pt = dt[:, :3].T
     jac = rs * zt - rt * zs
@@ -155,7 +254,7 @@ def _radial_points(patches, origin, axis, width, levels, angles, saddles=None):
     pz = (pt * rs - ps * rt) / jac
     radial = pr * rays[:, 0] + pz * rays[:, 1]
     distance = ((p[:, :2] - origin) * rays).sum(axis=1)
-    valid = (error.min(axis=1) < 1.0e-8) & (radial > 0) & (jac > 0) & (p[:, 0] > 0)
+    valid = (err_min < 1.0e-8) & (radial > 0) & (jac > 0) & (p[:, 0] > 0)
     # dl / B_pol = R * distance / (dpsi/dr) dtheta on each contour.
     shape = (len(levels), len(angles))
     r = jnp.where(valid, p[:, 0], jnp.nan)
@@ -236,7 +335,35 @@ def _segments(patches, targets, *, axis=None, width=None, saddles=None):
     def basis(points):
         return jax.vmap(jax.vmap(cubic_basis))(points[..., 0], points[..., 1])[:, :, :3]
 
-    gradients = jnp.einsum("npdij,nij->npd", basis(ends_uv)[:, :, 1:], geom[..., 2])
+    b_ends = basis(ends_uv)
+    # Every active segment endpoint on a closed interior contour must meet an
+    # adjacent cell's endpoint. An open contour hitting the wall leaves unmatched
+    # ends and must fail instead of returning a truncated surface average.
+    ends_rz = jax.lax.stop_gradient(
+        jnp.einsum("npij,nijf->npf", b_ends[:, :, 0], geom[..., :2]).reshape(len(targets), -1, 2)
+    )
+    active_end = jnp.repeat(active, 2).reshape(len(targets), -1)
+    seg_id = jnp.broadcast_to(
+        jnp.repeat(jnp.arange(capacity, dtype=jnp.int32), 2)[None, :], active_end.shape
+    )
+    order = jnp.argsort(
+        jnp.where(active_end, ends_rz[..., 0] + 1.618033988749895 * ends_rz[..., 1], jnp.inf),
+        axis=1,
+    )
+    pts_s = jnp.take_along_axis(ends_rz, order[..., None], axis=1)
+    act_s = jnp.take_along_axis(active_end, order, axis=1)
+    seg_s = jnp.take_along_axis(seg_id, order, axis=1)
+    n_end = pts_s.shape[1]
+    idx_end = jnp.arange(n_end)
+    matched = jnp.zeros_like(act_s)
+    for shift in (-2, -1, 1, 2):
+        nb = jnp.clip(idx_end + shift, 0, n_end - 1)
+        valid_nb = ((idx_end + shift >= 0) & (idx_end + shift < n_end))[None, :]
+        dist2 = jnp.sum((pts_s - pts_s[:, nb]) ** 2, axis=-1)
+        matched |= valid_nb & act_s[:, nb] & (seg_s[:, nb] != seg_s) & (dist2 < 1.0e-10)
+    available = available & jnp.all(jnp.where(act_s, matched, True))
+
+    gradients = jnp.einsum("npdij,nij->npd", b_ends[:, :, 1:], geom[..., 2])
     tangents = jnp.stack([gradients[:, :, 1], -gradients[:, :, 0]], axis=-1)
     chord = ends_uv[:, 1] - ends_uv[:, 0]
     along = jnp.sum(tangents * chord[:, None, :], axis=2)
@@ -325,9 +452,11 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
     if edges.ndim == 2 and edges.shape[1] == 3:
         locations, saddles = _diverted_locations(psi, rz, edges, include_saddles=True)
         axis, r0, z0, bound = locations[:4]
+        refine_k = max(48, int(edges.shape[0]))
     else:
         axis, r0, z0, bound, *_ = _flux_locations(psi, rz, edges)
         saddles = None
+        refine_k = 48
     width = bound - axis
     origin = jnp.stack([r0, z0])
     count = 30 if options.jorek else 32
@@ -339,7 +468,7 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
     minor = options.minor_radius
     if minor is None:
         outboard, *_ = _radial_points(
-            patches, origin, axis, width, jnp.ones(1), jnp.zeros(1), saddles
+            patches, origin, axis, width, jnp.ones(1), jnp.zeros(1), saddles, refine_k=refine_k
         )
         minor = outboard[0, 0] - r0
     if fprof_eq is not None:
@@ -359,7 +488,9 @@ def _bootstrap_surfaces(psi, rz, edges, f0, options, fprof_eq=None):
         return q, average, ft
 
     def by_angle():
-        r, grad, weight, f = _radial_points(patches, origin, axis, width, levels, angles, saddles)
+        r, grad, weight, f = _radial_points(
+            patches, origin, axis, width, levels, angles, saddles, refine_k=refine_k
+        )
         return moments(r, grad, weight * (2 * jnp.pi / options.n_theta), f)
 
     if options.jorek:
@@ -489,18 +620,20 @@ def _source(
     return jnp.where(normalized <= options.cutoff, current * taper, 0.0)
 
 
-def _bootstrap_delta(state, rz, normalized, flux_width, surfaces, physics):
+def _bootstrap_delta(state, rz, normalized, flux_width, surfaces, physics, *, saddles=None):
     """Local source minus the reference-profile source on the same field.
 
     The mean field sets the surface geometry. The evolving gradients are
     resolved separately on each toroidal plane. JOREK uses the equilibrium
     profiles at the first plane for the subtracted term, with local
-    gradients along psi. Both contributions remain frozen in the element
-    tangent, while AD can differentiate the complete step.
+    gradients along psi (applying the same vertical taper as the equilibrium
+    current drive on diverted grids). Both contributions remain frozen in the
+    element tangent, while AD can differentiate the complete step.
     """
     if surfaces is None:
         raise ValueError("Bootstrap current requires global surface data")
     radius = rz[:, 0, 0, None]
+    z_coord = rz[:, 0, 1, None]
     rs, zs = rz[:, 1].T
     rt, zt = rz[:, 2].T
     jac = (rs * zt - zs * rt)[:, None]
@@ -520,17 +653,23 @@ def _bootstrap_delta(state, rz, normalized, flux_width, surfaces, physics):
         return scale * state[:, :, 0, field], scale * (ar * pr + az * pz) / grad2
 
     equilibrium = physics.equilibrium
+    broad = None if saddles is None else vertical_taper(z_coord, saddles, 0.1)
+    narrow = None if saddles is None else vertical_taper(z_coord, saddles, 0.05)
 
-    def initial(profile, scale=1.0):
+    def initial(profile, scale=1.0, taper=None):
         val, deriv = profile.evaluate(normalized[:, :1], flux_width)
+        if taper is not None:
+            val = profile.edge + (val - profile.edge) * taper
+            deriv = deriv * taper
         return scale * val, scale * deriv
 
     if physics.two_temperature is None:
         ti = te = local(5, 0.5)
-        ti0 = te0 = initial(equilibrium.temperature, 0.5)
+        ti0 = te0 = initial(equilibrium.temperature, 0.5, narrow)
     else:
         ti, te = local(5), local(7)
-        ti0, te0 = initial(equilibrium.temperature), initial(equilibrium.electron_temperature)
+        ti0 = initial(equilibrium.temperature, 1.0, narrow)
+        te0 = initial(equilibrium.electron_temperature, 1.0, narrow)
 
     def current(profiles):
         flow = physics.parallel
@@ -549,7 +688,9 @@ def _bootstrap_delta(state, rz, normalized, flux_width, surfaces, physics):
             physics.corr_neg_temp_coef,
         )
 
-    return current((local(4), ti, te)) - current((initial(equilibrium.density), ti0, te0))
+    return current((local(4), ti, te)) - current(
+        (initial(equilibrium.density, 1.0, broad), ti0, te0)
+    )
 
 
 def _full_delta(data, psi_r, psi_z, axis, width, surfaces, profiles, options):

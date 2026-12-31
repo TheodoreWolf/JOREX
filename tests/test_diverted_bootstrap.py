@@ -12,6 +12,7 @@ from jorex import (
     CellRegion,
     EquilibriumProfiles,
     FluxProfile,
+    FullMHD,
     ParallelFlow,
     ReducedMHD,
     Sheath,
@@ -24,6 +25,7 @@ from jorex import (
     prepare_stepper,
 )
 from jorex.core.flux import _diverted_locations, _profile_geometry, flux_search
+from jorex.core.layout import StateGeometryError
 from jorex.models.model199 import reduced_element_system
 from jorex.models.reference.kink import kink_inputs
 from jorex.physics.bootstrap import _bootstrap_surfaces, _segments
@@ -244,3 +246,79 @@ def test_bootstrap_with_sheath_step(model):
     np.testing.assert_allclose(values, host.values, rtol=1e-7, atol=1e-10)
     np.testing.assert_allclose(delta, host.deltas, rtol=1e-7, atol=1e-10)
     np.testing.assert_allclose(delta[..., 0], host.deltas[..., 0], rtol=1e-7, atol=1e-19)
+
+
+def test_untapered_balanced_grids_tilts_and_stage2_derivative():
+    # Exercises both Mechanism A (X-point saddle cycle on untapered balanced grids)
+    # and Mechanism B (displaced axis near collapsed polar edge on fine/DN grids).
+    profiles = _pedestal()
+    eq_untapered = diverted_equilibrium(
+        6,
+        16,
+        2,
+        2,
+        4,
+        xcase=1,
+        profiles=profiles,
+        solve_balance=True,
+        taper_private=False,
+        dpsi_private=0.1,
+    )
+    st303 = _state(eq_untapered, 303)
+    tab = bootstrap_surfaces(st303, f0=profiles.f0, options=Bootstrap())
+    assert all(np.isfinite(field).all() for field in tab) and tab.minor_radius > 0
+    # Model 710 untapered startup with default Bootstrap() must succeed cleanly.
+    st710 = _state(eq_untapered, 710)
+    phys710 = FullMHD(profile=profiles, bootstrap=Bootstrap(), eta=1e-3, eta_t_dependent=False)
+    adv710, solve710 = advance(st710, physics=phys710, batch_size=8, check_linear_residual=True)
+    assert solve710.linear_residual.relative < 1e-8 and np.isfinite(adv710.values).all()
+
+    # Exact implicit derivative must match FD even when Stage 2 fires (untapered cutoff=0.9995).
+    psi = jnp.asarray(st303.values[st303.vertex, 0, :, 0] * st303.size)
+    rz = jnp.asarray(st303.x[st303.vertex] * st303.size[..., None])
+    edges = flux_search(st303)
+    opts = Bootstrap(cutoff=0.9995, n_theta=64)
+
+    def quantity(tilt):
+        table = _bootstrap_surfaces(psi + tilt * rz[..., 1], rz, edges, 10.0, opts)
+        q, ft, field = table.sample(jnp.float64(0.95), jorek=False)
+        return q + ft + field + table.minor_radius
+
+    evaluate = jax.jit(jax.value_and_grad(quantity))
+    val, grad = evaluate(0.0)
+    assert np.isfinite(val) and np.isfinite(grad) and grad != 0
+    eps = 1e-7
+    fd = (evaluate(eps)[0] - evaluate(-eps)[0]) / (2 * eps)
+    np.testing.assert_allclose(grad, fd, rtol=1e-4)
+
+    # Displaced-axis 8x24 double-null tilt where crossing lies ~1 mm from old polar axis.
+    eq_dn = diverted_equilibrium(
+        8, 24, 2, 2, 4, xcase=3, profiles=profiles, solve_balance=True, dpsi_private=0.1
+    )
+    st_dn = _state(eq_dn, 303)
+    x0 = st_dn.x[..., 0] - 10.0 * np.array([1.0, 0.0, 0.0, 0.0])
+    tilted_vals = st_dn.values.copy()
+    tilted_vals[:, 0, :, 0] += eq_dn.width * (0.0196 * x0 + 0.0231 * st_dn.x[..., 1])
+    tab_dn = bootstrap_surfaces(
+        replace(st_dn, values=tilted_vals), f0=profiles.f0, options=Bootstrap(cutoff=0.96)
+    )
+    assert all(np.isfinite(field).all() for field in tab_dn) and tab_dn.minor_radius > 0
+
+
+def test_jorek_segments_reject_open_wall_limited_contours():
+    eq = diverted_equilibrium(
+        6, 16, 2, 2, 4, xcase=1, profiles=_pedestal(), solve_balance=True, dpsi_private=0.1
+    )
+    state = _state(eq, 303)
+    # Tilt strongly so the outer wall flux drops below the outermost bootstrap knot.
+    values = state.values.copy()
+    x0 = state.x[..., 0] - 10.0 * np.array([1.0, 0.0, 0.0, 0.0])
+    values[:, 0, :, 0] -= 0.12 * eq.width * x0
+    limited = replace(state, values=values)
+    for opts in (
+        Bootstrap(jorek=False),
+        Bootstrap(jorek=True),
+        Bootstrap(jorek=True, minor_radius=0.9),
+    ):
+        with pytest.raises(StateGeometryError, match="nested bootstrap surfaces"):
+            bootstrap_surfaces(limited, f0=10.0, options=opts)

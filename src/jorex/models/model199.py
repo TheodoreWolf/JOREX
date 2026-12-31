@@ -1484,7 +1484,13 @@ def _reduced_from_quad(
     current = current[:, None]
     if physics.bootstrap is not None:
         current = current + _bootstrap_delta(
-            state, rz, coordinates.diffusion, psi_bnd - psi_axis, bootstrap_table, physics
+            state,
+            rz,
+            coordinates.diffusion,
+            psi_bnd - psi_axis,
+            bootstrap_table,
+            physics,
+            saddles=saddles,
         )
     runaways = None
     if physics.runaways is not None:

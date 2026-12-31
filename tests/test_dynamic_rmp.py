@@ -373,3 +373,41 @@ def test_diverted_sheath_with_full_and_wall_only_coils(diverted, tmp_path, integ
         else:
             assert np.all(np.abs(psi[trace]) > 1e-14)
         np.testing.assert_allclose(psi[wall_trace], 0.4e-12 * prescribed[wall_trace], atol=1e-14)
+
+
+def test_rmp_basis_rejects_overlapping_open_loop_jorek_ramp_and_exposes_distributed_channels(
+    equilibrium,
+):
+    state = initial_state(equilibrium, n_tor=5, n_plane=8, tstep=0.01, seeds={})
+    nodes = boundary_nodes(state)
+    t1 = 1e-6 * np.ones((len(nodes), 3))
+    c1 = RMP(t1, t1, first_mode=1, ramp="jorek")
+    c2 = RMP(2 * t1, -t1, first_mode=1, ramp="jorek")
+    c3 = RMP(t1, t1, first_mode=2, ramp="jorek")
+
+    # Overlapping channels with ramp='jorek' raise when driven open-loop (rmp_delta=None)
+    # but remain allowed with explicit rmp_delta.
+    overlap_load = RMPBasis((c1, c2)).prepare(state)
+    rhs = jnp.zeros((state.index.max() + 1) * len(state.fields) * state.n_tor)
+    with pytest.raises(ValueError, match="overlapping channels"):
+        overlap_load.apply(rhs, state.values, 0.0, state.tstep)
+    explicit = overlap_load.apply(
+        rhs, state.values, 0.0, state.tstep, rmp_delta=jnp.array([0.5, 0.25])
+    )
+    assert np.linalg.norm(np.asarray(explicit)) > 0
+
+    # Non-overlapping jorek channels in RMPBasis remain allowed open-loop.
+    disjoint_basis = RMPBasis((c1, c3))
+    disjoint_load = disjoint_basis.prepare(state)
+    open_loop = disjoint_load.apply(rhs, state.values, 0.0, state.tstep)
+    assert np.linalg.norm(np.asarray(open_loop)) > 0
+
+    # DistributedStepper mirrors DeviceStepper.n_rmp_channels.
+    dist = prepare_distributed_stepper(
+        state,
+        devices=jax.local_devices()[:1],
+        physics=ReducedMHD(),
+        rmp=disjoint_basis,
+        batch_size=8,
+    )
+    assert dist.n_rmp_channels == 2

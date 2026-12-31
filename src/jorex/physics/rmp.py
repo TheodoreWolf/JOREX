@@ -66,6 +66,10 @@ class RMP:
     the reference's explicit time integration and first-node cutoff.
     With exclude_targets=True, supply the same full tables. The drive
     skips all target traces and monitors the first remaining wall value.
+    In full MHD (Models 710 and 750), driven harmonics follow upstream's
+    wall rule and still release the remaining magnetic boundary degrees
+    (including normal derivatives of A3) while keeping target A3 value
+    and tangential derivative increments zero.
     """
 
     cosine: np.ndarray
@@ -225,7 +229,9 @@ class RMPBasis:
     """Independently weighted coil profiles, possibly driving overlapping modes.
 
     Each channel drives its complete RMP table with a single increment.
-    Without explicit increments each profile follows its own ramp.
+    Without explicit increments each profile follows its own ramp; open-loop
+    'jorek' ramps cannot share a driven Fourier slot with another channel
+    because the JOREK cutoff monitors total wall flux in that slot.
     """
 
     channels: tuple[RMP, ...]
@@ -254,7 +260,19 @@ class RMPBasis:
         for row, (idx, flux, _) in zip(basis, profiles, strict=True):
             np.add.at(row, np.searchsorted(indices, idx), flux)
         monitors = tuple(monitor for _, _, monitor in profiles)
-        return _BoundaryLoad(self, jax.device_put(indices), jax.device_put(basis), monitors)
+        channel_slots = [set(ch._slots(state.n_tor).tolist()) for ch in self.channels]
+        jorek_overlap = any(
+            ch.ramp == "jorek"
+            and any(ch.first_slot in other for j, other in enumerate(channel_slots) if j != i)
+            for i, ch in enumerate(self.channels)
+        )
+        return _BoundaryLoad(
+            self,
+            jax.device_put(indices),
+            jax.device_put(basis),
+            monitors,
+            jorek_overlap=jorek_overlap,
+        )
 
 
 @dataclass(frozen=True)
@@ -264,6 +282,7 @@ class _BoundaryLoad:
     flux_basis: jax.Array
     monitors: tuple[tuple[int, int], ...]
     flux: jax.Array | None = None
+    jorek_overlap: bool = False
 
     @property
     def node(self):
@@ -300,6 +319,11 @@ class _BoundaryLoad:
             load = 1.0e12 * amplitude(self.rmp, self.monitors[0]) * self.flux
             return jnp.asarray(rhs).at[self.indices].add(load)
         else:
+            if self.jorek_overlap:
+                raise ValueError(
+                    "RMPBasis open-loop 'jorek' ramp cannot separate overlapping channels in the "
+                    "same slot; pass rmp_delta or use 'sigmoid' or 'linear' ramps"
+                )
             delta = jnp.stack(
                 [
                     amplitude(ch, monitor)
