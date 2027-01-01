@@ -120,14 +120,33 @@ def _check_heat(result, state, physics, **kwargs):
     assert result.region.dtype == jnp.int32
     np.testing.assert_array_equal(result.region, reference.region)
     np.testing.assert_array_equal(result.area, reference.area)
-    for name in ("incidence", "parallel_heat_flux", "surface_heat_flux"):
-        np.testing.assert_allclose(getattr(result, name), getattr(reference, name), rtol=1e-13)
+    parallel_scale = (
+        float(np.max(np.abs(reference.parallel_heat_flux))) if len(reference.area) else 0.0
+    )
+    # At exact grazing incidence, b_pol . normal cancels O(1) terms down to
+    # ~1e-13..1e-17, so allow 1-ULP backend contraction differences (~1e-15).
+    np.testing.assert_allclose(result.incidence, reference.incidence, rtol=1e-13, atol=1e-15)
+    np.testing.assert_allclose(result.parallel_heat_flux, reference.parallel_heat_flux, rtol=1e-13)
+    np.testing.assert_allclose(
+        result.surface_heat_flux,
+        reference.surface_heat_flux,
+        rtol=1e-13,
+        atol=1e-14 * parallel_scale,
+    )
     np.testing.assert_allclose(result.peak_parallel, reference.parallel_heat_flux.max(), rtol=1e-13)
-    np.testing.assert_allclose(result.peak_surface, reference.surface_heat_flux.max(), rtol=1e-13)
+    np.testing.assert_allclose(
+        result.peak_surface,
+        reference.surface_heat_flux.max(),
+        rtol=1e-13,
+        atol=1e-14 * parallel_scale,
+    )
     power = reference.surface_heat_flux * reference.area
     # Opposite walls can cancel to many digits. Allow for reduction order.
     np.testing.assert_allclose(
-        result.total_power, power.sum(), rtol=1e-13, atol=3e-15 * abs(power).sum()
+        result.total_power,
+        power.sum(),
+        rtol=1e-13,
+        atol=max(3e-15 * abs(power).sum(), 1e-14 * parallel_scale * float(reference.area.sum())),
     )
 
 
